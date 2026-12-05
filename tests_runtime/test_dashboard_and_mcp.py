@@ -1,0 +1,75 @@
+"""Tests for Workflow Dashboard, Antigravity Sidecar MCP App, and worktree commit_and_push."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from orchestrator.ic1 import EventActor, EventPayload, RedisEventBus, TaskEventEnvelope
+from orchestrator.mcp_app import APP_URI, handle_mcp_request
+from orchestrator.web_dashboard import DASHBOARD_HTML, fetch_dashboard_state
+from orchestrator.worktree import WorktreeManager
+
+
+@pytest.mark.asyncio
+async def test_dashboard_state_and_mcp_app(redis_url: str) -> None:
+    bus = RedisEventBus(redis_url)
+    tid = "task_20261205_998877"
+    try:
+        await bus.publish(
+            bus.discord_outbound_stream(tid),
+            TaskEventEnvelope(
+                task_id=tid,
+                track="track-main",
+                source="antigravity",
+                kind="verdict",
+                actor=EventActor(type="agent", id="coordinator:agy"),
+                payload=EventPayload(summary="All green"),
+            ),
+        )
+    finally:
+        await bus.close()
+
+    state = fetch_dashboard_state(redis_url)
+    assert any(t["task_id"] == tid and t["stage"] == "done" for t in state["tasks"])
+    assert "Workflow DAG" in DASHBOARD_HTML
+
+    init_resp = handle_mcp_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, redis_url)
+    assert init_resp is not None
+    assert init_resp["result"]["serverInfo"]["name"] == "orchestrator-swarm-monitor"
+
+    tools_resp = handle_mcp_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, redis_url)
+    assert tools_resp is not None
+    tools = tools_resp["result"]["tools"]
+    assert tools[0]["_meta"]["ui"]["resourceUri"] == APP_URI
+    assert tools[0]["_meta"]["com.google.antigravity/ui"]["entrypoints"][0]["type"] == "aux_pane"
+
+    res_resp = handle_mcp_request(
+        {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": APP_URI}},
+        redis_url,
+    )
+    assert res_resp is not None
+    assert res_resp["result"]["contents"][0]["mimeType"] == "text/html;profile=mcp-app"
+
+
+def test_worktree_commit_and_push_to_bare_remote(tmp_path: Path) -> None:
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+
+    repo = tmp_path / "local"
+    subprocess.run(["git", "clone", str(bare), str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True, capture_output=True)
+    (repo / "README.md").write_text("# Hello\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "push", "-u", "origin", "HEAD"], cwd=repo, check=True, capture_output=True)
+
+    mgr = WorktreeManager(repo)
+    handle = mgr.create_worktree("task_20261205_aa11bb", "track-main")
+    (handle.path / "feature.py").write_text("x = 1\n", encoding="utf-8")
+    sha, pushed = mgr.commit_and_push("task_20261205_aa11bb", "track-main", "feat: add feature")
+    assert sha is not None
+    assert pushed is True

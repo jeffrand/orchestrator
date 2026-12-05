@@ -6,6 +6,7 @@ import asyncio
 import json
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -77,6 +78,103 @@ class HostCoordinator:
                 res = evt.get("result") or {}
                 if res.get("response"):
                     last_response = str(res["response"])
+        return last_response or stdout.strip()
+
+    async def run_antigravity_streaming(
+        self,
+        prompt: str,
+        worktree: WorktreeHandle,
+        task_id: str,
+        track: str,
+    ) -> tuple[int, str, str]:
+        """Stream `agy -p --mode auto --output-format stream-json` and emit live IC-1 status updates."""
+        agy_bin = self.antigravity_available()
+        if not agy_bin:
+            raise FileNotFoundError("`agy` CLI not found")
+
+        proc = await asyncio.create_subprocess_exec(
+            agy_bin,
+            "-p",
+            prompt,
+            "--mode",
+            "auto",
+            "--output-format",
+            "stream-json",
+            cwd=str(worktree.path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        conversation_id = ""
+        final_response = ""
+        last_update = 0.0
+        raw_lines: list[str] = []
+
+        assert proc.stdout is not None
+        while True:
+            raw_line = await proc.stdout.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            raw_lines.append(line)
+            if not line.startswith("{"):
+                continue
+            try:
+                evt = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            etype = evt.get("event")
+            if etype == "init":
+                conversation_id = str(evt.get("conversation_id") or "")
+                if conversation_id:
+                    await self.bus.publish(
+                        self.bus.discord_outbound_stream(task_id),
+                        TaskEventEnvelope(
+                            task_id=task_id,
+                            track=track,
+                            source="antigravity",
+                            kind="status",
+                            actor=EventActor(type="agent", id="coordinator:agy"),
+                            payload=EventPayload(
+                                summary=f"Antigravity session `{conversation_id}` started on `{worktree.branch}`."
+                            ),
+                        ),
+                    )
+            elif etype == "step_update":
+                su = evt.get("step_update") or {}
+                now = time.monotonic()
+                if su.get("state") == "DONE" and (now - last_update) >= 4.0:
+                    last_update = now
+                    step_idx = su.get("step_index", "?")
+                    step_type = su.get("step_type", "step")
+                    await self.bus.publish(
+                        self.bus.discord_outbound_stream(task_id),
+                        TaskEventEnvelope(
+                            task_id=task_id,
+                            track=track,
+                            source="antigravity",
+                            kind="status",
+                            actor=EventActor(type="agent", id="coordinator:agy"),
+                            payload=EventPayload(
+                                summary=f"Step `{step_idx}` (`{step_type}`) completed."
+                            ),
+                        ),
+                    )
+            elif etype == "result":
+                res = evt.get("result") or {}
+                if res.get("response"):
+                    final_response = str(res["response"])
+
+        rc = await proc.wait()
+        if not final_response and proc.stderr is not None:
+            err_bytes = await proc.stderr.read()
+            err_text = err_bytes.decode("utf-8", errors="replace").strip()
+            if err_text:
+                final_response = err_text
+        return rc, final_response or "\n".join(raw_lines), conversation_id
+        """Extract final result.response from agy stream-json output, falling back to raw stdout."""
         return last_response or stdout.strip()
 
     def run_repo_tests(self, repo_root: Path, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str] | None:
@@ -167,8 +265,11 @@ class HostCoordinator:
                 ),
             )
 
+            conversation_id = ""
             if self.antigravity_available():
-                proc = await asyncio.to_thread(self.run_antigravity_headless, env.payload.summary, handle)
+                rc, output_text, conversation_id = await self.run_antigravity_streaming(
+                    env.payload.summary, handle, tid, track
+                )
                 runner_name = "agy"
             else:
                 proc = await asyncio.to_thread(
@@ -179,10 +280,12 @@ class HostCoordinator:
                     text=True,
                     check=False,
                 )
+                rc = proc.returncode
+                output_text = proc.stdout.strip()
                 runner_name = "worktree-init"
 
             test_proc = await asyncio.to_thread(self.run_repo_tests, repo_root, handle)
-            diff_proc = await asyncio.to_thread(
+            diff_stat = await asyncio.to_thread(
                 subprocess.run,
                 ["git", "diff", "--stat"],
                 cwd=str(handle.path),
@@ -190,21 +293,33 @@ class HostCoordinator:
                 text=True,
                 check=False,
             )
-
-            parts = [f"Runner `{runner_name}` exited `{proc.returncode}` on `{handle.branch}`."]
-            output_text = (
-                self.extract_agy_response(proc.stdout)
-                if runner_name == "agy"
-                else proc.stdout.strip()
+            full_diff = await asyncio.to_thread(
+                subprocess.run,
+                ["git", "diff"],
+                cwd=str(handle.path),
+                capture_output=True,
+                text=True,
+                check=False,
             )
+
+            artifacts = list(self.containers.collect_screenshots(handle))
+            if full_diff.stdout.strip():
+                diff_rel = f".worktrees/{tid}/{track}/.artifacts/reports/{tid}.diff"
+                diff_path = handle.path / ".artifacts" / "reports" / f"{tid}.diff"
+                diff_path.write_text(full_diff.stdout, encoding="utf-8")
+                artifacts.append(diff_rel)
+
+            parts = [f"Runner `{runner_name}` exited `{rc}` on `{handle.branch}`."]
+            if conversation_id:
+                parts.append(f"Antigravity session: `{conversation_id}` (`agy --resume {conversation_id}`)")
             if output_text:
                 parts.append(f"Output:\n```text\n{output_text[:900]}\n```")
             if test_proc is not None:
                 parts.append(f"Tests (`pytest -q`): exit `{test_proc.returncode}`\n```text\n{test_proc.stdout.strip()[:400]}\n```")
-            if diff_proc.stdout.strip():
-                parts.append(f"Diff:\n```text\n{diff_proc.stdout.strip()[:400]}\n```")
+            if diff_stat.stdout.strip():
+                parts.append(f"Diff:\n```text\n{diff_stat.stdout.strip()[:400]}\n```")
 
-            passed = proc.returncode == 0 and (test_proc is None or test_proc.returncode == 0)
+            passed = rc == 0 and (test_proc is None or test_proc.returncode == 0)
             kind = "verdict" if passed else "blocked"
             summary = "\n".join(parts)
 
@@ -218,7 +333,7 @@ class HostCoordinator:
                     actor=EventActor(type="agent", id=f"coordinator:{runner_name}"),
                     payload=EventPayload(
                         summary=summary,
-                        artifacts=self.containers.collect_screenshots(handle),
+                        artifacts=artifacts,
                     ),
                 ),
             )
@@ -255,7 +370,71 @@ class HostCoordinator:
             )
             return
 
-        # steer / approve / thread_reply
+        if cmd == "approve":
+            wt_path = wt_mgr.worktree_path(tid, track)
+            if not wt_path.is_dir():
+                await self.bus.publish(
+                    self.bus.discord_outbound_stream(tid),
+                    TaskEventEnvelope(
+                        task_id=tid,
+                        track=track,
+                        source="swarm",
+                        kind="blocked",
+                        actor=EventActor(type="agent", id="coordinator"),
+                        payload=EventPayload(summary=f"Cannot approve `{tid}`: no active worktree."),
+                    ),
+                )
+                return
+
+            sha, pushed = await asyncio.to_thread(
+                wt_mgr.commit_and_push, tid, track, f"feat({tid}): apply approved changes"
+            )
+            branch = wt_mgr.branch_name(tid, track)
+            pr_note = ""
+            gh_bin = shutil.which("gh")
+            if pushed and gh_bin:
+                pr_proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [
+                        gh_bin,
+                        "pr",
+                        "create",
+                        "--head",
+                        branch,
+                        "--base",
+                        "main",
+                        "--title",
+                        f"[{tid}] Automated PR",
+                        "--body",
+                        f"Approved via Discord for `{tid}`.",
+                    ],
+                    cwd=str(wt_path),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if pr_proc.returncode == 0 and pr_proc.stdout.strip():
+                    pr_note = f"\nPR: {pr_proc.stdout.strip()}"
+            elif pushed:
+                pr_note = f"\nBranch pushed: `{branch}` (install/auth `gh` for auto-PR creation)"
+
+            await self.bus.publish(
+                self.bus.discord_outbound_stream(tid),
+                TaskEventEnvelope(
+                    task_id=tid,
+                    track=track,
+                    source="swarm",
+                    kind="verdict",
+                    actor=EventActor(type="agent", id="coordinator"),
+                    payload=EventPayload(
+                        summary=f"Approved `{tid}` (commit `{sha}`, pushed=`{pushed}`).{pr_note}",
+                        sha=sha,
+                    ),
+                ),
+            )
+            return
+
+        # steer / thread_reply
         wt_path = wt_mgr.worktree_path(tid, track)
         if wt_path.is_dir():
             log_file = wt_path / ".artifacts" / "reports" / "directives.log"

@@ -104,3 +104,25 @@ class WorktreeManager:
             self._run_git(["worktree", "remove", "--force", str(wt_path)])
         if delete_branch:
             self._run_git(["branch", "-D", branch])
+
+    def commit_and_push(self, task_id: str, track: str, message: str) -> tuple[str | None, bool]:
+        """Stage code changes (excluding .artifacts/), commit if dirty, and push branch to origin."""
+        wt_path = self.worktree_path(task_id, track)
+        if not wt_path.is_dir():
+            raise FileNotFoundError(f"Worktree not found: {wt_path}")
+
+        self._run_git(["add", "-A", "--", ".", ":!.artifacts"], cwd=wt_path)
+        status = self._run_git(["status", "--porcelain"], cwd=wt_path)
+        committed = False
+        if status.strip():
+            self._run_git(["commit", "-m", message], cwd=wt_path)
+            committed = True
+
+        sha = self._run_git(["rev-parse", "--short", "HEAD"], cwd=wt_path)
+        branch = self.branch_name(task_id, track)
+        try:
+            self._run_git(["push", "-u", "origin", branch], cwd=wt_path)
+            pushed = True
+        except RuntimeError:
+            pushed = False
+        return (sha if committed or sha else None), pushed

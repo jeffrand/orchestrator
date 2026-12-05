@@ -10,7 +10,9 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.coordinator import HostCoordinator
 from orchestrator.discord_bridge import DiscordGatewayClient, DiscordRestClient
 from orchestrator.ic1 import RedisEventBus
+from orchestrator.mcp_app import serve_mcp_stdio
 from orchestrator.projects import ProjectConfig, ProjectRegistry
+from orchestrator.web_dashboard import serve_dashboard
 
 
 async def _run_discord_bridge(config: OrchestratorConfig) -> None:
@@ -130,6 +132,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("discord-bridge", help="Run the Discord Gateway v10 bridge")
     sub.add_parser("ping-discord", help="Verify Discord bot auth and target channel access")
     sub.add_parser("register-commands", help="Register /task, /status, /steer, /approve, /abort, /projects in guild")
+    sub.add_parser("mcp-app", help="Run the Antigravity Sidecar Widget MCP App over stdio")
+
+    dash = sub.add_parser("dashboard", help="Start the Workflow DAG / Kanban / Timeline web UI")
+    dash.add_argument("--host", default="127.0.0.1")
+    dash.add_argument("--port", type=int, default=8765)
 
     proj_parser = sub.add_parser("project", help="Manage per-project Discord channel mappings")
     proj_sub = proj_parser.add_subparsers(dest="project_cmd", required=True)
@@ -155,6 +162,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.subcommand == "register-commands":
         asyncio.run(_run_register_commands(config))
+        return 0
+    if args.subcommand == "dashboard":
+        serve_dashboard(config.redis_url, host=args.host, port=args.port)
+        return 0
+    if args.subcommand == "mcp-app":
+        serve_mcp_stdio(config.redis_url)
         return 0
     if args.subcommand == "project":
         if args.project_cmd == "list":
