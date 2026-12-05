@@ -1,0 +1,330 @@
+"""IC-4: Discord Gateway v10 WebSocket Bot, Rate-Limit Coalescer, and Artifact Uploader."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+import websockets
+
+from orchestrator.config import OrchestratorConfig
+from orchestrator.ic1 import (
+    EventActor,
+    EventPayload,
+    RedisEventBus,
+    TaskEventEnvelope,
+    generate_task_id,
+    open_artifact_nofollow,
+)
+
+DISCORD_API_BASE = "https://discord.com/api/v10"
+DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
+DISCORD_MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MiB default cap (Sep 3, 2026)
+ALLOWED_MENTIONS_NONE: dict[str, Any] = {"parse": [], "replied_user": False}
+
+# Gateway Intents: GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | GUILD_MESSAGE_REACTIONS (1<<10) | MESSAGE_CONTENT (1<<15)
+DEFAULT_INTENTS = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 15)
+
+
+def xml_escape(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def wrap_untrusted_input(text: str, user_id: str) -> str:
+    """Wrap Discord user text in CSPRNG-nonce tags to mitigate prompt injection."""
+    nonce = secrets.token_hex(8)
+    escaped = xml_escape(text)
+    return f'<discord_user_input trust="untrusted" user_id="{xml_escape(user_id)}" nonce="{nonce}">\n{escaped}\n</discord_user_input nonce="{nonce}">'
+
+
+def clamp_text(text: str, limit: int = 2000) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 15)] + "\n...[truncated]"
+
+
+@dataclass
+class BucketState:
+    remaining: int = 5
+    reset_at: float = 0.0
+
+
+@dataclass
+class RateLimitCoalescer:
+    """Enforces Discord per-bucket headers, >=1500ms status debounce, <=45 req/s global pacer, and 4xx breaker."""
+
+    status_debounce_sec: float = 1.5
+    global_max_per_sec: int = 45
+    circuit_breaker_limit: int = 1000
+    circuit_window_sec: float = 600.0
+    buckets: dict[str, BucketState] = field(default_factory=dict)
+    last_status_edit: dict[str, float] = field(default_factory=dict)
+    _global_timestamps: deque[float] = field(default_factory=deque)
+    _non_shared_4xx: deque[float] = field(default_factory=deque)
+
+    def should_debounce_status(self, task_id: str, now: float | None = None) -> bool:
+        ts = now if now is not None else time.monotonic()
+        last = self.last_status_edit.get(task_id)
+        if last is not None and (ts - last) < self.status_debounce_sec:
+            return True
+        self.last_status_edit[task_id] = ts
+        return False
+
+    def record_response(self, bucket_key: str, status_code: int, headers: dict[str, str], now: float | None = None) -> float:
+        ts = now if now is not None else time.monotonic()
+        lower = {k.lower(): v for k, v in headers.items()}
+
+        if 400 <= status_code < 500 and lower.get("x-ratelimit-scope", "").lower() != "shared":
+            self._non_shared_4xx.append(ts)
+            while self._non_shared_4xx and (ts - self._non_shared_4xx[0]) > self.circuit_window_sec:
+                self._non_shared_4xx.popleft()
+            if len(self._non_shared_4xx) >= self.circuit_breaker_limit:
+                raise RuntimeError("Discord 4xx circuit breaker tripped (>=1000 non-shared 4xx in 10m)")
+
+        retry_after = 0.0
+        if status_code == 429 and "retry-after" in lower:
+            retry_after = float(lower["retry-after"]) + 0.05
+        elif "x-ratelimit-remaining" in lower and "x-ratelimit-reset-after" in lower:
+            rem = int(float(lower["x-ratelimit-remaining"]))
+            reset_after = float(lower["x-ratelimit-reset-after"]) + 0.05
+            self.buckets[bucket_key] = BucketState(remaining=rem, reset_at=ts + reset_after)
+            if rem <= 0:
+                retry_after = reset_after
+        return retry_after
+
+    async def acquire(self, bucket_key: str) -> None:
+        now = time.monotonic()
+        state = self.buckets.get(bucket_key)
+        if state and state.remaining <= 0 and state.reset_at > now:
+            await asyncio.sleep(state.reset_at - now)
+
+        now = time.monotonic()
+        while self._global_timestamps and (now - self._global_timestamps[0]) >= 1.0:
+            self._global_timestamps.popleft()
+        if len(self._global_timestamps) >= self.global_max_per_sec:
+            sleep_for = 1.0 - (now - self._global_timestamps[0]) + 0.01
+            if sleep_for > 0:
+                await asyncio.sleep(sleep_for)
+        self._global_timestamps.append(time.monotonic())
+
+
+class DiscordRestClient:
+    """Async Discord REST v10 client with O_NOFOLLOW 20 MiB multipart uploads."""
+
+    def __init__(
+        self,
+        bot_token: str,
+        application_id: str,
+        repo_root: Path,
+        coalescer: RateLimitCoalescer | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.bot_token = bot_token
+        self.application_id = application_id
+        self.repo_root = repo_root
+        self.coalescer = coalescer or RateLimitCoalescer()
+        self._client = httpx.AsyncClient(
+            base_url=DISCORD_API_BASE,
+            headers={"Authorization": f"Bot {bot_token}"},
+            transport=transport,
+            timeout=30.0,
+        )
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    async def _request(self, method: str, path: str, bucket_key: str, **kwargs: Any) -> dict[str, Any]:
+        for attempt in range(3):
+            await self.coalescer.acquire(bucket_key)
+            resp = await self._client.request(method, path, **kwargs)
+            wait = self.coalescer.record_response(bucket_key, resp.status_code, dict(resp.headers))
+            if resp.status_code == 429 and attempt < 2:
+                await asyncio.sleep(wait or 1.0)
+                continue
+            resp.raise_for_status()
+            if resp.status_code == 204 or not resp.content:
+                return {}
+            return dict(resp.json())
+        raise RuntimeError(f"Discord REST {method} {path} exhausted retries")
+
+    async def ack_interaction(self, interaction_id: str, interaction_token: str, ephemeral: bool = True) -> None:
+        payload: dict[str, Any] = {"type": 5}
+        if ephemeral:
+            payload["data"] = {"flags": 64}
+        await self._request(
+            "POST",
+            f"/interactions/{interaction_id}/{interaction_token}/callback",
+            bucket_key="interaction_callback",
+            json=payload,
+        )
+
+    async def edit_original_interaction(self, interaction_token: str, content: str) -> dict[str, Any]:
+        return await self._request(
+            "PATCH",
+            f"/webhooks/{self.application_id}/{interaction_token}/messages/@original",
+            bucket_key="interaction_followup",
+            json={"content": clamp_text(content), "allowed_mentions": ALLOWED_MENTIONS_NONE},
+        )
+
+    async def post_message(
+        self,
+        channel_id: str,
+        content: str,
+        artifact_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "content": clamp_text(content),
+            "allowed_mentions": ALLOWED_MENTIONS_NONE,
+        }
+        if not artifact_paths:
+            return await self._request(
+                "POST",
+                f"/channels/{channel_id}/messages",
+                bucket_key=f"channel:{channel_id}",
+                json=payload,
+            )
+
+        files: list[tuple[str, tuple[str, bytes, str]]] = []
+        attachments_meta: list[dict[str, Any]] = []
+        for idx, rel_path in enumerate(artifact_paths[:10]):
+            raw = open_artifact_nofollow(self.repo_root, rel_path, max_bytes=DISCORD_MAX_UPLOAD_BYTES)
+            filename = Path(rel_path).name
+            files.append((f"files[{idx}]", (filename, raw, "application/octet-stream")))
+            attachments_meta.append({"id": idx, "filename": filename})
+
+        payload["attachments"] = attachments_meta
+        return await self._request(
+            "POST",
+            f"/channels/{channel_id}/messages",
+            bucket_key=f"channel:{channel_id}",
+            data={"payload_json": json.dumps(payload)},
+            files=files,
+        )
+
+
+class DiscordGatewayClient:
+    """Discord Gateway v10 WebSocket client routing commands & thread messages to IC-1."""
+
+    def __init__(
+        self,
+        config: OrchestratorConfig,
+        bus: RedisEventBus,
+        rest: DiscordRestClient,
+        gateway_url: str = DISCORD_GATEWAY_URL,
+    ) -> None:
+        self.config = config
+        self.bus = bus
+        self.rest = rest
+        self.gateway_url = gateway_url
+        self.seq: int | None = None
+        self.session_id: str | None = None
+        self.tracked_threads: dict[str, str] = {}  # thread_id -> task_id
+
+    async def handle_dispatch(self, event_type: str, data: dict[str, Any]) -> TaskEventEnvelope | None:
+        if event_type == "READY":
+            self.session_id = data.get("session_id")
+            return None
+
+        if event_type == "INTERACTION_CREATE":
+            return await self._handle_interaction(data)
+
+        if event_type == "MESSAGE_CREATE":
+            author = data.get("author", {})
+            if author.get("bot"):
+                return None
+            channel_id = str(data.get("channel_id", ""))
+            task_id = self.tracked_threads.get(channel_id)
+            if not task_id:
+                return None
+            user_id = str(author.get("id", "unknown"))
+            wrapped = wrap_untrusted_input(str(data.get("content", "")), user_id=user_id)
+            env = TaskEventEnvelope(
+                task_id=task_id,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id=user_id),
+                payload=EventPayload(summary=wrapped, raw_action="thread_reply"),
+            )
+            await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
+            return env
+
+        return None
+
+    async def _handle_interaction(self, data: dict[str, Any]) -> TaskEventEnvelope | None:
+        interaction_id = str(data["id"])
+        interaction_token = str(data["token"])
+        cmd_data = data.get("data", {})
+        cmd_name = str(cmd_data.get("name", ""))
+        options = {opt["name"]: opt.get("value") for opt in cmd_data.get("options", [])}
+        member = data.get("member") or {}
+        user = member.get("user") or data.get("user") or {}
+        user_id = str(user.get("id", "unknown"))
+
+        task_id = str(options.get("task_id") or "")
+        if not task_id:
+            channel_id = str(data.get("channel_id", ""))
+            task_id = self.tracked_threads.get(channel_id) or generate_task_id()
+
+        await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=(cmd_name == "task"))
+
+        prompt_text = str(options.get("prompt") or options.get("message") or cmd_name)
+        wrapped = wrap_untrusted_input(prompt_text, user_id=user_id)
+
+        env = TaskEventEnvelope(
+            task_id=task_id,
+            track="coordinator",
+            source="discord",
+            kind="directive",
+            actor=EventActor(type="human", id=user_id),
+            payload=EventPayload(summary=wrapped, command=cmd_name, options=options),
+        )
+        await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
+        await self.rest.edit_original_interaction(
+            interaction_token,
+            f"Accepted `/{cmd_name}` for `{task_id}`.",
+        )
+        return env
+
+    async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
+        async with websockets.connect(self.gateway_url) as ws:
+            hello = json.loads(await ws.recv())
+            interval_sec = hello["d"]["heartbeat_interval"] / 1000.0
+
+            await ws.send(
+                json.dumps(
+                    {
+                        "op": 2,
+                        "d": {
+                            "token": self.config.discord_bot_token,
+                            "intents": DEFAULT_INTENTS,
+                            "properties": {"os": "darwin", "browser": "orchestrator", "device": "orchestrator"},
+                        },
+                    }
+                )
+            )
+
+            async def heartbeat_loop() -> None:
+                while not (stop_event and stop_event.is_set()):
+                    await asyncio.sleep(interval_sec)
+                    await ws.send(json.dumps({"op": 1, "d": self.seq}))
+
+            hb_task = asyncio.create_task(heartbeat_loop())
+            try:
+                async for raw in ws:
+                    if stop_event and stop_event.is_set():
+                        break
+                    msg = json.loads(raw)
+                    if msg.get("s") is not None:
+                        self.seq = msg["s"]
+                    if msg.get("op") == 0 and msg.get("t"):
+                        await self.handle_dispatch(msg["t"], msg.get("d") or {})
+            finally:
+                hb_task.cancel()
