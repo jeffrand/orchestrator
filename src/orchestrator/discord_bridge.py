@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import secrets
+import subprocess
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -24,7 +26,7 @@ from orchestrator.ic1 import (
     generate_task_id,
     open_artifact_nofollow,
 )
-from orchestrator.projects import ProjectRegistry
+from orchestrator.projects import ProjectConfig, ProjectRegistry
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
 DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
@@ -74,6 +76,14 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
     {
         "name": "projects",
         "description": "List registered project channels and their repository roots",
+    },
+    {
+        "name": "project-add",
+        "description": "Create a #proj-<name> Forum channel and bind/init its local git repo",
+        "options": [
+            {"name": "name", "description": "Short project name (e.g. webapp)", "type": 3, "required": True},
+            {"name": "repo", "description": "Optional local git repo path (defaults to ~/teamwork_projects/<name>)", "type": 3, "required": False},
+        ],
     },
     {
         "name": "help",
@@ -418,9 +428,67 @@ class DiscordGatewayClient:
                 "- `/approve [task_id]` — Commit & push the task branch (and open PR if `gh` is configured)\n"
                 "- `/abort [task_id]` — Park task worktrees to detached `HEAD`\n"
                 "- `/projects` — List registered project channels and repo paths\n"
+                "- `/project-add name:<name> [repo:<path>]` — Create `#proj-<name>` Forum channel & bind/init repo\n"
                 "- **Thread replies** — Reply directly in any task thread to steer it"
             )
             await self.rest.edit_original_interaction(interaction_token, help_text)
+            return None
+
+        if cmd_name == "project-add":
+            await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
+            raw_name = str(options.get("name") or "").strip().lower().replace("_", "-")
+            if not re.match(r"^[a-z0-9][a-z0-9-]{0,30}$", raw_name):
+                await self.rest.edit_original_interaction(
+                    interaction_token,
+                    "Invalid project name. Use lowercase letters, digits, and `-` (1–31 chars).",
+                )
+                return None
+
+            raw_repo = str(options.get("repo") or "").strip()
+            repo_path = (
+                Path(raw_repo).expanduser().resolve()
+                if raw_repo
+                else (Path.home() / "teamwork_projects" / raw_name).resolve()
+            )
+            if not (repo_path / ".git").exists():
+                repo_path.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_path), check=True, capture_output=True)
+                readme = repo_path / "README.md"
+                if not readme.exists():
+                    readme.write_text(f"# {raw_name}\n", encoding="utf-8")
+                    subprocess.run(["git", "add", "README.md"], cwd=str(repo_path), check=True, capture_output=True)
+                    subprocess.run(
+                        ["git", "commit", "-m", "Initial commit"],
+                        cwd=str(repo_path),
+                        check=True,
+                        capture_output=True,
+                    )
+
+            try:
+                ch = await self.rest.create_forum_channel(
+                    guild_id=self.config.discord_guild_id,
+                    name=f"proj-{raw_name}",
+                    topic=f"Orchestrator tasks for {raw_name} ({repo_path})",
+                )
+            except Exception as exc:
+                await self.rest.edit_original_interaction(
+                    interaction_token,
+                    f"Failed to create `#proj-{raw_name}` in Discord: `{exc}`",
+                )
+                return None
+
+            new_ch_id = str(ch["id"])
+            proj = ProjectConfig(
+                name=raw_name,
+                channel_id=new_ch_id,
+                repo_root=str(repo_path),
+                channel_type="forum",
+            )
+            self.projects.register(proj)
+            await self.rest.edit_original_interaction(
+                interaction_token,
+                f"Created <#{new_ch_id}> and registered project `{raw_name}` -> `{repo_path}`.",
+            )
             return None
 
         if cmd_name == "projects":

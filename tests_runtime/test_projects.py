@@ -65,3 +65,48 @@ async def test_gateway_routes_task_to_registered_project(redis_url: str, tmp_pat
     finally:
         await rest.close()
         await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_slash_project_add_creates_forum_and_inits_repo(redis_url: str, tmp_path: Path) -> None:
+    reg = ProjectRegistry(tmp_path / "projects.json")
+    new_repo = tmp_path / "brand-new-app"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/callback"):
+            return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.url.path.endswith("/channels"):
+            return httpx.Response(201, json={"id": "777888999", "name": "proj-brand-new-app", "type": 15}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        return httpx.Response(200, json={"id": "ok"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(repo_root=tmp_path, discord_bot_token="fake", discord_application_id="app_1", discord_guild_id="g_1")
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest, projects=reg)
+
+    try:
+        env = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_padd",
+                "token": "tok_padd",
+                "channel_id": "1578730904258347120",
+                "member": {"user": {"id": "user_1"}},
+                "data": {
+                    "name": "project-add",
+                    "options": [
+                        {"name": "name", "value": "brand-new-app"},
+                        {"name": "repo", "value": str(new_repo)},
+                    ],
+                },
+            },
+        )
+        assert env is None
+        assert (new_repo / ".git").is_dir()
+        saved = reg.get_by_channel("777888999")
+        assert saved is not None
+        assert saved.name == "brand-new-app"
+        assert saved.channel_type == "forum"
+    finally:
+        await rest.close()
+        await bus.close()
