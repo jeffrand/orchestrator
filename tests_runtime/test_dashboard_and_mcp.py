@@ -86,9 +86,8 @@ def test_format_step_update_includes_tool_and_response_details() -> None:
             "tool_info": {"parameters": {"CommandLine": "pytest -q"}, "output": "16 passed"},
         }
     )
-    assert "tool:run_command" in tool_msg
+    assert "run_command" in tool_msg
     assert "pytest -q" in tool_msg
-    assert "16 passed" in tool_msg
 
     resp_msg = HostCoordinator.format_step_update(
         {

@@ -97,13 +97,18 @@ class HostCoordinator:
             tool_name = str(su.get("tool_name") or "tool")
             tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
             params = tool_info.get("parameters") if isinstance(tool_info.get("parameters"), dict) else {}
-            output = str(tool_info.get("output") or "").strip()
-            param_preview = json.dumps(params, ensure_ascii=False)[:350] if params else ""
-            lines.append(f"Step `{step_idx}` (`tool:{tool_name}`){dur_str}")
-            if param_preview:
-                lines.append(f"Args: ` {param_preview} `")
-            if output:
-                lines.append(f"```text\n{output[:600]}\n```")
+            target = (
+                params.get("CommandLine")
+                or params.get("TargetFile")
+                or params.get("Path")
+                or params.get("Query")
+                or ""
+            )
+            short_target = str(target).strip().splitlines()[0][:80] if target else ""
+            if short_target:
+                lines.append(f"Step `{step_idx}` • `{tool_name}`: `{short_target}`{dur_str}")
+            else:
+                lines.append(f"Step `{step_idx}` • `{tool_name}`{dur_str}")
         else:
             usage = su.get("usage") if isinstance(su.get("usage"), dict) else {}
             tok_parts: list[str] = []
@@ -112,13 +117,36 @@ class HostCoordinator:
             if usage.get("output_tokens"):
                 tok_parts.append(f"out={usage['output_tokens']}tok")
             tok_str = f" [{', '.join(tok_parts)}]" if tok_parts else ""
-            lines.append(f"Step `{step_idx}` (`{step_type}`){dur_str}{tok_str}")
-            if full_thinking:
-                lines.append(f"**Thinking:**\n> {full_thinking[:500].replace(chr(10), chr(10) + '> ')}")
             if full_text:
-                lines.append(f"{full_text[:900]}")
+                lines.append(f"Step `{step_idx}`{dur_str}{tok_str}: {full_text[:350]}")
+            else:
+                lines.append(f"Step `{step_idx}` (`{step_type}`){dur_str}{tok_str}")
 
         return "\n".join(lines)
+
+    @staticmethod
+    def capture_chrome_screenshot(url: str, output_png: Path) -> bool:
+        """Capture a screenshot via local headless Google Chrome if installed."""
+        chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        if not chrome.exists():
+            return False
+        output_png.parent.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            [
+                str(chrome),
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                f"--screenshot={output_png}",
+                "--window-size=1280,800",
+                url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        return proc.returncode == 0 and output_png.is_file() and output_png.stat().st_size > 0
 
     async def run_antigravity_streaming(
         self,
@@ -314,8 +342,15 @@ class HostCoordinator:
 
             conversation_id = ""
             if self.antigravity_available():
+                augmented_prompt = (
+                    f"{env.payload.summary}\n\n"
+                    "[System Note: If you build a web UI or HTML page, also start it briefly on an ephemeral port "
+                    "and capture a screenshot into `.artifacts/screenshots/app_preview.png` using "
+                    "`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new "
+                    "--screenshot=.artifacts/screenshots/app_preview.png --window-size=1280,800 <url>`]"
+                )
                 rc, output_text, conversation_id = await self.run_antigravity_streaming(
-                    env.payload.summary, handle, tid, track
+                    augmented_prompt, handle, tid, track
                 )
                 runner_name = "agy"
             else:
@@ -350,6 +385,10 @@ class HostCoordinator:
             )
 
             artifacts = list(self.containers.collect_screenshots(handle))
+            if not artifacts:
+                fallback_png = handle.path / ".artifacts" / "screenshots" / "dashboard_status.png"
+                if await asyncio.to_thread(self.capture_chrome_screenshot, "http://127.0.0.1:8765", fallback_png):
+                    artifacts = list(self.containers.collect_screenshots(handle))
             if full_diff.stdout.strip():
                 diff_rel = f".worktrees/{tid}/{track}/.artifacts/reports/{tid}.diff"
                 diff_path = handle.path / ".artifacts" / "reports" / f"{tid}.diff"

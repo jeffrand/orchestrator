@@ -338,16 +338,38 @@ class DiscordRestClient:
             },
         )
 
+    async def edit_message(
+        self,
+        channel_id: str,
+        message_id: str,
+        content: str = "",
+        embeds: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"allowed_mentions": ALLOWED_MENTIONS_NONE}
+        if content:
+            payload["content"] = clamp_text(content)
+        if embeds is not None:
+            payload["embeds"] = embeds
+        return await self._request(
+            "PATCH",
+            f"/channels/{channel_id}/messages/{message_id}",
+            bucket_key=f"channel:{channel_id}",
+            json=payload,
+        )
+
     async def post_message(
         self,
         channel_id: str,
         content: str,
         artifact_paths: list[str] | None = None,
+        embeds: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "content": clamp_text(content),
+            "content": clamp_text(content) if content else "",
             "allowed_mentions": ALLOWED_MENTIONS_NONE,
         }
+        if embeds is not None:
+            payload["embeds"] = embeds
         if not artifact_paths:
             return await self._request(
                 "POST",
@@ -396,6 +418,8 @@ class DiscordGatewayClient:
         self.session_id: str | None = None
         self.tracked_threads: dict[str, str] = {}  # thread_id -> task_id
         self.task_threads: dict[str, str] = {}  # task_id -> thread_id
+        self.status_message_ids: dict[str, str] = {}  # task_id -> live status embed message_id
+        self.task_history: dict[str, list[str]] = {}  # task_id -> recent 1-line milestones
 
     async def handle_dispatch(self, event_type: str, data: dict[str, Any]) -> TaskEventEnvelope | None:
         if event_type == "READY":
@@ -590,8 +614,23 @@ class DiscordGatewayClient:
         )
         return env
 
+    @staticmethod
+    def _build_status_embed(task_id: str, track: str, kind: str, current_summary: str, history: list[str]) -> dict[str, Any]:
+        color_map = {"verdict": 0x3FB950, "blocked": 0xF85149, "status": 0xD29922}
+        badge_map = {"verdict": "🟢 Completed", "blocked": "🔴 Blocked / Failed", "status": "🟡 Running"}
+        recent = "\n".join(f"• {line}" for line in history[-5:]) or "• Initializing..."
+        return {
+            "title": f"{badge_map.get(kind, '🟡 Running')} — `{task_id}` ({track})",
+            "description": clamp_text(current_summary, 1800),
+            "color": color_map.get(kind, 0x58A6FF),
+            "fields": [
+                {"name": "Recent Progress", "value": clamp_text(recent, 1000), "inline": False},
+                {"name": "Live Dashboard", "value": "http://127.0.0.1:8765", "inline": True},
+            ],
+        }
+
     async def pump_outbound_once(self, task_id: str) -> int:
-        """Consume pending discord:outbound:<task_id> events and post them to the task thread."""
+        """Consume pending discord:outbound:<task_id> events into a live-edited Status Embed + artifacts."""
         thread_id = self.task_threads.get(task_id)
         if not thread_id:
             return 0
@@ -599,10 +638,47 @@ class DiscordGatewayClient:
         entries = await self.bus.read_group(stream, group="discord-bridge", consumer="bot-1", count=10, block_ms=50)
         posted = 0
         for msg_id, env in entries:
-            if env.kind == "status" and self.rest.coalescer.should_debounce_status(task_id):
-                await asyncio.sleep(self.rest.coalescer.status_debounce_sec)
-            body = f"**[{env.kind.upper()} | {env.track}]** {env.payload.summary}"
-            await self.rest.post_message(thread_id, body, artifact_paths=env.payload.artifacts or None)
+            hist = self.task_history.setdefault(task_id, [])
+            first_line = env.payload.summary.splitlines()[0][:120]
+            if not hist or hist[-1] != first_line:
+                hist.append(first_line)
+
+            embed = self._build_status_embed(task_id, env.track, env.kind, env.payload.summary, hist)
+            status_msg_id = self.status_message_ids.get(task_id)
+
+            if env.kind == "status" and not env.payload.artifacts:
+                if status_msg_id:
+                    if not self.rest.coalescer.should_debounce_status(task_id):
+                        await self.rest.edit_message(thread_id, status_msg_id, embeds=[embed])
+                else:
+                    msg = await self.rest.post_message(thread_id, "", embeds=[embed])
+                    if msg.get("id"):
+                        self.status_message_ids[task_id] = str(msg["id"])
+            else:
+                # Final verdict/blocked or artifact-bearing update: update status card + post media cleanly
+                if status_msg_id:
+                    await self.rest.edit_message(thread_id, status_msg_id, embeds=[embed])
+                else:
+                    msg = await self.rest.post_message(thread_id, "", embeds=[embed])
+                    if msg.get("id"):
+                        self.status_message_ids[task_id] = str(msg["id"])
+
+                if env.payload.artifacts:
+                    images = [a for a in env.payload.artifacts if Path(a).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif"}]
+                    media_embeds = []
+                    for img in images[:4]:
+                        media_embeds.append({
+                            "title": f"Visual Proof — {Path(img).name}",
+                            "image": {"url": f"attachment://{Path(img).name}"},
+                            "color": 0x3FB950 if env.kind == "verdict" else 0x58A6FF,
+                        })
+                    await self.rest.post_message(
+                        thread_id,
+                        f"**Artifacts for `{task_id}`**",
+                        artifact_paths=env.payload.artifacts,
+                        embeds=media_embeds or None,
+                    )
+
             await self.bus.ack(stream, "discord-bridge", msg_id)
             posted += 1
         return posted
