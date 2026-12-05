@@ -10,6 +10,7 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.coordinator import HostCoordinator
 from orchestrator.discord_bridge import DiscordGatewayClient, DiscordRestClient
 from orchestrator.ic1 import RedisEventBus
+from orchestrator.projects import ProjectConfig, ProjectRegistry
 
 
 async def _run_discord_bridge(config: OrchestratorConfig) -> None:
@@ -71,6 +72,49 @@ async def _run_register_commands(config: OrchestratorConfig) -> None:
         await rest.close()
 
 
+async def _run_project_add(
+    config: OrchestratorConfig,
+    name: str,
+    repo_path: Path,
+    channel_id: str | None,
+    create_forum: bool,
+) -> None:
+    registry = ProjectRegistry()
+    resolved_channel_id = channel_id or ""
+    channel_type = "forum"
+    if create_forum:
+        if not config.discord_bot_token:
+            raise SystemExit("DISCORD_BOT_TOKEN must be set to create a Discord Forum channel")
+        rest = DiscordRestClient(
+            bot_token=config.discord_bot_token,
+            application_id=config.discord_application_id,
+            repo_root=config.repo_root,
+        )
+        try:
+            ch = await rest.create_forum_channel(
+                guild_id=config.discord_guild_id,
+                name=f"proj-{name}".lower().replace("_", "-"),
+                topic=f"Orchestrator tasks for {name} ({repo_path.resolve()})",
+            )
+            resolved_channel_id = str(ch["id"])
+            channel_type = "forum"
+        finally:
+            await rest.close()
+    elif not resolved_channel_id:
+        raise SystemExit("Provide --channel-id or --create-forum")
+    else:
+        channel_type = "text"
+
+    proj = ProjectConfig(
+        name=name,
+        channel_id=resolved_channel_id,
+        repo_root=str(repo_path.resolve()),
+        channel_type=channel_type,
+    )
+    registry.register(proj)
+    print(f"registered project={proj.name} channel_id={proj.channel_id} type={proj.channel_type} repo={proj.repo_root}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="orchestrator", description="Host orchestrator CLI")
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
@@ -78,7 +122,16 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("discord-bridge", help="Run the Discord Gateway v10 bridge")
     sub.add_parser("ping-discord", help="Verify Discord bot auth and target channel access")
-    sub.add_parser("register-commands", help="Register /task, /status, /steer, /approve, /abort in guild")
+    sub.add_parser("register-commands", help="Register /task, /status, /steer, /approve, /abort, /projects in guild")
+
+    proj_parser = sub.add_parser("project", help="Manage per-project Discord channel mappings")
+    proj_sub = proj_parser.add_subparsers(dest="project_cmd", required=True)
+    proj_sub.add_parser("list", help="List registered projects")
+    proj_add = proj_sub.add_parser("add", help="Register a project channel")
+    proj_add.add_argument("name", help="Project name (e.g. orchestrator)")
+    proj_add.add_argument("--repo", type=Path, required=True, help="Path to local git repository")
+    proj_add.add_argument("--channel-id", default=None, help="Existing Discord channel ID")
+    proj_add.add_argument("--create-forum", action="store_true", help="Create a new GUILD_FORUM channel in Discord")
 
     smoke = sub.add_parser("smoke", help="Run a single isolated worktree/container smoke task")
     smoke.add_argument("--no-docker", action="store_true", help="Run directly in worktree without Docker")
@@ -96,6 +149,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "register-commands":
         asyncio.run(_run_register_commands(config))
         return 0
+    if args.subcommand == "project":
+        if args.project_cmd == "list":
+            for p in ProjectRegistry().list_projects():
+                print(f"{p.name}: channel={p.channel_id} ({p.channel_type}) repo={p.repo_root}")
+            return 0
+        if args.project_cmd == "add":
+            asyncio.run(_run_project_add(config, args.name, args.repo, args.channel_id, args.create_forum))
+            return 0
     if args.subcommand == "smoke":
         cmd = [c for c in args.cmd if c != "--"] or ["python3", "-c", "print('ok')"]
         asyncio.run(_run_smoke(config, cmd, use_docker=not args.no_docker))

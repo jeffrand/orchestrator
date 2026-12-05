@@ -1,0 +1,67 @@
+"""Tests for per-project Discord channel registry and routing."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import httpx
+import pytest
+
+from orchestrator.config import OrchestratorConfig
+from orchestrator.discord_bridge import DiscordGatewayClient, DiscordRestClient
+from orchestrator.ic1 import RedisEventBus
+from orchestrator.projects import ProjectConfig, ProjectRegistry
+
+
+def test_project_registry_persistence(tmp_path: Path) -> None:
+    reg_file = tmp_path / "projects.json"
+    reg = ProjectRegistry(reg_file)
+    assert reg.list_projects() == []
+
+    proj = ProjectConfig(
+        name="webapp",
+        channel_id="999000111",
+        repo_root=str(tmp_path / "webapp"),
+        channel_type="forum",
+    )
+    reg.register(proj)
+
+    reloaded = ProjectRegistry(reg_file)
+    got = reloaded.get_by_channel("999000111")
+    assert got is not None
+    assert got.name == "webapp"
+    assert got.channel_type == "forum"
+
+
+@pytest.mark.asyncio
+async def test_gateway_routes_task_to_registered_project(redis_url: str, tmp_path: Path) -> None:
+    reg = ProjectRegistry(tmp_path / "projects.json")
+    repo_dir = tmp_path / "my-api"
+    repo_dir.mkdir()
+    reg.register(ProjectConfig(name="my-api", channel_id="chan_api_1", repo_root=str(repo_dir), channel_type="forum"))
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"id": "ok"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(repo_root=tmp_path, discord_bot_token="fake", discord_application_id="app_1")
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest, projects=reg)
+
+    try:
+        env = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_proj",
+                "token": "tok_proj",
+                "channel_id": "chan_api_1",
+                "member": {"user": {"id": "user_1"}},
+                "data": {"name": "task", "options": [{"name": "prompt", "value": "Add /healthz"}]},
+            },
+        )
+        assert env is not None
+        assert env.payload.model_extra["project"] == "my-api"
+        assert env.payload.model_extra["repo_root"] == str(repo_dir.resolve())
+    finally:
+        await rest.close()
+        await bus.close()

@@ -209,7 +209,9 @@ stateDiagram-v2
 
 ### 2.1 Channel & Thread Mapping (`IC-4`)
 
-Rather than interleaving concurrent container tasks inside a flat text channel, the control plane dedicates a **`GUILD_FORUM` (`type: 15`)** channel (e.g., `#ai-tasks`) where **each canonical task (`task_<YYYYMMDD>_<short_uuid>`) owns one isolated `PUBLIC_THREAD` (`type: 11`)** ([Channels Resource](https://discord.com/developers/docs/resources/channel), [`PROJECT.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)).
+Rather than interleaving concurrent container tasks inside a flat text channel, the control plane dedicates a **`GUILD_FORUM` (`type: 15`)** channel (e.g., `#proj-<name>`) per project—with `#general` / `#ops` reserved for global cross-project status—where **each canonical task (`task_<YYYYMMDD>_<short_uuid>`) owns one isolated `PUBLIC_THREAD` (`type: 11`)** ([Channels Resource](https://discord.com/developers/docs/resources/channel), [`PROJECT.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)).
+
+- **Per-Project Channel Registry (`~/.config/orchestrator/projects.json`)**: Maps each `channel_id` 1:1 to `{ name, repo_root, channel_type, default_branch, container_image }` so `/task` issued inside `#proj-<name>` automatically resolves the target repository and `.worktrees/<task_id>/` without explicit flags (`/projects` lists active bindings).
 
 - **Thread Title (`IC-4`)**: `[<task_id>] <short_title>`, strictly clamped to `1–100` characters (e.g., `[task_20261205_a1b2c3] Implement OAuth2 PKCE middleware`).
 - **Forum Configuration (`GUILD_FORUM`, `type: 15`)**:

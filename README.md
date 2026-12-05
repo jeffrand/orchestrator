@@ -49,3 +49,52 @@ node tests/validate_diagrams.mjs --root . --strict-ic5 --require-nonempty --time
 # 4. Run completeness, anchor, contract, and citation checks with structured JSON output
 python3 tests/check_completeness_and_citations.py --root . --json
 ```
+
+---
+
+## Runtime Setup & Multi-Project Discord Usage
+
+The host-side runtime lives under `src/orchestrator/` (`IC-1` Redis Streams bus, `IC-2` Git worktrees + hardened Docker runner, `IC-3` Antigravity CLI adapter, `IC-4` Discord Gateway v10 bridge, and per-project channel registry).
+
+### 1. Install Locally
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+```
+
+### 2. Configure Host-Only Secrets (`~/.config/orchestrator/.env`)
+Create `~/.config/orchestrator/.env` with `chmod 600` (never commit this file or mount it into task containers):
+```dotenv
+DISCORD_APPLICATION_ID=<your_application_id>
+DISCORD_BOT_TOKEN=<your_bot_token>
+DISCORD_GUILD_ID=<your_guild_id>
+DISCORD_CHANNEL_ID=<default_ops_channel_id>
+```
+
+### 3. Register Slash Commands & Per-Project Channels
+Each project maps 1:1 from a Discord `GUILD_FORUM` (recommended) or text channel to a local git repository in `~/.config/orchestrator/projects.json`:
+```bash
+# Verify bot auth and default channel access
+.venv/bin/orchestrator ping-discord
+
+# Register /task, /status, /steer, /approve, /abort, /projects in your guild
+.venv/bin/orchestrator register-commands
+
+# Create a dedicated GUILD_FORUM channel (#proj-orchestrator) and register it
+.venv/bin/orchestrator project add orchestrator --repo /path/to/orchestrator --create-forum
+
+# Or bind an existing channel ID
+.venv/bin/orchestrator project add webapp --repo /path/to/webapp --channel-id 123456789012345678
+
+# List registered projects
+.venv/bin/orchestrator project list
+```
+
+### 4. Run Automated Runtime Tests & Discord Bridge
+```bash
+# Run unit + integration tests (ephemeral local redis-server, temp git repos, mocked Discord transport)
+.venv/bin/pytest -v
+
+# Start the Discord Gateway v10 bridge
+.venv/bin/orchestrator discord-bridge
+```

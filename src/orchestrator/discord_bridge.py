@@ -23,6 +23,7 @@ from orchestrator.ic1 import (
     generate_task_id,
     open_artifact_nofollow,
 )
+from orchestrator.projects import ProjectRegistry
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
 DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
@@ -69,6 +70,20 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
             {"name": "task_id", "description": "Canonical task ID (optional inside thread)", "type": 3, "required": False},
         ],
     },
+    {
+        "name": "projects",
+        "description": "List registered project channels and their repository roots",
+    },
+]
+
+IC4_FORUM_TAGS: list[dict[str, Any]] = [
+    {"name": "queued"},
+    {"name": "spec"},
+    {"name": "running"},
+    {"name": "verifying"},
+    {"name": "pr-open"},
+    {"name": "blocked"},
+    {"name": "done"},
 ]
 
 
@@ -261,6 +276,24 @@ class DiscordRestClient:
             },
         )
 
+    async def create_forum_channel(
+        self,
+        guild_id: str,
+        name: str,
+        topic: str = "",
+    ) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            f"/guilds/{guild_id}/channels",
+            bucket_key=f"guild:{guild_id}:channels",
+            json={
+                "name": name,
+                "type": 15,  # GUILD_FORUM
+                "topic": topic[:1024] if topic else None,
+                "available_tags": IC4_FORUM_TAGS,
+            },
+        )
+
     async def post_message(
         self,
         channel_id: str,
@@ -306,11 +339,13 @@ class DiscordGatewayClient:
         bus: RedisEventBus,
         rest: DiscordRestClient,
         gateway_url: str = DISCORD_GATEWAY_URL,
+        projects: ProjectRegistry | None = None,
     ) -> None:
         self.config = config
         self.bus = bus
         self.rest = rest
         self.gateway_url = gateway_url
+        self.projects = projects or ProjectRegistry()
         self.seq: int | None = None
         self.session_id: str | None = None
         self.tracked_threads: dict[str, str] = {}  # thread_id -> task_id
@@ -357,10 +392,19 @@ class DiscordGatewayClient:
         user_id = str(user.get("id", "unknown"))
 
         task_id = str(options.get("task_id") or "")
+        channel_id = str(data.get("channel_id", ""))
         if not task_id:
-            channel_id = str(data.get("channel_id", ""))
             task_id = self.tracked_threads.get(channel_id) or generate_task_id()
 
+        if cmd_name == "projects":
+            await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
+            projs = self.projects.list_projects()
+            lines = [f"- `{p.name}` (<#{p.channel_id}>, `{p.channel_type}`) -> `{p.repo_root}`" for p in projs]
+            summary = "**Registered Projects:**\n" + ("\n".join(lines) if lines else "_None registered yet._")
+            await self.rest.edit_original_interaction(interaction_token, summary)
+            return None
+
+        project = self.projects.get_by_channel(channel_id)
         await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=(cmd_name == "task"))
 
         prompt_text = str(options.get("prompt") or options.get("message") or cmd_name)
@@ -372,12 +416,19 @@ class DiscordGatewayClient:
             source="discord",
             kind="directive",
             actor=EventActor(type="human", id=user_id),
-            payload=EventPayload(summary=wrapped, command=cmd_name, options=options),
+            payload=EventPayload(
+                summary=wrapped,
+                command=cmd_name,
+                options=options,
+                project=project.name if project else None,
+                repo_root=str(project.repo_path) if project else str(self.config.repo_root),
+            ),
         )
         await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
+        proj_label = f" (project `{project.name}`)" if project else ""
         await self.rest.edit_original_interaction(
             interaction_token,
-            f"Accepted `/{cmd_name}` for `{task_id}`.",
+            f"Accepted `/{cmd_name}` for `{task_id}`{proj_label}.",
         )
         return env
 
