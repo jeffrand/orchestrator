@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from orchestrator.ic1 import EventActor, EventPayload, RedisEventBus, TaskEventEnvelope
+from orchestrator.coordinator import HostCoordinator
 from orchestrator.mcp_app import APP_URI, handle_mcp_request
 from orchestrator.web_dashboard import DASHBOARD_HTML, fetch_dashboard_state
 from orchestrator.worktree import WorktreeManager
@@ -73,3 +74,30 @@ def test_worktree_commit_and_push_to_bare_remote(tmp_path: Path) -> None:
     sha, pushed = mgr.commit_and_push("task_20261205_aa11bb", "track-main", "feat: add feature")
     assert sha is not None
     assert pushed is True
+
+
+def test_format_step_update_includes_tool_and_response_details() -> None:
+    tool_msg = HostCoordinator.format_step_update(
+        {
+            "step_index": 2,
+            "step_type": "tool",
+            "tool_name": "run_command",
+            "duration_seconds": 1.2,
+            "tool_info": {"parameters": {"CommandLine": "pytest -q"}, "output": "16 passed"},
+        }
+    )
+    assert "tool:run_command" in tool_msg
+    assert "pytest -q" in tool_msg
+    assert "16 passed" in tool_msg
+
+    resp_msg = HostCoordinator.format_step_update(
+        {
+            "step_index": 3,
+            "step_type": "agent_response",
+            "duration_seconds": 2.5,
+            "usage": {"thinking_tokens": 49, "output_tokens": 108},
+        },
+        full_text="Added endpoint and verified tests.",
+    )
+    assert "thinking=49tok" in resp_msg
+    assert "Added endpoint and verified tests." in resp_msg

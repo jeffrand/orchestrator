@@ -80,6 +80,46 @@ class HostCoordinator:
                     last_response = str(res["response"])
         return last_response or stdout.strip()
 
+    @staticmethod
+    def format_step_update(
+        su: dict[str, object],
+        full_text: str = "",
+        full_thinking: str = "",
+    ) -> str:
+        """Format a rich human-readable summary for a completed agy step_update."""
+        step_idx = su.get("step_index", "?")
+        step_type = str(su.get("step_type") or "step")
+        dur = su.get("duration_seconds")
+        dur_str = f" ({dur:.1f}s)" if isinstance(dur, (int, float)) else ""
+        lines: list[str] = []
+
+        if step_type == "tool":
+            tool_name = str(su.get("tool_name") or "tool")
+            tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+            params = tool_info.get("parameters") if isinstance(tool_info.get("parameters"), dict) else {}
+            output = str(tool_info.get("output") or "").strip()
+            param_preview = json.dumps(params, ensure_ascii=False)[:350] if params else ""
+            lines.append(f"Step `{step_idx}` (`tool:{tool_name}`){dur_str}")
+            if param_preview:
+                lines.append(f"Args: ` {param_preview} `")
+            if output:
+                lines.append(f"```text\n{output[:600]}\n```")
+        else:
+            usage = su.get("usage") if isinstance(su.get("usage"), dict) else {}
+            tok_parts: list[str] = []
+            if usage.get("thinking_tokens"):
+                tok_parts.append(f"thinking={usage['thinking_tokens']}tok")
+            if usage.get("output_tokens"):
+                tok_parts.append(f"out={usage['output_tokens']}tok")
+            tok_str = f" [{', '.join(tok_parts)}]" if tok_parts else ""
+            lines.append(f"Step `{step_idx}` (`{step_type}`){dur_str}{tok_str}")
+            if full_thinking:
+                lines.append(f"**Thinking:**\n> {full_thinking[:500].replace(chr(10), chr(10) + '> ')}")
+            if full_text:
+                lines.append(f"{full_text[:900]}")
+
+        return "\n".join(lines)
+
     async def run_antigravity_streaming(
         self,
         prompt: str,
@@ -106,8 +146,9 @@ class HostCoordinator:
         )
         conversation_id = ""
         final_response = ""
-        last_update = 0.0
         raw_lines: list[str] = []
+        text_buffers: dict[int, list[str]] = {}
+        thinking_buffers: dict[int, list[str]] = {}
 
         assert proc.stdout is not None
         while True:
@@ -144,24 +185,30 @@ class HostCoordinator:
                     )
             elif etype == "step_update":
                 su = evt.get("step_update") or {}
-                now = time.monotonic()
-                if su.get("state") == "DONE" and (now - last_update) >= 4.0:
-                    last_update = now
-                    step_idx = su.get("step_index", "?")
-                    step_type = su.get("step_type", "step")
-                    await self.bus.publish(
-                        self.bus.discord_outbound_stream(task_id),
-                        TaskEventEnvelope(
-                            task_id=task_id,
-                            track=track,
-                            source="antigravity",
-                            kind="status",
-                            actor=EventActor(type="agent", id="coordinator:agy"),
-                            payload=EventPayload(
-                                summary=f"Step `{step_idx}` (`{step_type}`) completed."
+                step_idx = int(su.get("step_index") or 0)
+                step_type = str(su.get("step_type") or "step")
+
+                if su.get("text_delta"):
+                    text_buffers.setdefault(step_idx, []).append(str(su["text_delta"]))
+                if su.get("thinking_delta"):
+                    thinking_buffers.setdefault(step_idx, []).append(str(su["thinking_delta"]))
+
+                if su.get("state") == "DONE" and step_type != "user_input":
+                    full_text = "".join(text_buffers.pop(step_idx, [])).strip()
+                    full_thinking = "".join(thinking_buffers.pop(step_idx, [])).strip()
+                    summary = self.format_step_update(su, full_text=full_text, full_thinking=full_thinking)
+                    if summary:
+                        await self.bus.publish(
+                            self.bus.discord_outbound_stream(task_id),
+                            TaskEventEnvelope(
+                                task_id=task_id,
+                                track=track,
+                                source="antigravity",
+                                kind="status",
+                                actor=EventActor(type="agent", id="coordinator:agy"),
+                                payload=EventPayload(summary=summary),
                             ),
-                        ),
-                    )
+                        )
             elif etype == "result":
                 res = evt.get("result") or {}
                 if res.get("response"):
