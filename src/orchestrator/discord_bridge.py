@@ -363,6 +363,7 @@ class DiscordRestClient:
         content: str,
         artifact_paths: list[str] | None = None,
         embeds: list[dict[str, Any]] | None = None,
+        repo_root: Path | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "content": clamp_text(content) if content else "",
@@ -378,10 +379,11 @@ class DiscordRestClient:
                 json=payload,
             )
 
+        target_root = repo_root or self.repo_root
         files: list[tuple[str, tuple[str, bytes, str]]] = []
         attachments_meta: list[dict[str, Any]] = []
         for idx, rel_path in enumerate(artifact_paths[:10]):
-            raw = open_artifact_nofollow(self.repo_root, rel_path, max_bytes=DISCORD_MAX_UPLOAD_BYTES)
+            raw = open_artifact_nofollow(target_root, rel_path, max_bytes=DISCORD_MAX_UPLOAD_BYTES)
             filename = Path(rel_path).name
             files.append((f"files[{idx}]", (filename, raw, "application/octet-stream")))
             attachments_meta.append({"id": idx, "filename": filename})
@@ -418,6 +420,7 @@ class DiscordGatewayClient:
         self.session_id: str | None = None
         self.tracked_threads: dict[str, str] = {}  # thread_id -> task_id
         self.task_threads: dict[str, str] = {}  # task_id -> thread_id
+        self.task_repos: dict[str, Path] = {}  # task_id -> project repo_root
         self.status_message_ids: dict[str, str] = {}  # task_id -> live status embed message_id
         self.task_history: dict[str, list[str]] = {}  # task_id -> recent 1-line milestones
 
@@ -629,13 +632,24 @@ class DiscordGatewayClient:
             ],
         }
 
+    def _resolve_task_repo(self, task_id: str) -> Path:
+        if task_id in self.task_repos:
+            return self.task_repos[task_id]
+        for proj in self.projects.list_projects():
+            if (proj.repo_path / ".worktrees" / task_id).is_dir():
+                self.task_repos[task_id] = proj.repo_path
+                return proj.repo_path
+        return self.config.repo_root
+
     async def pump_outbound_once(self, task_id: str) -> int:
         """Consume pending discord:outbound:<task_id> events into a live-edited Status Embed + artifacts."""
         thread_id = self.task_threads.get(task_id)
         if not thread_id:
             return 0
         stream = self.bus.discord_outbound_stream(task_id)
-        entries = await self.bus.read_group(stream, group="discord-bridge", consumer="bot-1", count=10, block_ms=50)
+        entries = await self.bus.autoclaim_pending(stream, group="discord-bridge", consumer="bot-1", min_idle_ms=3000, count=10)
+        entries.extend(await self.bus.read_group(stream, group="discord-bridge", consumer="bot-1", count=10, block_ms=50))
+        task_repo = self._resolve_task_repo(task_id)
         posted = 0
         for msg_id, env in entries:
             hist = self.task_history.setdefault(task_id, [])
@@ -677,6 +691,7 @@ class DiscordGatewayClient:
                         f"**Artifacts for `{task_id}`**",
                         artifact_paths=env.payload.artifacts,
                         embeds=media_embeds or None,
+                        repo_root=task_repo,
                     )
 
             await self.bus.ack(stream, "discord-bridge", msg_id)
