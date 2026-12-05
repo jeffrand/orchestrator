@@ -43,12 +43,8 @@ class HostCoordinator:
         return shutil.which("agy") is not None
 
     @staticmethod
-    def claude_available() -> str | None:
-        return shutil.which("claude") or (
-            str(Path.home() / ".local" / "bin" / "claude")
-            if (Path.home() / ".local" / "bin" / "claude").exists()
-            else None
-        )
+    def gemini_cli_available() -> str | None:
+        return shutil.which("gemini")
 
     def run_antigravity_headless(self, prompt: str, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str]:
         """Invoke unmodified `agy -p --output-format stream-json` inside the track worktree (IC-3)."""
@@ -62,13 +58,13 @@ class HostCoordinator:
             check=False,
         )
 
-    def run_claude_headless(self, prompt: str, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str]:
-        """Invoke `claude -p` inside the isolated track worktree."""
-        claude_bin = self.claude_available()
-        if not claude_bin:
-            raise FileNotFoundError("`claude` CLI not found")
+    def run_gemini_cli_headless(self, prompt: str, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str]:
+        """Invoke `gemini -p` inside the isolated track worktree."""
+        gemini_bin = self.gemini_cli_available()
+        if not gemini_bin:
+            raise FileNotFoundError("`gemini` CLI not found on PATH")
         return subprocess.run(
-            [claude_bin, "-p", prompt, "--permission-mode", "acceptEdits"],
+            [gemini_bin, "-p", prompt, "--yolo"],
             cwd=str(worktree.path),
             capture_output=True,
             text=True,
@@ -167,9 +163,9 @@ class HostCoordinator:
             if self.antigravity_available():
                 proc = await asyncio.to_thread(self.run_antigravity_headless, env.payload.summary, handle)
                 runner_name = "agy"
-            elif self.claude_available():
-                proc = await asyncio.to_thread(self.run_claude_headless, env.payload.summary, handle)
-                runner_name = "claude"
+            elif self.gemini_cli_available():
+                proc = await asyncio.to_thread(self.run_gemini_cli_headless, env.payload.summary, handle)
+                runner_name = "gemini"
             else:
                 proc = await asyncio.to_thread(
                     subprocess.run,
