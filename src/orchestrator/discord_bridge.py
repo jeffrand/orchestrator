@@ -7,6 +7,7 @@ import json
 import secrets
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -266,7 +267,7 @@ class DiscordRestClient:
                     },
                 },
             )
-        return await self._request(
+        thread = await self._request(
             "POST",
             f"/channels/{channel_id}/threads",
             bucket_key=f"channel:{channel_id}",
@@ -275,6 +276,8 @@ class DiscordRestClient:
                 "type": 11,  # PUBLIC_THREAD
             },
         )
+        await self.post_message(str(thread["id"]), initial_message)
+        return thread
 
     async def create_forum_channel(
         self,
@@ -340,15 +343,18 @@ class DiscordGatewayClient:
         rest: DiscordRestClient,
         gateway_url: str = DISCORD_GATEWAY_URL,
         projects: ProjectRegistry | None = None,
+        on_inbound: Callable[[TaskEventEnvelope], Awaitable[None]] | None = None,
     ) -> None:
         self.config = config
         self.bus = bus
         self.rest = rest
         self.gateway_url = gateway_url
         self.projects = projects or ProjectRegistry()
+        self.on_inbound = on_inbound
         self.seq: int | None = None
         self.session_id: str | None = None
         self.tracked_threads: dict[str, str] = {}  # thread_id -> task_id
+        self.task_threads: dict[str, str] = {}  # task_id -> thread_id
 
     async def handle_dispatch(self, event_type: str, data: dict[str, Any]) -> TaskEventEnvelope | None:
         if event_type == "READY":
@@ -377,6 +383,8 @@ class DiscordGatewayClient:
                 payload=EventPayload(summary=wrapped, raw_action="thread_reply"),
             )
             await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
+            if self.on_inbound is not None:
+                await self.on_inbound(env)
             return env
 
         return None
@@ -410,6 +418,23 @@ class DiscordGatewayClient:
         prompt_text = str(options.get("prompt") or options.get("message") or cmd_name)
         wrapped = wrap_untrusted_input(prompt_text, user_id=user_id)
 
+        thread_link = ""
+        if cmd_name == "task" and task_id not in self.task_threads:
+            target_channel = project.channel_id if project else channel_id
+            is_forum = (project.channel_type == "forum") if project else False
+            thread = await self.rest.create_task_thread(
+                channel_id=target_channel,
+                task_id=task_id,
+                title=prompt_text[:72],
+                initial_message=f"Starting `{task_id}` for <@{user_id}>:\n> {prompt_text[:300]}",
+                is_forum=is_forum,
+            )
+            tid_str = str(thread.get("id", ""))
+            if tid_str:
+                self.tracked_threads[tid_str] = task_id
+                self.task_threads[task_id] = tid_str
+                thread_link = f" -> <#{tid_str}>"
+
         env = TaskEventEnvelope(
             task_id=task_id,
             track="coordinator",
@@ -425,12 +450,40 @@ class DiscordGatewayClient:
             ),
         )
         await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
+        if self.on_inbound is not None:
+            asyncio.create_task(self.on_inbound(env))
         proj_label = f" (project `{project.name}`)" if project else ""
         await self.rest.edit_original_interaction(
             interaction_token,
-            f"Accepted `/{cmd_name}` for `{task_id}`{proj_label}.",
+            f"Accepted `/{cmd_name}` for `{task_id}`{proj_label}{thread_link}.",
         )
         return env
+
+    async def pump_outbound_once(self, task_id: str) -> int:
+        """Consume pending discord:outbound:<task_id> events and post them to the task thread."""
+        thread_id = self.task_threads.get(task_id)
+        if not thread_id:
+            return 0
+        stream = self.bus.discord_outbound_stream(task_id)
+        entries = await self.bus.read_group(stream, group="discord-bridge", consumer="bot-1", count=10, block_ms=50)
+        posted = 0
+        for msg_id, env in entries:
+            if env.kind == "status" and self.rest.coalescer.should_debounce_status(task_id):
+                await asyncio.sleep(self.rest.coalescer.status_debounce_sec)
+            body = f"**[{env.kind.upper()} | {env.track}]** {env.payload.summary}"
+            await self.rest.post_message(thread_id, body, artifact_paths=env.payload.artifacts or None)
+            await self.bus.ack(stream, "discord-bridge", msg_id)
+            posted += 1
+        return posted
+
+    async def run_outbound_pump(self, stop_event: asyncio.Event | None = None) -> None:
+        while not (stop_event and stop_event.is_set()):
+            for task_id in list(self.task_threads.keys()):
+                try:
+                    await self.pump_outbound_once(task_id)
+                except Exception as exc:
+                    print(f"[outbound_pump] error for {task_id}: {exc}")
+            await asyncio.sleep(0.5)
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
         async with websockets.connect(self.gateway_url) as ws:

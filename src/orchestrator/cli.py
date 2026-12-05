@@ -17,15 +17,22 @@ async def _run_discord_bridge(config: OrchestratorConfig) -> None:
     if not config.discord_bot_token:
         raise SystemExit("DISCORD_BOT_TOKEN is not set (export it or put it in ~/.config/orchestrator/.env)")
     bus = RedisEventBus(config.redis_url)
+    coord = HostCoordinator(config, bus=bus)
     rest = DiscordRestClient(
         bot_token=config.discord_bot_token,
         application_id=config.discord_application_id,
         repo_root=config.repo_root,
     )
-    gw = DiscordGatewayClient(config=config, bus=bus, rest=rest)
+    gw = DiscordGatewayClient(config=config, bus=bus, rest=rest, on_inbound=coord.handle_inbound_event)
+    stop_event = asyncio.Event()
     try:
-        await gw.run_forever()
+        print(f"Discord bridge starting (guild={config.discord_guild_id}, channel={config.discord_channel_id})...", flush=True)
+        await asyncio.gather(
+            gw.run_forever(stop_event=stop_event),
+            gw.run_outbound_pump(stop_event=stop_event),
+        )
     finally:
+        stop_event.set()
         await rest.close()
         await bus.close()
 
