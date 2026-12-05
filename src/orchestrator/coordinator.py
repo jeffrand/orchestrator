@@ -42,6 +42,14 @@ class HostCoordinator:
     def antigravity_available() -> bool:
         return shutil.which("agy") is not None
 
+    @staticmethod
+    def claude_available() -> str | None:
+        return shutil.which("claude") or (
+            str(Path.home() / ".local" / "bin" / "claude")
+            if (Path.home() / ".local" / "bin" / "claude").exists()
+            else None
+        )
+
     def run_antigravity_headless(self, prompt: str, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str]:
         """Invoke unmodified `agy -p --output-format stream-json` inside the track worktree (IC-3)."""
         if not self.antigravity_available():
@@ -51,6 +59,35 @@ class HostCoordinator:
             cwd=str(worktree.path),
             capture_output=True,
             text=True,
+            check=False,
+        )
+
+    def run_claude_headless(self, prompt: str, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str]:
+        """Invoke `claude -p` inside the isolated track worktree."""
+        claude_bin = self.claude_available()
+        if not claude_bin:
+            raise FileNotFoundError("`claude` CLI not found")
+        return subprocess.run(
+            [claude_bin, "-p", prompt, "--permission-mode", "acceptEdits"],
+            cwd=str(worktree.path),
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+
+    def run_repo_tests(self, repo_root: Path, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str] | None:
+        """Run pytest inside the worktree using the repo's .venv if present."""
+        venv_pytest = repo_root / ".venv" / "bin" / "pytest"
+        pytest_bin = str(venv_pytest) if venv_pytest.exists() else shutil.which("pytest")
+        if not pytest_bin or not (worktree.path / "pyproject.toml").exists():
+            return None
+        return subprocess.run(
+            [pytest_bin, "-q"],
+            cwd=str(worktree.path),
+            capture_output=True,
+            text=True,
+            timeout=180,
             check=False,
         )
 
@@ -129,10 +166,11 @@ class HostCoordinator:
 
             if self.antigravity_available():
                 proc = await asyncio.to_thread(self.run_antigravity_headless, env.payload.summary, handle)
-                summary = f"`agy -p` exited with code `{proc.returncode}`."
-                kind = "verdict" if proc.returncode == 0 else "blocked"
+                runner_name = "agy"
+            elif self.claude_available():
+                proc = await asyncio.to_thread(self.run_claude_headless, env.payload.summary, handle)
+                runner_name = "claude"
             else:
-                # Local verification fallback when `agy` is not on PATH
                 proc = await asyncio.to_thread(
                     subprocess.run,
                     ["git", "status", "--short", "--branch"],
@@ -141,20 +179,38 @@ class HostCoordinator:
                     text=True,
                     check=False,
                 )
-                summary = (
-                    f"Isolated worktree `{handle.branch}` initialized (`agy` CLI not on PATH; "
-                    f"ready for container/agent dispatch).\n```text\n{proc.stdout.strip()}\n```"
-                )
-                kind = "status"
+                runner_name = "worktree-init"
+
+            test_proc = await asyncio.to_thread(self.run_repo_tests, repo_root, handle)
+            diff_proc = await asyncio.to_thread(
+                subprocess.run,
+                ["git", "diff", "--stat"],
+                cwd=str(handle.path),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+            parts = [f"Runner `{runner_name}` exited `{proc.returncode}` on `{handle.branch}`."]
+            if proc.stdout.strip():
+                parts.append(f"Output:\n```text\n{proc.stdout.strip()[:900]}\n```")
+            if test_proc is not None:
+                parts.append(f"Tests (`pytest -q`): exit `{test_proc.returncode}`\n```text\n{test_proc.stdout.strip()[:400]}\n```")
+            if diff_proc.stdout.strip():
+                parts.append(f"Diff:\n```text\n{diff_proc.stdout.strip()[:400]}\n```")
+
+            passed = proc.returncode == 0 and (test_proc is None or test_proc.returncode == 0)
+            kind = "verdict" if passed else "blocked"
+            summary = "\n".join(parts)
 
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
                 TaskEventEnvelope(
                     task_id=tid,
                     track=track,
-                    source="antigravity" if self.antigravity_available() else "swarm",
+                    source="antigravity" if runner_name == "agy" else "swarm",
                     kind=kind,
-                    actor=EventActor(type="agent", id="coordinator"),
+                    actor=EventActor(type="agent", id=f"coordinator:{runner_name}"),
                     payload=EventPayload(
                         summary=summary,
                         artifacts=self.containers.collect_screenshots(handle),

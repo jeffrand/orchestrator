@@ -433,6 +433,7 @@ class DiscordGatewayClient:
             if tid_str:
                 self.tracked_threads[tid_str] = task_id
                 self.task_threads[task_id] = tid_str
+                await self.bus.client.hset("discord:threads", task_id, tid_str)
                 thread_link = f" -> <#{tid_str}>"
 
         env = TaskEventEnvelope(
@@ -476,7 +477,15 @@ class DiscordGatewayClient:
             posted += 1
         return posted
 
+    async def load_tracked_threads(self) -> None:
+        """Restore task_id <-> thread_id mappings from Redis on startup."""
+        mapping = await self.bus.client.hgetall("discord:threads")
+        for task_id, thread_id in mapping.items():
+            self.task_threads[str(task_id)] = str(thread_id)
+            self.tracked_threads[str(thread_id)] = str(task_id)
+
     async def run_outbound_pump(self, stop_event: asyncio.Event | None = None) -> None:
+        await self.load_tracked_threads()
         while not (stop_event and stop_event.is_set()):
             for task_id in list(self.task_threads.keys()):
                 try:

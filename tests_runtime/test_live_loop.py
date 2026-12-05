@@ -16,7 +16,14 @@ from orchestrator.projects import ProjectConfig, ProjectRegistry
 
 
 @pytest.mark.asyncio
-async def test_live_discord_to_coordinator_outbound_loop(redis_url: str, temp_git_repo: Path, tmp_path: Path) -> None:
+async def test_live_discord_to_coordinator_outbound_loop(
+    redis_url: str,
+    temp_git_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: False))
+    monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: None))
     posted_messages: list[tuple[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
