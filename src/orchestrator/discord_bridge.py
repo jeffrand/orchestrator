@@ -75,6 +75,10 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
         "name": "projects",
         "description": "List registered project channels and their repository roots",
     },
+    {
+        "name": "help",
+        "description": "Show available orchestrator commands and workflow tips",
+    },
 ]
 
 IC4_FORUM_TAGS: list[dict[str, Any]] = [
@@ -403,6 +407,21 @@ class DiscordGatewayClient:
         channel_id = str(data.get("channel_id", ""))
         if not task_id:
             task_id = self.tracked_threads.get(channel_id) or generate_task_id()
+
+        if cmd_name == "help":
+            await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
+            help_text = (
+                "**Orchestrator Commands**\n"
+                "- `/task prompt:<text>` — Create a task thread, isolated worktree, and run Antigravity (`agy`)\n"
+                "- `/status [task_id]` — Check active worktree and task status\n"
+                "- `/steer message:<text> [task_id]` — Send new direction to a task\n"
+                "- `/approve [task_id]` — Commit & push the task branch (and open PR if `gh` is configured)\n"
+                "- `/abort [task_id]` — Park task worktrees to detached `HEAD`\n"
+                "- `/projects` — List registered project channels and repo paths\n"
+                "- **Thread replies** — Reply directly in any task thread to steer it"
+            )
+            await self.rest.edit_original_interaction(interaction_token, help_text)
+            return None
 
         if cmd_name == "projects":
             await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
