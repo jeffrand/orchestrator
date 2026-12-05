@@ -97,4 +97,45 @@ Each project maps 1:1 from a Discord `GUILD_FORUM` (recommended) or text channel
 
 # Start the Discord Gateway v10 bridge
 .venv/bin/orchestrator discord-bridge
+
+# (Optional) Start the Workflow DAG / Kanban / Timeline Web UI
+.venv/bin/orchestrator dashboard --port 8765
 ```
+
+---
+
+## End-to-End Discord Demo Walkthrough
+
+Once `discord-bridge` is running, you can drive the entire lifecycle from Discord (desktop or mobile):
+
+1. **Create a new project** (in `#general`):
+   ```text
+   /project-add name: demo-api
+   ```
+   - Auto-creates `#proj-demo-api` (`GUILD_FORUM` with `IC-4` tags) and initializes `~/teamwork_projects/demo-api` as a git repo (or pass `repo: /path/to/existing/repo`).
+   - Verify anytime with `/projects`.
+
+2. **Start a task** (inside `#proj-demo-api`):
+   ```text
+   /task prompt: Build a /healthz endpoint with pytest unit tests
+   ```
+   - Creates a dedicated thread `[task_YYYYMMDD_xxxxxx] ...`, provisions `.worktrees/<task_id>/track-main` on branch `swarm/<task_id>/track-main`, and runs `agy -p --mode auto --output-format stream-json`.
+
+3. **Monitor progress & output** (inside the task thread):
+   - Watch live `[STATUS | track-main]` step updates, followed by `[VERDICT | track-main]` with `pytest -q` results, Antigravity `conversation_id`, and the `.diff` attachment.
+   - Check status on demand with `/status`, or view all tasks in the **Workflow DAG / Kanban / Timeline Web UI** at `http://127.0.0.1:8765`.
+   - To inspect or resume the full `agy` session locally: `agy --resume <conversation_id>`.
+
+4. **Steer or abort** (inside the task thread):
+   ```text
+   /steer message: Also add a /readyz check and test it
+   ```
+   *(Or reply directly in the thread; use `/abort` to park worktrees to detached `HEAD`.)*
+
+5. **Approve & push to GitHub** (inside the task thread):
+   ```text
+   /approve
+   ```
+   - Stages and commits changes (excluding `.artifacts/`), pushes `swarm/<task_id>/track-main` to `origin`, and opens a GitHub PR if `gh` is authenticated.
+
+6. **Quick reference**: Run `/help` in any channel.

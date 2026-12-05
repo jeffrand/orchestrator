@@ -422,14 +422,19 @@ class DiscordGatewayClient:
             await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
             help_text = (
                 "**Orchestrator Commands**\n"
+                "- `/project-add name:<name> [repo:<path>]` — Create `#proj-<name>` Forum channel & bind/init repo\n"
+                "- `/projects` — List registered project channels and repo paths\n"
                 "- `/task prompt:<text>` — Create a task thread, isolated worktree, and run Antigravity (`agy`)\n"
                 "- `/status [task_id]` — Check active worktree and task status\n"
-                "- `/steer message:<text> [task_id]` — Send new direction to a task\n"
+                "- `/steer message:<text> [task_id]` — Send new direction to a task (or reply in thread)\n"
                 "- `/approve [task_id]` — Commit & push the task branch (and open PR if `gh` is configured)\n"
-                "- `/abort [task_id]` — Park task worktrees to detached `HEAD`\n"
-                "- `/projects` — List registered project channels and repo paths\n"
-                "- `/project-add name:<name> [repo:<path>]` — Create `#proj-<name>` Forum channel & bind/init repo\n"
-                "- **Thread replies** — Reply directly in any task thread to steer it"
+                "- `/abort [task_id]` — Park task worktrees to detached `HEAD`\n\n"
+                "**Quick Demo Flow**\n"
+                "1. `#general`: `/project-add name: demo-api`\n"
+                "2. `#proj-demo-api`: `/task prompt: Build a FastAPI /healthz endpoint with pytest tests`\n"
+                "3. Open the created thread to watch live `agy` steps + `pytest` verdict + `.diff`\n"
+                "4. Optional in thread: `/steer message: Also add /readyz` or `/status`\n"
+                "5. In thread: `/approve` (commits & pushes `swarm/<task_id>/track-main` to GitHub)"
             )
             await self.rest.edit_original_interaction(interaction_token, help_text)
             return None
