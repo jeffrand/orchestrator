@@ -79,10 +79,20 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
     },
     {
         "name": "project-add",
-        "description": "Create a #proj-<name> Forum channel and bind/init its local git repo",
+        "description": "Create a #proj-<name> channel and bind/init its local git repo",
         "options": [
             {"name": "name", "description": "Short project name (e.g. webapp)", "type": 3, "required": True},
             {"name": "repo", "description": "Optional local git repo path (defaults to ~/teamwork_projects/<name>)", "type": 3, "required": False},
+            {
+                "name": "type",
+                "description": "Channel type (default: text)",
+                "type": 3,
+                "required": False,
+                "choices": [
+                    {"name": "Text channel", "value": "text"},
+                    {"name": "Forum channel", "value": "forum"},
+                ],
+            },
         ],
     },
     {
@@ -311,6 +321,23 @@ class DiscordRestClient:
             },
         )
 
+    async def create_text_channel(
+        self,
+        guild_id: str,
+        name: str,
+        topic: str = "",
+    ) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            f"/guilds/{guild_id}/channels",
+            bucket_key=f"guild:{guild_id}:channels",
+            json={
+                "name": name,
+                "type": 0,  # GUILD_TEXT
+                "topic": topic[:1024] if topic else None,
+            },
+        )
+
     async def post_message(
         self,
         channel_id: str,
@@ -469,12 +496,23 @@ class DiscordGatewayClient:
                         capture_output=True,
                     )
 
+            ch_type = str(options.get("type") or "text").lower()
+            if ch_type not in {"text", "forum"}:
+                ch_type = "text"
+
             try:
-                ch = await self.rest.create_forum_channel(
-                    guild_id=self.config.discord_guild_id,
-                    name=f"proj-{raw_name}",
-                    topic=f"Orchestrator tasks for {raw_name} ({repo_path})",
-                )
+                if ch_type == "forum":
+                    ch = await self.rest.create_forum_channel(
+                        guild_id=self.config.discord_guild_id,
+                        name=f"proj-{raw_name}",
+                        topic=f"Orchestrator tasks for {raw_name} ({repo_path})",
+                    )
+                else:
+                    ch = await self.rest.create_text_channel(
+                        guild_id=self.config.discord_guild_id,
+                        name=f"proj-{raw_name}",
+                        topic=f"Orchestrator tasks for {raw_name} ({repo_path})",
+                    )
             except Exception as exc:
                 await self.rest.edit_original_interaction(
                     interaction_token,
@@ -487,7 +525,7 @@ class DiscordGatewayClient:
                 name=raw_name,
                 channel_id=new_ch_id,
                 repo_root=str(repo_path),
-                channel_type="forum",
+                channel_type=ch_type,
             )
             self.projects.register(proj)
             await self.rest.edit_original_interaction(

@@ -106,7 +106,7 @@ async def test_slash_project_add_creates_forum_and_inits_repo(redis_url: str, tm
         saved = reg.get_by_channel("777888999")
         assert saved is not None
         assert saved.name == "brand-new-app"
-        assert saved.channel_type == "forum"
+        assert saved.channel_type == "text"
     finally:
         await rest.close()
         await bus.close()
