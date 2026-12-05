@@ -111,7 +111,8 @@ class WorktreeManager:
         if not wt_path.is_dir():
             raise FileNotFoundError(f"Worktree not found: {wt_path}")
 
-        self._run_git(["add", "-A", "--", ".", ":!.artifacts"], cwd=wt_path)
+        # .gitignore already excludes .artifacts/ and .worktrees/
+        self._run_git(["add", "-A"], cwd=wt_path)
         status = self._run_git(["status", "--porcelain"], cwd=wt_path)
         committed = False
         if status.strip():

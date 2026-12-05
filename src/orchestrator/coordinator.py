@@ -386,9 +386,23 @@ class HostCoordinator:
                 )
                 return
 
-            sha, pushed = await asyncio.to_thread(
-                wt_mgr.commit_and_push, tid, track, f"feat({tid}): apply approved changes"
-            )
+            try:
+                sha, pushed = await asyncio.to_thread(
+                    wt_mgr.commit_and_push, tid, track, f"feat({tid}): apply approved changes"
+                )
+            except Exception as exc:
+                await self.bus.publish(
+                    self.bus.discord_outbound_stream(tid),
+                    TaskEventEnvelope(
+                        task_id=tid,
+                        track=track,
+                        source="swarm",
+                        kind="blocked",
+                        actor=EventActor(type="agent", id="coordinator"),
+                        payload=EventPayload(summary=f"Approve failed for `{tid}`: `{exc}`"),
+                    ),
+                )
+                return
             branch = wt_mgr.branch_name(tid, track)
             pr_note = ""
             gh_bin = shutil.which("gh")
