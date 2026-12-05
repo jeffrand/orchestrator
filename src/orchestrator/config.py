@@ -37,6 +37,7 @@ class OrchestratorConfig:
     discord_guild_id: str = "1578730902522040320"
     discord_channel_id: str = "1578730904258347120"
     litellm_base_url: str = "http://127.0.0.1:8080/v1"
+    dashboard_url: str = "http://127.0.0.1:8765"
     container_image: str = "python:3.13-slim"
     container_memory: str = "2g"
     container_cpus: str = "2.0"
@@ -77,5 +78,6 @@ class OrchestratorConfig:
             discord_guild_id=get("DISCORD_GUILD_ID", "1578730902522040320"),
             discord_channel_id=get("DISCORD_CHANNEL_ID", "1578730904258347120"),
             litellm_base_url=get("LITELLM_BASE_URL", "http://127.0.0.1:8080/v1"),
+            dashboard_url=get("ORCHESTRATOR_DASHBOARD_URL", "http://127.0.0.1:8765"),
             container_image=get("ORCHESTRATOR_CONTAINER_IMAGE", "python:3.13-slim"),
         )

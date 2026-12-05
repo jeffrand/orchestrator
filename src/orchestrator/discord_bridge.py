@@ -364,10 +364,11 @@ class DiscordRestClient:
         artifact_paths: list[str] | None = None,
         embeds: list[dict[str, Any]] | None = None,
         repo_root: Path | None = None,
+        allowed_mentions: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "content": clamp_text(content) if content else "",
-            "allowed_mentions": ALLOWED_MENTIONS_NONE,
+            "allowed_mentions": allowed_mentions if allowed_mentions is not None else ALLOWED_MENTIONS_NONE,
         }
         if embeds is not None:
             payload["embeds"] = embeds
@@ -421,6 +422,7 @@ class DiscordGatewayClient:
         self.tracked_threads: dict[str, str] = {}  # thread_id -> task_id
         self.task_threads: dict[str, str] = {}  # task_id -> thread_id
         self.task_repos: dict[str, Path] = {}  # task_id -> project repo_root
+        self.task_owners: dict[str, str] = {}  # task_id -> Discord user_id
         self.status_message_ids: dict[str, str] = {}  # task_id -> live status embed message_id
         self.task_history: dict[str, list[str]] = {}  # task_id -> recent 1-line milestones
 
@@ -593,6 +595,10 @@ class DiscordGatewayClient:
                 await self.bus.client.hset("discord:threads", task_id, tid_str)
                 thread_link = f" -> <#{tid_str}>"
 
+        if cmd_name == "task" and user_id != "unknown":
+            self.task_owners[task_id] = user_id
+            await self.bus.client.hset("discord:task_owners", task_id, user_id)
+
         env = TaskEventEnvelope(
             task_id=task_id,
             track="coordinator",
@@ -617,8 +623,7 @@ class DiscordGatewayClient:
         )
         return env
 
-    @staticmethod
-    def _build_status_embed(task_id: str, track: str, kind: str, current_summary: str, history: list[str]) -> dict[str, Any]:
+    def _build_status_embed(self, task_id: str, track: str, kind: str, current_summary: str, history: list[str]) -> dict[str, Any]:
         color_map = {"verdict": 0x3FB950, "blocked": 0xF85149, "status": 0xD29922}
         badge_map = {"verdict": "🟢 Completed", "blocked": "🔴 Blocked / Failed", "status": "🟡 Running"}
         recent = "\n".join(f"• {line}" for line in history[-5:]) or "• Initializing..."
@@ -628,7 +633,7 @@ class DiscordGatewayClient:
             "color": color_map.get(kind, 0x58A6FF),
             "fields": [
                 {"name": "Recent Progress", "value": clamp_text(recent, 1000), "inline": False},
-                {"name": "Live Dashboard", "value": "http://127.0.0.1:8765", "inline": True},
+                {"name": "Live Dashboard", "value": self.config.dashboard_url, "inline": True},
             ],
         }
 
@@ -686,12 +691,24 @@ class DiscordGatewayClient:
                             "image": {"url": f"attachment://{Path(img).name}"},
                             "color": 0x3FB950 if env.kind == "verdict" else 0x58A6FF,
                         })
+                    owner_id = self.task_owners.get(task_id)
+                    mention = f"<@{owner_id}> " if (owner_id and env.kind in {"verdict", "blocked"}) else ""
+                    mentions_cfg = {"parse": [], "users": [owner_id]} if (owner_id and env.kind in {"verdict", "blocked"}) else ALLOWED_MENTIONS_NONE
                     await self.rest.post_message(
                         thread_id,
-                        f"**Artifacts for `{task_id}`**",
+                        f"{mention}**Artifacts for `{task_id}`**",
                         artifact_paths=env.payload.artifacts,
                         embeds=media_embeds or None,
                         repo_root=task_repo,
+                        allowed_mentions=mentions_cfg,
+                    )
+                elif env.kind in {"verdict", "blocked"} and self.task_owners.get(task_id):
+                    owner_id = self.task_owners[task_id]
+                    label = "completed" if env.kind == "verdict" else "needs attention"
+                    await self.rest.post_message(
+                        thread_id,
+                        f"<@{owner_id}> Task `{task_id}` {label}.",
+                        allowed_mentions={"parse": [], "users": [owner_id]},
                     )
 
             await self.bus.ack(stream, "discord-bridge", msg_id)
@@ -699,11 +716,14 @@ class DiscordGatewayClient:
         return posted
 
     async def load_tracked_threads(self) -> None:
-        """Restore task_id <-> thread_id mappings from Redis on startup."""
+        """Restore task_id <-> thread_id and task_owners mappings from Redis on startup."""
         mapping = await self.bus.client.hgetall("discord:threads")
         for task_id, thread_id in mapping.items():
             self.task_threads[str(task_id)] = str(thread_id)
             self.tracked_threads[str(thread_id)] = str(task_id)
+        owners = await self.bus.client.hgetall("discord:task_owners")
+        for task_id, uid in owners.items():
+            self.task_owners[str(task_id)] = str(uid)
 
     async def run_outbound_pump(self, stop_event: asyncio.Event | None = None) -> None:
         await self.load_tracked_threads()

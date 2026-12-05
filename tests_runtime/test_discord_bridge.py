@@ -16,7 +16,7 @@ from orchestrator.discord_bridge import (
     RateLimitCoalescer,
     wrap_untrusted_input,
 )
-from orchestrator.ic1 import RedisEventBus
+from orchestrator.ic1 import EventActor, EventPayload, RedisEventBus, TaskEventEnvelope
 
 
 def test_prompt_injection_wrapping_escapes_xml() -> None:
@@ -108,6 +108,68 @@ async def test_discord_gateway_and_rest_interaction_flow(redis_url: str, tmp_pat
         last_body = recorded_requests[-1][2]
         assert b"PNGDATA" in last_body
         assert json.dumps(ALLOWED_MENTIONS_NONE).encode() in last_body or b'"parse": []' in last_body
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_outbound_mentions_task_owner_and_uses_dashboard_url(redis_url: str, tmp_path: Path) -> None:
+    posted_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/callback"):
+            return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.url.path.endswith("/threads"):
+            return httpx.Response(200, json={"id": "thread_m1"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.url.path.endswith("/messages"):
+            posted_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"id": "msg_m1"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="https://example.trycloudflare.com",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest)
+
+    try:
+        env = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_m1",
+                "token": "tok_m1",
+                "channel_id": "1578730904258347120",
+                "member": {"user": {"id": "owner_777"}},
+                "data": {"name": "task", "options": [{"name": "prompt", "value": "Ship feature"}]},
+            },
+        )
+        assert env is not None
+        await bus.publish(
+            bus.discord_outbound_stream(env.task_id),
+            TaskEventEnvelope(
+                task_id=env.task_id,
+                track="track-main",
+                source="antigravity",
+                kind="verdict",
+                actor=EventActor(type="agent", id="coordinator:agy"),
+                payload=EventPayload(summary="Done"),
+            ),
+        )
+        posted = await gw.pump_outbound_once(env.task_id)
+        assert posted == 1
+        assert any(
+            "<@owner_777>" in str(b.get("content", ""))
+            and (b.get("allowed_mentions") or {}).get("users") == ["owner_777"]
+            for b in posted_bodies
+        )
+        assert any(
+            "https://example.trycloudflare.com" in json.dumps(b)
+            for b in posted_bodies
+        )
     finally:
         await rest.close()
         await bus.close()
