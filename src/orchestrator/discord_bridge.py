@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import secrets
 import subprocess
+import sys
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -98,6 +100,17 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
     {
         "name": "help",
         "description": "Show available orchestrator commands and workflow tips",
+    },
+    {
+        "name": "dashboard",
+        "description": "Get the live public Workflow Dashboard URL",
+    },
+    {
+        "name": "reload",
+        "description": "Merge an approved orchestrator task into main, run pytest, and hot-reload the bot",
+        "options": [
+            {"name": "task_id", "description": "Optional task_id to merge into main before reloading", "type": 3, "required": False},
+        ],
     },
 ]
 
@@ -484,7 +497,9 @@ class DiscordGatewayClient:
                 "- `/status [task_id]` — Check active worktree and task status\n"
                 "- `/steer message:<text> [task_id]` — Send new direction to a task (or reply in thread)\n"
                 "- `/approve [task_id]` — Commit & push the task branch (and open PR if `gh` is configured)\n"
-                "- `/abort [task_id]` — Park task worktrees to detached `HEAD`\n\n"
+                "- `/abort [task_id]` — Park task worktrees to detached `HEAD`\n"
+                "- `/dashboard` — Get the live public Workflow Dashboard URL\n"
+                "- `/reload [task_id]` — Merge task into `main`, run `pytest`, and hot-reload the bot\n\n"
                 "**Quick Demo Flow**\n"
                 "1. `#general`: `/project-add name: demo-api`\n"
                 "2. `#proj-demo-api`: `/task prompt: Build a FastAPI /healthz endpoint with pytest tests`\n"
@@ -561,6 +576,84 @@ class DiscordGatewayClient:
                 interaction_token,
                 f"Created <#{new_ch_id}> and registered project `{raw_name}` -> `{repo_path}`.",
             )
+            return None
+
+        if cmd_name == "dashboard":
+            await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
+            await self.rest.edit_original_interaction(
+                interaction_token,
+                f"**Live Workflow Dashboard:** {self.config.dashboard_url}",
+            )
+            return None
+
+        if cmd_name == "reload":
+            await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=False)
+            target_tid = str(options.get("task_id") or self.tracked_threads.get(channel_id) or "").strip()
+            repo = self.config.repo_root
+            venv_pytest = repo / ".venv" / "bin" / "pytest"
+
+            if target_tid:
+                branch = f"swarm/{target_tid}/track-main"
+                # Ensure clean commit on branch if worktree has uncommitted edits
+                wt_path = repo / self.config.worktree_dir_name / target_tid / "track-main"
+                if wt_path.is_dir():
+                    subprocess.run(["git", "add", "-A"], cwd=str(wt_path), check=False, capture_output=True)
+                    st = subprocess.run(["git", "status", "--porcelain"], cwd=str(wt_path), capture_output=True, text=True, check=False)
+                    if st.stdout.strip():
+                        subprocess.run(["git", "commit", "-m", f"feat({target_tid}): pre-reload commit"], cwd=str(wt_path), check=False, capture_output=True)
+
+                merge = subprocess.run(
+                    ["git", "merge", "--no-ff", branch, "-m", f"chore: merge {target_tid} via /reload"],
+                    cwd=str(repo),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if merge.returncode != 0:
+                    subprocess.run(["git", "merge", "--abort"], cwd=str(repo), check=False, capture_output=True)
+                    await self.rest.edit_original_interaction(
+                        interaction_token,
+                        f"Reload aborted: `git merge {branch}` failed:\n```text\n{(merge.stderr or merge.stdout)[:800]}\n```",
+                    )
+                    return None
+
+            if venv_pytest.exists():
+                test_run = await asyncio.to_thread(
+                    subprocess.run,
+                    [str(venv_pytest), "-q"],
+                    cwd=str(repo),
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    check=False,
+                )
+                if test_run.returncode != 0:
+                    if target_tid:
+                        subprocess.run(["git", "reset", "--hard", "ORIG_HEAD"], cwd=str(repo), check=False, capture_output=True)
+                    await self.rest.edit_original_interaction(
+                        interaction_token,
+                        f"Reload aborted (`pytest` failed and `main` was rolled back):\n```text\n{(test_run.stdout + test_run.stderr)[:800]}\n```",
+                    )
+                    return None
+
+            if target_tid:
+                subprocess.run(["git", "push", "origin", "main"], cwd=str(repo), check=False, capture_output=True)
+
+            sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=False).stdout.strip()
+            await self.rest.register_guild_commands(self.config.discord_guild_id)
+            await self.rest.edit_original_interaction(
+                interaction_token,
+                f"Tests passed! Reloading `orchestrator` on `main` (`{sha}`)...",
+            )
+
+            async def _exec_reload() -> None:
+                await asyncio.sleep(1.0)
+                os.execv(
+                    sys.executable,
+                    [sys.executable, "-m", "orchestrator.cli", "--repo-root", str(repo), "discord-bridge"],
+                )
+
+            asyncio.create_task(_exec_reload())
             return None
 
         if cmd_name == "projects":

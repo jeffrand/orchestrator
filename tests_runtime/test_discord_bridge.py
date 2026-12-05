@@ -114,6 +114,45 @@ async def test_discord_gateway_and_rest_interaction_flow(redis_url: str, tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_slash_dashboard_returns_public_url(redis_url: str, tmp_path: Path) -> None:
+    edits: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/callback"):
+            return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if "@original" in request.url.path:
+            edits.append(request.content.decode("utf-8"))
+        return httpx.Response(200, json={"id": "ok"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="https://demo-dash.trycloudflare.com",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest)
+
+    try:
+        env = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_d1",
+                "token": "tok_d1",
+                "channel_id": "1578730904258347120",
+                "member": {"user": {"id": "owner_1"}},
+                "data": {"name": "dashboard", "options": []},
+            },
+        )
+        assert env is None
+        assert any("https://demo-dash.trycloudflare.com" in body for body in edits)
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
 async def test_outbound_mentions_task_owner_and_uses_dashboard_url(redis_url: str, tmp_path: Path) -> None:
     posted_bodies: list[dict[str, object]] = []
 
@@ -170,6 +209,45 @@ async def test_outbound_mentions_task_owner_and_uses_dashboard_url(redis_url: st
             "https://example.trycloudflare.com" in json.dumps(b)
             for b in posted_bodies
         )
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_slash_dashboard_returns_public_url(redis_url: str, tmp_path: Path) -> None:
+    edits: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/callback"):
+            return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if "@original" in request.url.path:
+            edits.append(request.content.decode("utf-8"))
+        return httpx.Response(200, json={"id": "ok"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="https://demo-dash.trycloudflare.com",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest)
+
+    try:
+        env = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_d1",
+                "token": "tok_d1",
+                "channel_id": "1578730904258347120",
+                "member": {"user": {"id": "owner_1"}},
+                "data": {"name": "dashboard", "options": []},
+            },
+        )
+        assert env is None
+        assert any("https://demo-dash.trycloudflare.com" in body for body in edits)
     finally:
         await rest.close()
         await bus.close()
