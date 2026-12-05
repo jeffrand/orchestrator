@@ -829,37 +829,69 @@ class DiscordGatewayClient:
             await asyncio.sleep(0.5)
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
-        async with websockets.connect(self.gateway_url) as ws:
-            hello = json.loads(await ws.recv())
-            interval_sec = hello["d"]["heartbeat_interval"] / 1000.0
-
-            await ws.send(
-                json.dumps(
-                    {
-                        "op": 2,
-                        "d": {
-                            "token": self.config.discord_bot_token,
-                            "intents": DEFAULT_INTENTS,
-                            "properties": {"os": "darwin", "browser": "orchestrator", "device": "orchestrator"},
-                        },
-                    }
-                )
-            )
-
-            async def heartbeat_loop() -> None:
-                while not (stop_event and stop_event.is_set()):
-                    await asyncio.sleep(interval_sec)
-                    await ws.send(json.dumps({"op": 1, "d": self.seq}))
-
-            hb_task = asyncio.create_task(heartbeat_loop())
+        backoff = 1.0
+        while not (stop_event and stop_event.is_set()):
             try:
-                async for raw in ws:
-                    if stop_event and stop_event.is_set():
-                        break
-                    msg = json.loads(raw)
-                    if msg.get("s") is not None:
-                        self.seq = msg["s"]
-                    if msg.get("op") == 0 and msg.get("t"):
-                        await self.handle_dispatch(msg["t"], msg.get("d") or {})
-            finally:
-                hb_task.cancel()
+                async with websockets.connect(self.gateway_url) as ws:
+                    backoff = 1.0
+                    hello = json.loads(await ws.recv())
+                    interval_sec = hello["d"]["heartbeat_interval"] / 1000.0
+
+                    if self.session_id and self.seq is not None:
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "op": 6,
+                                    "d": {
+                                        "token": self.config.discord_bot_token,
+                                        "session_id": self.session_id,
+                                        "seq": self.seq,
+                                    },
+                                }
+                            )
+                        )
+                    else:
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "op": 2,
+                                    "d": {
+                                        "token": self.config.discord_bot_token,
+                                        "intents": DEFAULT_INTENTS,
+                                        "properties": {"os": "darwin", "browser": "orchestrator", "device": "orchestrator"},
+                                    },
+                                }
+                            )
+                        )
+
+                    async def heartbeat_loop() -> None:
+                        while not (stop_event and stop_event.is_set()):
+                            await asyncio.sleep(interval_sec)
+                            await ws.send(json.dumps({"op": 1, "d": self.seq}))
+
+                    hb_task = asyncio.create_task(heartbeat_loop())
+                    try:
+                        async for raw in ws:
+                            if stop_event and stop_event.is_set():
+                                break
+                            msg = json.loads(raw)
+                            if msg.get("s") is not None:
+                                self.seq = msg["s"]
+                            op = msg.get("op")
+                            if op == 7:  # Reconnect requested by Discord
+                                break
+                            if op == 9:  # Invalid session
+                                if not msg.get("d"):
+                                    self.session_id = None
+                                    self.seq = None
+                                break
+                            if op == 0 and msg.get("t"):
+                                await self.handle_dispatch(msg["t"], msg.get("d") or {})
+                    finally:
+                        hb_task.cancel()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"[gateway] disconnected ({exc}); reconnecting in {backoff:.1f}s...", flush=True)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 30.0)
