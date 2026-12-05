@@ -42,29 +42,12 @@ class HostCoordinator:
     def antigravity_available() -> bool:
         return shutil.which("agy") is not None
 
-    @staticmethod
-    def gemini_cli_available() -> str | None:
-        return shutil.which("gemini")
-
     def run_antigravity_headless(self, prompt: str, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str]:
         """Invoke unmodified `agy -p --output-format stream-json` inside the track worktree (IC-3)."""
         if not self.antigravity_available():
             raise FileNotFoundError("`agy` CLI not found on PATH")
         return subprocess.run(
             ["agy", "-p", prompt, "--output-format", "stream-json"],
-            cwd=str(worktree.path),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-    def run_gemini_cli_headless(self, prompt: str, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str]:
-        """Invoke `gemini -p` inside the isolated track worktree."""
-        gemini_bin = self.gemini_cli_available()
-        if not gemini_bin:
-            raise FileNotFoundError("`gemini` CLI not found on PATH")
-        return subprocess.run(
-            [gemini_bin, "-p", prompt, "--yolo"],
             cwd=str(worktree.path),
             capture_output=True,
             text=True,
@@ -163,9 +146,6 @@ class HostCoordinator:
             if self.antigravity_available():
                 proc = await asyncio.to_thread(self.run_antigravity_headless, env.payload.summary, handle)
                 runner_name = "agy"
-            elif self.gemini_cli_available():
-                proc = await asyncio.to_thread(self.run_gemini_cli_headless, env.payload.summary, handle)
-                runner_name = "gemini"
             else:
                 proc = await asyncio.to_thread(
                     subprocess.run,

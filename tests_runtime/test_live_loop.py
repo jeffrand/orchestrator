@@ -23,7 +23,6 @@ async def test_live_discord_to_coordinator_outbound_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: False))
-    monkeypatch.setattr(HostCoordinator, "gemini_cli_available", staticmethod(lambda: None))
     posted_messages: list[tuple[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
