@@ -32,6 +32,45 @@ ALLOWED_MENTIONS_NONE: dict[str, Any] = {"parse": [], "replied_user": False}
 # Gateway Intents: GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | GUILD_MESSAGE_REACTIONS (1<<10) | MESSAGE_CONTENT (1<<15)
 DEFAULT_INTENTS = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 15)
 
+SLASH_COMMANDS: list[dict[str, Any]] = [
+    {
+        "name": "task",
+        "description": "Start a new orchestrated AI development task",
+        "options": [
+            {"name": "prompt", "description": "What should the team build or fix?", "type": 3, "required": True},
+        ],
+    },
+    {
+        "name": "status",
+        "description": "Get live status and latest screenshot for a task",
+        "options": [
+            {"name": "task_id", "description": "Canonical task ID (optional inside thread)", "type": 3, "required": False},
+        ],
+    },
+    {
+        "name": "steer",
+        "description": "Send steering direction to a running task",
+        "options": [
+            {"name": "message", "description": "Direction or adjustment for the agents", "type": 3, "required": True},
+            {"name": "task_id", "description": "Canonical task ID (optional inside thread)", "type": 3, "required": False},
+        ],
+    },
+    {
+        "name": "approve",
+        "description": "Approve a spec or stacked PR gate for execution",
+        "options": [
+            {"name": "task_id", "description": "Canonical task ID (optional inside thread)", "type": 3, "required": False},
+        ],
+    },
+    {
+        "name": "abort",
+        "description": "Abort a running task and park its worktrees",
+        "options": [
+            {"name": "task_id", "description": "Canonical task ID (optional inside thread)", "type": 3, "required": False},
+        ],
+    },
+]
+
 
 def xml_escape(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -171,6 +210,55 @@ class DiscordRestClient:
             f"/webhooks/{self.application_id}/{interaction_token}/messages/@original",
             bucket_key="interaction_followup",
             json={"content": clamp_text(content), "allowed_mentions": ALLOWED_MENTIONS_NONE},
+        )
+
+    async def get_current_user(self) -> dict[str, Any]:
+        return await self._request("GET", "/users/@me", bucket_key="users_me")
+
+    async def get_channel(self, channel_id: str) -> dict[str, Any]:
+        return await self._request("GET", f"/channels/{channel_id}", bucket_key=f"channel:{channel_id}")
+
+    async def register_guild_commands(self, guild_id: str, commands: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        cmds = commands or SLASH_COMMANDS
+        await self.coalescer.acquire("guild_commands")
+        resp = await self._client.put(
+            f"/applications/{self.application_id}/guilds/{guild_id}/commands",
+            json=cmds,
+        )
+        self.coalescer.record_response("guild_commands", resp.status_code, dict(resp.headers))
+        resp.raise_for_status()
+        return list(resp.json())
+
+    async def create_task_thread(
+        self,
+        channel_id: str,
+        task_id: str,
+        title: str,
+        initial_message: str,
+        is_forum: bool = True,
+    ) -> dict[str, Any]:
+        thread_name = f"[{task_id}] {title}"[:100]
+        if is_forum:
+            return await self._request(
+                "POST",
+                f"/channels/{channel_id}/threads",
+                bucket_key=f"channel:{channel_id}",
+                json={
+                    "name": thread_name,
+                    "message": {
+                        "content": clamp_text(initial_message),
+                        "allowed_mentions": ALLOWED_MENTIONS_NONE,
+                    },
+                },
+            )
+        return await self._request(
+            "POST",
+            f"/channels/{channel_id}/threads",
+            bucket_key=f"channel:{channel_id}",
+            json={
+                "name": thread_name,
+                "type": 11,  # PUBLIC_THREAD
+            },
         )
 
     async def post_message(
