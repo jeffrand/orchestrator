@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -39,21 +40,44 @@ class HostCoordinator:
         self.containers = ContainerRunner(config)
 
     @staticmethod
-    def antigravity_available() -> bool:
-        return shutil.which("agy") is not None
+    def antigravity_available() -> str | None:
+        return shutil.which("agy") or (
+            str(Path.home() / ".local" / "bin" / "agy")
+            if (Path.home() / ".local" / "bin" / "agy").exists()
+            else None
+        )
 
     def run_antigravity_headless(self, prompt: str, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str]:
-        """Invoke unmodified `agy -p --output-format stream-json` inside the track worktree (IC-3)."""
-        if not self.antigravity_available():
-            raise FileNotFoundError("`agy` CLI not found on PATH")
+        """Invoke unmodified `agy -p --mode auto --output-format stream-json` inside the track worktree (IC-3)."""
+        agy_bin = self.antigravity_available()
+        if not agy_bin:
+            raise FileNotFoundError("`agy` CLI not found")
         return subprocess.run(
-            ["agy", "-p", prompt, "--output-format", "stream-json"],
+            [agy_bin, "-p", prompt, "--mode", "auto", "--output-format", "stream-json"],
             cwd=str(worktree.path),
             capture_output=True,
             text=True,
             timeout=600,
             check=False,
         )
+
+    @staticmethod
+    def extract_agy_response(stdout: str) -> str:
+        """Extract final result.response from agy stream-json output, falling back to raw stdout."""
+        last_response = ""
+        for line in stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                evt = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if evt.get("event") == "result":
+                res = evt.get("result") or {}
+                if res.get("response"):
+                    last_response = str(res["response"])
+        return last_response or stdout.strip()
 
     def run_repo_tests(self, repo_root: Path, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str] | None:
         """Run pytest inside the worktree using the repo's .venv if present."""
@@ -168,8 +192,13 @@ class HostCoordinator:
             )
 
             parts = [f"Runner `{runner_name}` exited `{proc.returncode}` on `{handle.branch}`."]
-            if proc.stdout.strip():
-                parts.append(f"Output:\n```text\n{proc.stdout.strip()[:900]}\n```")
+            output_text = (
+                self.extract_agy_response(proc.stdout)
+                if runner_name == "agy"
+                else proc.stdout.strip()
+            )
+            if output_text:
+                parts.append(f"Output:\n```text\n{output_text[:900]}\n```")
             if test_proc is not None:
                 parts.append(f"Tests (`pytest -q`): exit `{test_proc.returncode}`\n```text\n{test_proc.stdout.strip()[:400]}\n```")
             if diff_proc.stdout.strip():
