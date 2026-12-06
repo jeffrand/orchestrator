@@ -23,6 +23,7 @@
       <nav class="topbar-actions" aria-label="Game controls">
         <div class="segmented" role="group" aria-label="Game mode">
           <button type="button" class="seg-btn is-active" id="modePvpBtn" data-mode="pvp" aria-pressed="true">2 Players</button>
+          <button type="button" class="seg-btn" id="modeOnlineBtn" data-mode="online" aria-pressed="false">Online</button>
           <button type="button" class="seg-btn" id="modeBotBtn" data-mode="bot" aria-pressed="false">vs AI</button>
         </div>
         <button type="button" class="icon-btn" id="rulesBtn" aria-haspopup="dialog">Rules</button>
@@ -32,6 +33,53 @@
     </header>
 
     <main class="main-layout">
+      <!-- Online Multiplayer Room Bar -->
+      <section class="online-panel" id="onlinePanel" hidden aria-label="Online multiplayer room">
+        <!-- Lobby view (create or join a room) -->
+        <div class="online-lobby" id="onlineLobby">
+          <div class="online-lobby-row">
+            <label class="inline-field">
+              <span>Your Name</span>
+              <input type="text" id="onlineNameInput" maxlength="20" placeholder="Your name" autocomplete="off">
+            </label>
+            <button type="button" class="primary-btn" id="createRoomBtn">Create Room</button>
+            <span class="lobby-divider" aria-hidden="true">or</span>
+            <form class="join-form" id="joinRoomForm">
+              <input
+                type="text"
+                id="joinCodeInput"
+                maxlength="10"
+                placeholder="ROOM CODE"
+                aria-label="Room code"
+                autocomplete="off"
+              >
+              <button type="submit" class="icon-btn">Join</button>
+            </form>
+          </div>
+          <p class="online-hint">
+            Create a room to get a shareable link—play live from two separate devices.
+          </p>
+        </div>
+
+        <!-- Connected room status bar -->
+        <div class="online-room-bar" id="onlineRoomBar" hidden>
+          <div class="room-info">
+            <span class="room-code-badge" id="roomCodeBadge">ROOM ------</span>
+            <span class="seat-badge" id="seatBadge">You: Player 1</span>
+            <span class="presence-pill" id="presencePill">
+              <span class="presence-dot" id="presenceDot" aria-hidden="true"></span>
+              <span id="presenceText">Waiting for opponent…</span>
+            </span>
+          </div>
+          <div class="room-actions">
+            <button type="button" class="primary-btn btn-sm" id="copyInviteBtn">Copy Invite Link</button>
+            <button type="button" class="ghost-btn" id="leaveRoomBtn">Leave</button>
+          </div>
+        </div>
+
+        <div class="online-alert" id="onlineAlert" hidden role="alert"></div>
+      </section>
+
       <!-- Scoreboard & Turn Strip -->
       <section class="scoreboard" aria-label="Scoreboard">
         <article class="player-card player-1 is-active" id="playerCard0">
@@ -111,7 +159,7 @@
       <!-- On-screen Keyboard -->
       <section class="keyboard-section" aria-label="Letter keyboard">
         <div class="keyboard" id="keyboard" role="group" aria-label="Alphabet keys"></div>
-        <p class="keyboard-hint">
+        <p class="keyboard-hint" id="keyboardHint">
           Type <strong>A–Z</strong> on your keyboard or tap a letter above · Press <strong>Enter</strong> for next round
         </p>
       </section>
@@ -138,7 +186,7 @@
         <button type="button" class="close-btn" data-close-dialog aria-label="Close rules">✕</button>
       </div>
       <div class="modal-body">
-        <p class="lead">Two players take turns adding <strong>one letter at a time</strong> to the end of a growing word.</p>
+        <p class="lead">Two players take turns adding <strong>one letter at a time</strong> to the end of a growing word—either on one device or live across two devices using an <strong>Online</strong> room link.</p>
         <ul class="rule-list">
           <li>
             <strong>Don't finish the word:</strong> If your letter completes a real English word and <em>no more letters can possibly be added</em> to extend it, <strong>you lose</strong>.
@@ -200,7 +248,7 @@
           </select>
         </label>
         <label class="field">
-          <span>Turn Timer</span>
+          <span>Turn Timer (Local / AI)</span>
           <select id="selectTimer">
             <option value="0" selected>Off (Relaxed)</option>
             <option value="15">15 Seconds</option>

@@ -23,6 +23,10 @@
   --danger-soft: #fef1f1;
   --danger-border: #f8c4c4;
 
+  --warn: #b45309;
+  --warn-soft: #fef6e7;
+  --warn-border: #f5d08a;
+
   --tile-bg: #fffdf9;
   --tile-shadow: 0 3px 0 #d9d0c1, 0 6px 14px rgba(24, 23, 21, 0.06);
   --key-bg: #ffffff;
@@ -57,6 +61,10 @@
   --danger: #ff6b6b;
   --danger-soft: #391a1a;
   --danger-border: #6e2d2d;
+
+  --warn: #f6b74b;
+  --warn-soft: #352714;
+  --warn-border: #6b4e22;
 
   --tile-bg: #272420;
   --tile-shadow: 0 3px 0 #100f0d, 0 6px 14px rgba(0, 0, 0, 0.35);
@@ -262,6 +270,192 @@ body {
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+/* Online Multiplayer Room Panel */
+.online-panel {
+  background: var(--surface);
+  border: 1.5px solid var(--border);
+  border-radius: 14px;
+  padding: 13px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.online-lobby {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.online-lobby-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.inline-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+}
+
+.inline-field input,
+.join-form input {
+  font: inherit;
+  font-size: 0.88rem;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: normal;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--ink);
+  width: 168px;
+}
+
+.join-form {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.join-form input {
+  width: 126px;
+  font-family: var(--font-mono);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.lobby-divider {
+  font-size: 0.8rem;
+  color: var(--ink-muted);
+  padding: 0 4px 9px;
+}
+
+.online-hint {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--ink-muted);
+}
+
+.online-room-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.room-info {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+
+.room-code-badge {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-strong);
+}
+
+.seat-badge {
+  font-size: 0.78rem;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.seat-badge.seat-0 {
+  color: var(--p1);
+  background: var(--p1-soft);
+  border-color: var(--p1-border);
+}
+
+.seat-badge.seat-1 {
+  color: var(--p2);
+  background: var(--p2-soft);
+  border-color: var(--p2-border);
+}
+
+.presence-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.presence-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+
+.presence-dot.is-ready {
+  background: var(--safe);
+}
+
+.presence-dot.is-offline {
+  background: var(--danger);
+}
+
+.room-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-sm {
+  padding: 6px 12px;
+  font-size: 0.8rem;
+}
+
+.online-alert {
+  font-size: 0.82rem;
+  font-weight: 600;
+  padding: 8px 11px;
+  border-radius: 9px;
+  color: var(--danger);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+}
+
+.waiting-invite-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.waiting-invite-url {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  color: var(--ink);
+  word-break: break-all;
 }
 
 /* Scoreboard */
