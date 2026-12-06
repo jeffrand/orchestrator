@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -83,10 +84,15 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
     },
     {
         "name": "project-add",
-        "description": "Create a #proj-<name> channel and bind/init its local git repo",
+        "description": "Create #proj-<name> and create or connect its GitHub/local repo",
         "options": [
             {"name": "name", "description": "Short project name (e.g. webapp)", "type": 3, "required": True},
-            {"name": "repo", "description": "Optional local git repo path (defaults to ~/teamwork_projects/<name>)", "type": 3, "required": False},
+            {
+                "name": "repo",
+                "description": "Existing GitHub repo (owner/name or URL) or local path; omit to create a private GitHub repo",
+                "type": 3,
+                "required": False,
+            },
             {
                 "name": "type",
                 "description": "Channel type (default: text)",
@@ -475,6 +481,95 @@ class DiscordGatewayClient:
 
         return None
 
+    @staticmethod
+    def _setup_project_repo(raw_name: str, raw_repo: str) -> tuple[Path, str]:
+        """Connect an existing GitHub/local repo or initialize a new repo + private GitHub remote."""
+        gh_bin = shutil.which("gh")
+        is_remote = bool(
+            raw_repo
+            and (
+                raw_repo.startswith(("https://", "http://", "git@", "ssh://"))
+                or (
+                    not raw_repo.startswith(("/", "~", "."))
+                    and bool(re.match(r"^[\w.-]+/[\w.-]+$", raw_repo))
+                )
+            )
+        )
+
+        if is_remote:
+            repo_path = (Path.home() / "teamwork_projects" / raw_name).resolve()
+            if not (repo_path / ".git").exists():
+                repo_path.parent.mkdir(parents=True, exist_ok=True)
+                if gh_bin and not raw_repo.startswith(("https://", "http://", "git@", "ssh://")):
+                    proc = subprocess.run(
+                        [gh_bin, "repo", "clone", raw_repo, str(repo_path)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                else:
+                    proc = subprocess.run(
+                        ["git", "clone", raw_repo, str(repo_path)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                if proc.returncode != 0:
+                    raise RuntimeError((proc.stderr or proc.stdout).strip()[:240] or f"Failed to clone {raw_repo}")
+            return repo_path, f"Connected existing repo `{raw_repo}`"
+
+        repo_path = (
+            Path(raw_repo).expanduser().resolve()
+            if raw_repo
+            else (Path.home() / "teamwork_projects" / raw_name).resolve()
+        )
+        if not (repo_path / ".git").exists():
+            repo_path.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_path), check=True, capture_output=True)
+            readme = repo_path / "README.md"
+            if not readme.exists():
+                readme.write_text(f"# {raw_name}\n", encoding="utf-8")
+                subprocess.run(["git", "add", "README.md"], cwd=str(repo_path), check=True, capture_output=True)
+                subprocess.run(
+                    ["git", "commit", "-m", "Initial commit"],
+                    cwd=str(repo_path),
+                    check=True,
+                    capture_output=True,
+                )
+
+        origin_check = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if origin_check.returncode == 0 and origin_check.stdout.strip():
+            return repo_path, f"Connected local repo with origin `{origin_check.stdout.strip()}`"
+
+        if gh_bin:
+            gh_create = subprocess.run(
+                [gh_bin, "repo", "create", raw_name, "--private", "--source=.", "--remote=origin", "--push"],
+                cwd=str(repo_path),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if gh_create.returncode == 0:
+                origin_after = subprocess.run(
+                    ["git", "remote", "get-url", "origin"],
+                    cwd=str(repo_path),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                url = origin_after.stdout.strip() or gh_create.stdout.strip()
+                return repo_path, f"Created private GitHub repo `{url}`"
+            err = (gh_create.stderr or gh_create.stdout).strip()[:160]
+            return repo_path, f"Local repo ready (GitHub repo skipped: `{err}`)"
+
+        return repo_path, "Local repo ready (`gh` not installed; no GitHub remote created)"
+
     async def _handle_interaction(self, data: dict[str, Any]) -> TaskEventEnvelope | None:
         interaction_id = str(data["id"])
         interaction_token = str(data["token"])
@@ -524,24 +619,14 @@ class DiscordGatewayClient:
                 return None
 
             raw_repo = str(options.get("repo") or "").strip()
-            repo_path = (
-                Path(raw_repo).expanduser().resolve()
-                if raw_repo
-                else (Path.home() / "teamwork_projects" / raw_name).resolve()
-            )
-            if not (repo_path / ".git").exists():
-                repo_path.mkdir(parents=True, exist_ok=True)
-                subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_path), check=True, capture_output=True)
-                readme = repo_path / "README.md"
-                if not readme.exists():
-                    readme.write_text(f"# {raw_name}\n", encoding="utf-8")
-                    subprocess.run(["git", "add", "README.md"], cwd=str(repo_path), check=True, capture_output=True)
-                    subprocess.run(
-                        ["git", "commit", "-m", "Initial commit"],
-                        cwd=str(repo_path),
-                        check=True,
-                        capture_output=True,
-                    )
+            try:
+                repo_path, repo_note = await asyncio.to_thread(self._setup_project_repo, raw_name, raw_repo)
+            except Exception as exc:
+                await self.rest.edit_original_interaction(
+                    interaction_token,
+                    f"Failed to set up repo for `{raw_name}`: `{exc}`",
+                )
+                return None
 
             ch_type = str(options.get("type") or "text").lower()
             if ch_type not in {"text", "forum"}:
@@ -577,7 +662,7 @@ class DiscordGatewayClient:
             self.projects.register(proj)
             await self.rest.edit_original_interaction(
                 interaction_token,
-                f"Created <#{new_ch_id}> and registered project `{raw_name}` -> `{repo_path}`.",
+                f"Created <#{new_ch_id}> and registered project `{raw_name}` -> `{repo_path}` ({repo_note}).",
             )
             return None
 

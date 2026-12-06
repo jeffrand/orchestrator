@@ -170,3 +170,16 @@ def test_status_embed_includes_review_pr_field(tmp_path: Path) -> None:
     )
     field_map = {f["name"]: f["value"] for f in embed["fields"]}
     assert field_map["Review PR"] == "https://github.com/jeffrand/orchestrator/pull/42"
+
+
+def test_setup_project_repo_connects_local_and_origin(tmp_path: Path) -> None:
+    from orchestrator.discord_bridge import DiscordGatewayClient
+
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+
+    local = tmp_path / "myproj"
+    subprocess.run(["git", "clone", str(bare), str(local)], check=True, capture_output=True)
+    path, note = DiscordGatewayClient._setup_project_repo("myproj", str(local))
+    assert path == local.resolve()
+    assert "origin" in note
