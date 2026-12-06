@@ -798,6 +798,7 @@ class HostCoordinator:
                 return
             branch = wt_mgr.branch_name(tid, track)
             pr_note = ""
+            pr_url = ""
             gh_bin = shutil.which("gh")
             if pushed and gh_bin:
                 view_proc = await asyncio.to_thread(
@@ -808,13 +809,14 @@ class HostCoordinator:
                     text=True,
                     check=False,
                 )
-                pr_url = ""
                 is_draft = False
+                pr_state = ""
                 if view_proc.returncode == 0 and view_proc.stdout.strip():
                     try:
                         info = json.loads(view_proc.stdout)
                         pr_url = str(info.get("url") or "")
                         is_draft = bool(info.get("isDraft"))
+                        pr_state = str(info.get("state") or "").upper()
                     except json.JSONDecodeError:
                         pass
                 if not pr_url:
@@ -841,27 +843,30 @@ class HostCoordinator:
                     if pr_proc.returncode == 0 and pr_proc.stdout.strip():
                         pr_url = pr_proc.stdout.strip().splitlines()[-1]
                 if pr_url:
-                    if is_draft:
-                        await asyncio.to_thread(
+                    if pr_state == "MERGED":
+                        pr_note = f"\nPR already merged: {pr_url}"
+                    else:
+                        if is_draft:
+                            await asyncio.to_thread(
+                                subprocess.run,
+                                [gh_bin, "pr", "ready", branch],
+                                cwd=str(wt_path),
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                            )
+                        merge_proc = await asyncio.to_thread(
                             subprocess.run,
-                            [gh_bin, "pr", "ready", branch],
+                            [gh_bin, "pr", "merge", branch, "--squash", "--delete-branch"],
                             cwd=str(wt_path),
                             capture_output=True,
                             text=True,
                             check=False,
                         )
-                    merge_proc = await asyncio.to_thread(
-                        subprocess.run,
-                        [gh_bin, "pr", "merge", branch, "--squash", "--delete-branch"],
-                        cwd=str(wt_path),
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    if merge_proc.returncode == 0:
-                        pr_note = f"\nPR merged: {pr_url}"
-                    else:
-                        pr_note = f"\nPR ready: {pr_url} (auto-merge skipped: {(merge_proc.stderr or merge_proc.stdout).strip()[:160]})"
+                        if merge_proc.returncode == 0:
+                            pr_note = f"\nPR merged: {pr_url}"
+                        else:
+                            pr_note = f"\nPR ready: {pr_url} (auto-merge skipped: {(merge_proc.stderr or merge_proc.stdout).strip()[:160]})"
             elif pushed:
                 pr_note = f"\nBranch pushed: `{branch}` (install/auth `gh` for auto-PR creation)"
 
@@ -876,6 +881,7 @@ class HostCoordinator:
                     payload=EventPayload(
                         summary=f"Approved `{tid}` (commit `{sha}`, pushed=`{pushed}`).{pr_note}",
                         sha=sha,
+                        pr_url=pr_url or None,
                         workflow_status="done" if pushed else "re_integrating",
                     ),
                 ),
