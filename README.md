@@ -1,6 +1,30 @@
 # Dev AI System Technical Plan
 
-**Bottom line:** One Discord control plane drives multi-model **Google Antigravity** (`agy`) and **`agent-swarm` (Redis Streams)** workers across isolated containers, Git worktrees, and stacked PRs—with live per-project web dashboards (`/projects/<name>`), SVG task-dependency DAGs, and interactive `@mention` Q&A thread resume.
+**Bottom line:** One Discord control plane drives multi-model **Google Antigravity** (`agy`) and **`agent-swarm` (Redis Streams)** workers across isolated containers, Git worktrees, live external preview URLs (`/preview/<target_id>/`), and stacked PRs—with live per-project web dashboards (`/projects/<name>`), SVG task-dependency DAGs, and natural-language `@orchestrator` mention routing.
+
+---
+
+## What "LLM-Native" Means Beyond Writing Code
+
+Writing code and opening PRs is only ~15% of shipping software. A truly **LLM-native workflow** shifts the human from **operator** to **reviewer of taste, tradeoffs, and intent** across the entire product lifecycle:
+
+1. **Discovery via Throwaway Prototypes (Before Committing to Production Code)** — Instead of writing a rigid spec upfront, drop a 1-sentence problem; the system interviews you with sharp tradeoff questions, spins up 2–3 clickable throwaway prototypes on live external URLs, lets you feel the directions, and distills the winner into a living spec.
+2. **Synthetic Users & Visual UX Critique (Verification Beyond Unit Tests)** — Instead of stopping at `pytest` and `HTTP 200`, synthetic user personas (first-time mobile user, power user, adversarial tester) exercise the live `/preview/` URL, paired with a Vision LLM design critique that catches layout/contrast/flow bugs and repairs them autonomously before paging a human.
+3. **Decision Memos & Evals-as-Specs (Reviewing Judgment, Not Raw Diffs)** — Every task defines what "good" means (correctness, UX polish, simplicity, edge cases). Review surfaces a concise decision brief—side-by-side screenshots, rubric scores, why Track A beat Track B, and the 2 riskiest architectural calls—instead of a 3,000-line diff.
+4. **Autonomous Post-Merge Ops & Error-to-PR Self-Healing** — The workflow does not stop at `Done — PR Merged`. It watches `#errors` and live runtime logs, reproduces failures in an isolated worktree, adds a regression test, verifies the fix, and posts a ready-to-merge fix PR.
+5. **Compounding Institutional Memory & Self-Evolving Workflow** — Every `/steer` correction, PR review comment, and `Kill Hypothesis` reason becomes an active eval regression or workflow rule, and recurring orchestration friction turns into self-proposed PRs (`#feedback` → `/reload`).
+6. **Audience-Ready Artifacts Automatically** — Every shipped stage outputs stakeholder-ready proof by default: a live external preview link, visual before/after changelog, docs verified against the running app, and a short demo summary.
+
+| Lifecycle Phase | Traditional Coding-Agent Wrapper | Full-Lifecycle LLM-Native Target |
+|---|---|---|
+| **Discovery & Spec** | Human writes detailed `/task` prompt | Interviews you → spins up **live throwaway prototypes** before committing |
+| **Build** | One-shot 1- or 2-track code generation | Dynamic decomposition + **bounded auto-repair** on test/build failure |
+| **Verification** | `pytest` + `HTTP 200` + DOM count | **Synthetic user personas** + **Vision UX critique** on live external `/preview/` |
+| **Human Review** | PR link + raw diff + line-count score | **Decision brief**: side-by-side visuals, rubric scores, risk callouts, live URL |
+| **Post-Merge / Ops** | Ends at `Done` | Watches `#errors`/logs → auto-reproduces → opens verified fix PR |
+| **Memory / Meta** | Append-only notes | Turns steers/kills into **active regression evals & self-upgrades** |
+
+---
 
 **Core architectural bets & tradeoffs:**
 - **Outbound Discord Gateway v10 over HTTP webhooks:** Receives thread replies (`MESSAGE_CREATE`) and reactions natively behind NAT without exposing public webhook endpoints.
