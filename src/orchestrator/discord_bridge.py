@@ -31,7 +31,7 @@ from orchestrator.ic1 import (
     open_artifact_nofollow,
 )
 from orchestrator.mention_router import RoutedIntent, route_mention_intent, strip_bot_mention
-from orchestrator.preview import PREVIEWS_REDIS_KEY, PreviewManager
+from orchestrator.preview import PREVIEWS_REDIS_KEY, PreviewManager, ensure_preview_config
 from orchestrator.projects import ProjectConfig, ProjectRegistry
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
@@ -1087,7 +1087,13 @@ class DiscordGatewayClient:
             readme = repo_path / "README.md"
             if not readme.exists():
                 readme.write_text(f"# {raw_name}\n", encoding="utf-8")
-            subprocess.run(["git", "add", ".gitignore", "README.md"], cwd=str(repo_path), check=True, capture_output=True)
+            ensure_preview_config(repo_path, project_name=raw_name)
+            subprocess.run(
+                ["git", "add", ".gitignore", "README.md", ".orchestrator"],
+                cwd=str(repo_path),
+                check=True,
+                capture_output=True,
+            )
             subprocess.run(
                 ["git", "commit", "-m", "Initial commit"],
                 cwd=str(repo_path),
@@ -1264,9 +1270,12 @@ class DiscordGatewayClient:
                 feedback_mode=self._is_feedback_channel_name(raw_name),
             )
             self.projects.register(proj)
+            _, preview_status = await asyncio.to_thread(
+                ensure_preview_config, repo_path, project_name=raw_name
+            )
             await self.rest.edit_original_interaction(
                 interaction_token,
-                f"Created <#{new_ch_id}> and registered project `{raw_name}` -> `{repo_path}` ({repo_note}).",
+                f"Created <#{new_ch_id}> and registered project `{raw_name}` -> `{repo_path}` ({repo_note}; preview config: `{preview_status}`).",
             )
             return None
 

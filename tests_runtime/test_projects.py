@@ -103,6 +103,8 @@ async def test_slash_project_add_creates_forum_and_inits_repo(redis_url: str, tm
         )
         assert env is None
         assert (new_repo / ".git").is_dir()
+        assert (new_repo / ".orchestrator" / "preview.json").is_file()
+        assert (new_repo / ".orchestrator" / "preview_placeholder" / "index.html").is_file()
         saved = reg.get_by_channel("777888999")
         assert saved is not None
         assert saved.name == "brand-new-app"
@@ -110,3 +112,44 @@ async def test_slash_project_add_creates_forum_and_inits_repo(redis_url: str, tm
     finally:
         await rest.close()
         await bus.close()
+
+
+def test_cli_project_add_and_ensure_previews(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from orchestrator import cli
+
+    reg_path = tmp_path / "projects.json"
+    monkeypatch.setattr(cli, "ProjectRegistry", lambda: ProjectRegistry(reg_path))
+
+    split_repo = tmp_path / "split-app"
+    (split_repo / "web").mkdir(parents=True)
+    (split_repo / "backend").mkdir(parents=True)
+    (split_repo / "web" / "package.json").write_text(
+        json.dumps({"scripts": {"dev": "nuxt dev --port 3001"}}),
+        encoding="utf-8",
+    )
+    (split_repo / "backend" / "manage.py").write_text("# django\n", encoding="utf-8")
+
+    rc = cli.main(["project", "add", "split-app", "--repo", str(split_repo), "--channel-id", "chan_split"])
+    assert rc == 0
+    cfg_file = split_repo / ".orchestrator" / "preview.json"
+    assert cfg_file.is_file()
+    cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert cfg["kind"] == "detected"
+    assert cfg["cwd"] == "web"
+    assert len(cfg["companions"]) == 1
+    assert cfg["companions"][0]["cwd"] == "backend"
+
+    # Also test ensure-previews on a previously registered repo that lacked preview.json
+    plain_repo = tmp_path / "plain-app"
+    plain_repo.mkdir()
+    (plain_repo / "README.md").write_text("# Plain\n", encoding="utf-8")
+    ProjectRegistry(reg_path).register(
+        ProjectConfig(name="plain-app", channel_id="chan_plain", repo_root=str(plain_repo), channel_type="text")
+    )
+    rc2 = cli.main(["project", "ensure-previews"])
+    assert rc2 == 0
+    assert (plain_repo / ".orchestrator" / "preview.json").is_file()
+    plain_cfg = json.loads((plain_repo / ".orchestrator" / "preview.json").read_text(encoding="utf-8"))
+    assert plain_cfg["kind"] == "placeholder"

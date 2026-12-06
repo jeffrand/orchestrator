@@ -16,6 +16,8 @@ from orchestrator.preview import (
     PREVIEWS_REDIS_KEY,
     PreviewManager,
     detect_preview_command,
+    detect_preview_plan,
+    ensure_preview_config,
     rewrite_html_for_preview,
     should_browser_verify,
     verify_preview_in_browser,
@@ -266,3 +268,179 @@ def test_verify_preview_in_browser_live_local_server(redis_url: str, tmp_path: P
         assert stored["browser_verification"]["passed"] is True
     finally:
         mgr.stop_preview("demo-site")
+
+
+def test_detect_split_fullstack_web_and_backend(tmp_path: Path) -> None:
+    repo = tmp_path / "prompt-instead"
+    (repo / "web").mkdir(parents=True)
+    (repo / "backend").mkdir(parents=True)
+    (repo / "web" / "package.json").write_text(
+        json.dumps({"scripts": {"dev": "nuxt dev --port 3001", "build": "nuxt build"}}),
+        encoding="utf-8",
+    )
+    (repo / "backend" / "manage.py").write_text("#!/usr/bin/env python\n", encoding="utf-8")
+    (repo / "backend" / "requirements.txt").write_text("django>=5.0\n", encoding="utf-8")
+
+    plan = detect_preview_plan(repo, 9777)
+    assert plan is not None
+    assert plan.is_placeholder is False
+    assert plan.primary.cwd == (repo / "web").resolve()
+    assert "--port" in plan.primary.cmd and "9777" in plan.primary.cmd
+    assert "3001" not in plan.primary.cmd
+    assert plan.primary.setup_check_path == "node_modules"
+    assert len(plan.companions) == 1
+
+    backend = plan.companions[0]
+    assert backend.name == "backend"
+    assert backend.cwd == (repo / "backend").resolve()
+    assert "manage.py" in backend.cmd and "runserver" in backend.cmd
+    assert f"127.0.0.1:{backend.port}" in backend.cmd
+    assert backend.setup_import_check == "django"
+    assert plan.primary.env["NUXT_API_PROXY_TARGET"] == f"http://127.0.0.1:{backend.port}"
+
+
+def test_ensure_preview_config_placeholder_and_auto_upgrade(redis_url: str, tmp_path: Path) -> None:
+    repo = tmp_path / "fresh-project"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Fresh Project\nHello from README.\n", encoding="utf-8")
+
+    cfg_path, status = ensure_preview_config(repo, project_name="fresh-project")
+    assert status == "placeholder"
+    assert cfg_path.is_file()
+    assert (repo / ".orchestrator" / "preview_placeholder" / "index.html").is_file()
+
+    # Placeholder starts cleanly and serves HTTP 200 with project name & README
+    mgr = PreviewManager(redis_url)
+    try:
+        meta = mgr.start_preview("fresh-project", repo, project="fresh-project")
+        assert meta["status"] == "running"
+        with urllib.request.urlopen(meta["local_url"] + "/", timeout=2.0) as resp:
+            body = resp.read().decode("utf-8")
+            assert resp.status == 200
+            assert "fresh-project" in body
+            assert "Hello from README." in body
+    finally:
+        mgr.stop_preview("fresh-project")
+
+    # Once a real app is added, detect_preview_plan prefers it and ensure_preview_config upgrades
+    (repo / "index.html").write_text("<h1>Real App</h1>", encoding="utf-8")
+    plan = detect_preview_plan(repo, 9888)
+    assert plan is not None and plan.is_placeholder is False
+    _, upgrade_status = ensure_preview_config(repo, project_name="fresh-project")
+    assert upgrade_status == "upgraded"
+    saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert saved["kind"] == "detected"
+
+    # Non-placeholder configs are preserved unless force=True
+    custom_cfg = {"cmd": ["echo", "custom"], "env": {}}
+    cfg_path.write_text(json.dumps(custom_cfg), encoding="utf-8")
+    _, keep_status = ensure_preview_config(repo, project_name="fresh-project")
+    assert keep_status == "existing"
+    assert json.loads(cfg_path.read_text(encoding="utf-8"))["cmd"] == ["echo", "custom"]
+
+
+def test_preview_manager_companion_lifecycle_and_cleanup(redis_url: str, tmp_path: Path) -> None:
+    repo = tmp_path / "fullstack"
+    (repo / "web").mkdir(parents=True)
+    (repo / "api").mkdir(parents=True)
+    (repo / "web" / "index.html").write_text("<h1>Frontend</h1>", encoding="utf-8")
+    (repo / "api" / "health.json").write_text('{"ok": true}', encoding="utf-8")
+    (repo / ".orchestrator").mkdir(parents=True)
+    (repo / ".orchestrator" / "preview.json").write_text(
+        json.dumps(
+            {
+                "cwd": "web",
+                "cmd": ["{sys_python}", "-m", "http.server", "{port}", "--bind", "127.0.0.1"],
+                "env": {"API_PROXY_TARGET": "http://127.0.0.1:{backend_port}"},
+                "companions": [
+                    {
+                        "name": "backend",
+                        "cwd": "api",
+                        "cmd": ["{sys_python}", "-m", "http.server", "{port}", "--bind", "127.0.0.1"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mgr = PreviewManager(redis_url)
+    try:
+        meta = mgr.start_preview("fullstack", repo, project="fullstack")
+        assert meta["status"] == "running"
+        assert len(meta["companion_pids"]) == 1
+        assert len(meta["companions"]) == 1
+        backend_port = meta["companions"][0]["port"]
+        backend_pid = meta["companions"][0]["pid"]
+
+        with urllib.request.urlopen(meta["local_url"] + "/index.html", timeout=2.0) as resp:
+            assert resp.status == 200
+            assert b"Frontend" in resp.read()
+        with urllib.request.urlopen(f"http://127.0.0.1:{backend_port}/health.json", timeout=2.0) as resp:
+            assert resp.status == 200
+            assert b'"ok": true' in resp.read()
+
+        assert mgr.stop_preview("fullstack") is True
+        with pytest.raises(OSError):
+            os.kill(meta["pid"], 0)
+        with pytest.raises(OSError):
+            os.kill(backend_pid, 0)
+    finally:
+        mgr.stop_preview("fullstack")
+
+
+def test_dashboard_proxy_spa_assets_referer_and_cookie(redis_url: str, tmp_path: Path) -> None:
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    from orchestrator.web_dashboard import make_handler
+
+    repo = tmp_path / "nuxt-demo"
+    (repo / "_nuxt").mkdir(parents=True)
+    (repo / "index.html").write_text(
+        '<!doctype html><html><head><script src="/_nuxt/entry.js"></script></head><body><h1>Nuxt Demo</h1></body></html>',
+        encoding="utf-8",
+    )
+    (repo / "_nuxt" / "entry.js").write_text("console.log('nuxt-ok');", encoding="utf-8")
+
+    reg = ProjectRegistry(tmp_path / "projects.json")
+    reg.register(ProjectConfig(name="nuxt-demo", channel_id="chan-nuxt", repo_root=str(repo)))
+    mgr = PreviewManager(redis_url)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(redis_url, registry=reg, preview_manager=mgr))
+    dash_port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. Requesting /preview/nuxt-demo/ auto-starts preview, rewrites /_nuxt/ src, and sets cookie
+        with urllib.request.urlopen(f"http://127.0.0.1:{dash_port}/preview/nuxt-demo/", timeout=5.0) as resp:
+            assert resp.status == 200
+            body = resp.read().decode("utf-8")
+            set_cookie = resp.headers.get("Set-Cookie", "")
+            assert 'src="/preview/nuxt-demo/_nuxt/entry.js"' in body
+            assert "orchestrator_preview_target=nuxt-demo" in set_cookie
+
+        # 2. Requesting /_nuxt/entry.js via Referer header proxies to preview
+        req_ref = urllib.request.Request(
+            f"http://127.0.0.1:{dash_port}/_nuxt/entry.js",
+            headers={"Referer": f"http://127.0.0.1:{dash_port}/preview/nuxt-demo/"},
+        )
+        with urllib.request.urlopen(req_ref, timeout=5.0) as resp:
+            assert resp.status == 200
+            assert b"nuxt-ok" in resp.read()
+
+        # 3. Requesting /_nuxt/entry.js via preview cookie (nested ES module import) also proxies
+        req_cookie = urllib.request.Request(
+            f"http://127.0.0.1:{dash_port}/_nuxt/entry.js",
+            headers={
+                "Referer": f"http://127.0.0.1:{dash_port}/_nuxt/other.js",
+                "Cookie": "orchestrator_preview_target=nuxt-demo",
+            },
+        )
+        with urllib.request.urlopen(req_cookie, timeout=5.0) as resp:
+            assert resp.status == 200
+            assert b"nuxt-ok" in resp.read()
+    finally:
+        mgr.stop_preview("nuxt-demo")
+        server.shutdown()
+        server.server_close()
