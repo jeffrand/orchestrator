@@ -37,7 +37,8 @@ class WorktreeManager:
             check=False,
         )
         if proc.returncode != 0:
-            raise RuntimeError(f"git {' '.join(args)} failed ({proc.returncode}): {proc.stderr.strip()}")
+            detail = (proc.stderr or proc.stdout).strip()
+            raise RuntimeError(f"git {' '.join(args)} failed ({proc.returncode}): {detail}")
         return proc.stdout.strip()
 
     @staticmethod
@@ -145,9 +146,9 @@ class WorktreeManager:
                 self._run_git(["reset", "-q", "--", excluded], cwd=wt_path)
             except RuntimeError:
                 pass
-        status = self._run_git(["status", "--porcelain"], cwd=wt_path)
+        staged = self._run_git(["diff", "--cached", "--name-only"], cwd=wt_path)
         committed = False
-        if status.strip():
+        if staged.strip():
             self._run_git(["commit", "-m", message], cwd=wt_path)
             committed = True
 

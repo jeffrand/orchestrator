@@ -326,3 +326,18 @@ async def test_in_review_verdict_still_prompts_approve_while_done_verdict_with_a
     finally:
         await rest.close()
         await bus.close()
+
+
+def test_commit_and_push_skips_empty_commit_when_only_artifacts_modified(temp_git_repo: Path) -> None:
+    wt_mgr = WorktreeManager(temp_git_repo)
+    handle = wt_mgr.create_worktree("art-only-1234", "track-main")
+    brief = handle.path / ".artifacts" / "reports" / "brief.md"
+    brief.write_text("initial\n", encoding="utf-8")
+    # Force-track .artifacts/reports/brief.md then modify it (reproducing the blocked-approve bug)
+    subprocess.run(["git", "add", "-f", ".artifacts/reports/brief.md"], cwd=str(handle.path), check=True)
+    subprocess.run(["git", "commit", "-m", "track artifact"], cwd=str(handle.path), check=True)
+    brief.write_text("modified\n", encoding="utf-8")
+
+    # Should NOT raise `git commit failed (1)` when only excluded .artifacts/ files are dirty
+    sha, _pushed = wt_mgr.commit_and_push("art-only-1234", "track-main", "feat: approve")
+    assert sha is not None and len(sha) >= 7
