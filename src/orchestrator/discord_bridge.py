@@ -879,15 +879,14 @@ class DiscordGatewayClient:
         }
         recent = "\n".join(f"• {line}" for line in history[-6:]) or "• Initializing..."
         pname = self.task_projects.get(task_id)
-        dash_url = (
-            f"{self.config.dashboard_url.rstrip('/')}/projects/{pname}"
-            if pname
-            else self.config.dashboard_url
-        )
+        dash_base = self.config.dashboard_url.rstrip("/")
+        dash_url = f"{dash_base}/projects/{pname}" if pname else self.config.dashboard_url
+        transcript_url = f"{dash_base}/tasks/{task_id}"
         cleaned_summary = self._sanitize_discord_text(current_summary)
         fields = [
             {"name": "Recent Progress", "value": clamp_text(recent, 1000), "inline": False},
             {"name": "Project Dashboard", "value": dash_url, "inline": True},
+            {"name": "Full Steps / Responses", "value": transcript_url, "inline": True},
         ]
         if pr_url:
             fields.append({"name": "Review PR", "value": pr_url, "inline": True})

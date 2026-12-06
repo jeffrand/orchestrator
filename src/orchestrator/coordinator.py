@@ -111,8 +111,11 @@ class HostCoordinator:
             else:
                 lines.append(f"Step `{step_idx}` • `{tool_name}`{dur_str}")
         else:
-            if full_text:
-                lines.append(f"Step `{step_idx}`{dur_str}: {full_text[:350]}")
+            body_text = full_text or str(su.get("text") or su.get("response") or "").strip()
+            if body_text:
+                lines.append(f"Step `{step_idx}`{dur_str}: {body_text[:350]}")
+            elif full_thinking:
+                lines.append(f"Step `{step_idx}`{dur_str} 💭: {full_thinking[:350]}")
             else:
                 lines.append(f"Step `{step_idx}` (`{step_type}`){dur_str}")
 
@@ -140,6 +143,12 @@ class HostCoordinator:
             diff_path.parent.mkdir(parents=True, exist_ok=True)
             diff_path.write_text(full_diff.stdout, encoding="utf-8")
             artifacts.append(diff_rel)
+
+        transcript_path = handle.path / ".artifacts" / "reports" / f"{tid}_transcript.md"
+        if transcript_path.is_file() and 0 < transcript_path.stat().st_size <= 512 * 1024:
+            transcript_rel = f".worktrees/{tid}/{track}/.artifacts/reports/{tid}_transcript.md"
+            if transcript_rel not in artifacts:
+                artifacts.append(transcript_rel)
 
         # Include newly created/modified reviewable files (e.g. SPEC.md) so Discord users can read them directly.
         porcelain = await asyncio.to_thread(
@@ -397,6 +406,7 @@ class HostCoordinator:
         raw_lines: list[str] = []
         text_buffers: dict[int, list[str]] = {}
         thinking_buffers: dict[int, list[str]] = {}
+        transcript_steps: list[dict[str, Any]] = []
 
         assert proc.stdout is not None
         while True:
@@ -444,8 +454,29 @@ class HostCoordinator:
                     thinking_buffers.setdefault(step_idx, []).append(str(su["thinking_delta"]))
 
                 if su.get("state") == "DONE" and step_type != "user_input":
-                    full_text = "".join(text_buffers.pop(step_idx, [])).strip()
+                    full_text = "".join(text_buffers.pop(step_idx, [])).strip() or str(
+                        su.get("text") or su.get("response") or ""
+                    ).strip()
                     full_thinking = "".join(thinking_buffers.pop(step_idx, [])).strip()
+                    tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                    params = tool_info.get("parameters") if isinstance(tool_info.get("parameters"), dict) else {}
+                    step_record: dict[str, Any] = {
+                        "step_index": step_idx,
+                        "step_type": step_type,
+                        "duration_seconds": su.get("duration_seconds"),
+                        "tool_name": su.get("tool_name") if step_type == "tool" else None,
+                        "tool_target": (
+                            params.get("CommandLine")
+                            or params.get("TargetFile")
+                            or params.get("Path")
+                            or params.get("Query")
+                            or ""
+                        ),
+                        "text": full_text,
+                        "thinking": full_thinking,
+                    }
+                    transcript_steps.append(step_record)
+                    await self.bus.client.rpush(f"discord:task_steps:{task_id}", json.dumps(step_record))
                     summary = self.format_step_update(su, full_text=full_text, full_thinking=full_thinking)
                     if summary:
                         is_test_cmd = step_type == "tool" and "pytest" in summary.lower()
@@ -474,6 +505,34 @@ class HostCoordinator:
             err_text = err_bytes.decode("utf-8", errors="replace").strip()
             if err_text:
                 final_response = err_text
+
+        transcript_md_lines = [f"# Task Transcript: `{task_id}` (`{worktree.branch}`)", ""]
+        if conversation_id:
+            transcript_md_lines.append(f"- **Antigravity Session:** `{conversation_id}`")
+        transcript_md_lines.append(f"- **Exit Code:** `{rc}`")
+        transcript_md_lines.append("")
+        for st in transcript_steps:
+            idx = st.get("step_index", "?")
+            stype = st.get("step_type", "step")
+            dur = st.get("duration_seconds")
+            dur_txt = f" ({dur:.1f}s)" if isinstance(dur, (int, float)) else ""
+            if st.get("tool_name"):
+                transcript_md_lines.append(f"## Step {idx} — `{st['tool_name']}`{dur_txt}")
+                if st.get("tool_target"):
+                    transcript_md_lines.append(f"```text\n{str(st['tool_target'])[:500]}\n```")
+            else:
+                transcript_md_lines.append(f"## Step {idx} — `{stype}`{dur_txt}")
+            if st.get("thinking"):
+                transcript_md_lines.append(f"**Thinking:**\n\n> " + "\n> ".join(str(st["thinking"]).splitlines()))
+            if st.get("text"):
+                transcript_md_lines.append(f"\n**Response:**\n\n{st['text']}")
+            transcript_md_lines.append("")
+        if final_response:
+            transcript_md_lines.extend(["## Final Output", "", final_response])
+        transcript_file = worktree.path / ".artifacts" / "reports" / f"{task_id}_transcript.md"
+        transcript_file.parent.mkdir(parents=True, exist_ok=True)
+        transcript_file.write_text("\n".join(transcript_md_lines), encoding="utf-8")
+
         return rc, final_response or "\n".join(raw_lines), conversation_id
         """Extract final result.response from agy stream-json output, falling back to raw stdout."""
         return last_response or stdout.strip()

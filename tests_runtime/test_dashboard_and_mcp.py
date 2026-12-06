@@ -170,6 +170,16 @@ def test_status_embed_includes_review_pr_field(tmp_path: Path) -> None:
     )
     field_map = {f["name"]: f["value"] for f in embed["fields"]}
     assert field_map["Review PR"] == "https://github.com/jeffrand/orchestrator/pull/42"
+    assert field_map["Full Steps / Responses"] == "https://dash.example.test/tasks/task_20261206_aa11bb"
+
+
+def test_format_step_update_falls_back_to_thinking_when_text_empty() -> None:
+    msg = HostCoordinator.format_step_update(
+        {"step_index": 57, "step_type": "agent_response", "duration_seconds": 67.9},
+        full_text="",
+        full_thinking="Analyzing backend/manage.py test failure in api/views.py.",
+    )
+    assert "Analyzing backend/manage.py test failure" in msg
 
 
 def test_setup_project_repo_connects_local_and_origin(tmp_path: Path) -> None:

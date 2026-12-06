@@ -281,7 +281,7 @@ function render() {
         const last = t.events[t.events.length - 1];
         const msg = last ? esc((last.payload || {}).summary || '').slice(0,140) : '';
         const deps = (t.depends_on && t.depends_on.length) ? `<div><small>Depends on: ${esc(t.depends_on.join(', '))}</small></div>` : '';
-        return `<div class="card"><div><span class="badge">${esc(t.task_id)}</span><span class="badge proj-badge">${esc(t.project)}</span></div>${deps}<pre>${msg}</pre></div>`;
+        return `<div class="card"><div><a href="/tasks/${encodeURIComponent(t.task_id)}" style="text-decoration:none"><span class="badge">${esc(t.task_id)}</span></a><span class="badge proj-badge">${esc(t.project)}</span></div>${deps}<pre>${msg}</pre></div>`;
       }).join('');
       return `<div class="col"><h3>${s.replace(/_/g,' ')}</h3>${items || '<span style="color:var(--muted);font-size:12px">Empty</span>'}</div>`;
     }).join('') + '</div>';
@@ -315,6 +315,95 @@ setInterval(refresh, 3000);
 """
 
 
+def fetch_task_transcript(redis_url: str, task_id: str) -> dict[str, Any]:
+    """Read live step-by-step responses & thinking + IC-1 events for a single task."""
+    client = redis.Redis.from_url(redis_url, decode_responses=True)
+    try:
+        raw_steps = client.lrange(f"discord:task_steps:{task_id}", 0, -1)
+        steps: list[dict[str, Any]] = []
+        for item in raw_steps:
+            try:
+                steps.append(json.loads(item))
+            except json.JSONDecodeError:
+                continue
+
+        project = client.hget("discord:task_projects", task_id) or "default"
+        raw_events = client.xrange(f"discord:outbound:{task_id}", "-", "+")
+        events: list[dict[str, Any]] = []
+        for _eid, fields in raw_events:
+            raw_env = fields.get("envelope")
+            if not raw_env:
+                continue
+            try:
+                env = json.loads(raw_env)
+            except json.JSONDecodeError:
+                continue
+            payload = env.get("payload") or {}
+            if isinstance(payload.get("summary"), str):
+                payload["summary"] = clean_display_text(payload["summary"])
+            events.append(env)
+        return {"task_id": task_id, "project": project, "steps": steps, "events": events}
+    finally:
+        client.close()
+
+
+TASK_TRANSCRIPT_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Task Transcript</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --purple:#a371f7; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:16px 24px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; }
+  main { max-width:960px; margin:0 auto; padding:20px 24px; }
+  .step { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px 16px; margin-bottom:12px; }
+  .step-hdr { display:flex; justify-content:space-between; font-size:13px; color:var(--accent); margin-bottom:8px; }
+  pre { white-space:pre-wrap; word-break:break-word; font-size:12px; line-height:1.45; margin:6px 0 0; color:var(--text); }
+  details { margin-top:8px; }
+  summary { cursor:pointer; color:var(--muted); font-size:12px; }
+  a { color:var(--accent); text-decoration:none; }
+</style>
+</head>
+<body>
+<header>
+  <h2 id="title" style="margin:0;font-size:16px">Task Transcript</h2>
+  <a id="back-link" href="/">← Back to Dashboard</a>
+</header>
+<main id="content">Loading steps...</main>
+<script>
+const tid = decodeURIComponent(window.location.pathname.replace(/^\\/tasks\\//, '').split('/')[0]);
+function esc(s) { return String(s||'').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+async function load() {
+  const r = await fetch(`/api/tasks/${encodeURIComponent(tid)}/transcript`);
+  const data = await r.json();
+  document.getElementById('title').textContent = `${data.task_id} (${data.project})`;
+  document.getElementById('back-link').href = `/projects/${encodeURIComponent(data.project)}`;
+  const steps = data.steps || [];
+  if (!steps.length) {
+    document.getElementById('content').innerHTML = (data.events || []).map(e =>
+      `<div class="step"><div class="step-hdr"><span>[${esc(e.kind)}] ${esc(e.source)}</span><span>${esc(e.timestamp_utc)}</span></div><pre>${esc((e.payload||{}).summary||'')}</pre></div>`
+    ).join('') || '<p style="color:var(--muted)">No steps recorded yet.</p>';
+    return;
+  }
+  document.getElementById('content').innerHTML = steps.map(st => {
+    const dur = typeof st.duration_seconds === 'number' ? ` (${st.duration_seconds.toFixed(1)}s)` : '';
+    const hdr = st.tool_name ? `Step ${st.step_index} • ${st.tool_name}${dur}` : `Step ${st.step_index} (${st.step_type})${dur}`;
+    const target = st.tool_target ? `<pre style="color:#8b949e">$ ${esc(st.tool_target)}</pre>` : '';
+    const resp = st.text ? `<pre>${esc(st.text)}</pre>` : '';
+    const think = st.thinking ? `<details><summary>Thinking</summary><pre style="color:#8b949e">${esc(st.thinking)}</pre></details>` : '';
+    return `<div class="step"><div class="step-hdr"><strong>${esc(hdr)}</strong></div>${target}${resp}${think}</div>`;
+  }).join('');
+}
+load();
+setInterval(load, 4000);
+</script>
+</body>
+</html>
+"""
+
+
 def make_handler(redis_url: str) -> type[BaseHTTPRequestHandler]:
     class DashboardHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
@@ -323,13 +412,19 @@ def make_handler(redis_url: str) -> type[BaseHTTPRequestHandler]:
                 data = fetch_dashboard_state(redis_url)
                 self._send_json(data)
                 return
+            if path.startswith("/api/tasks/") and path.endswith("/transcript"):
+                tid = unquote(path[len("/api/tasks/") : -len("/transcript")].strip("/"))
+                data = fetch_task_transcript(redis_url, tid)
+                self._send_json(data)
+                return
             if path.startswith("/api/projects/") and path.endswith("/tasks"):
                 proj = unquote(path[len("/api/projects/") : -len("/tasks")].strip("/"))
                 data = fetch_dashboard_state(redis_url, project_name=proj)
                 self._send_json(data)
                 return
 
-            body = DASHBOARD_HTML.encode("utf-8")
+            html_page = TASK_TRANSCRIPT_HTML if path.startswith("/tasks/") else DASHBOARD_HTML
+            body = html_page.encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
