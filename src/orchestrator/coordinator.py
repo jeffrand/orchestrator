@@ -16,7 +16,13 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-from orchestrator.agent_mcp import append_repo_learning, read_repo_learnings
+from orchestrator.agent_mcp import (
+    append_repo_learning,
+    format_learnings_prompt_block,
+    read_repo_learnings,
+    retrieve_relevant_learnings,
+)
+from orchestrator.changelog import generate_visual_changelog
 from orchestrator.config import OrchestratorConfig
 from orchestrator.container import ContainerResult, ContainerRunner
 from orchestrator.experiment import (
@@ -33,7 +39,9 @@ from orchestrator.ic1 import (
     TaskEventEnvelope,
     generate_task_id,
 )
+from orchestrator.ops_healer import OpsHealer
 from orchestrator.preview import PreviewManager, detect_preview_command, detect_preview_plan, should_browser_verify
+from orchestrator.ux_audit import run_ux_and_persona_audit
 from orchestrator.worktree import WorktreeHandle, WorktreeManager
 
 FEEDBACK_CLARIFY_PROMPT_NOTE = (
@@ -152,6 +160,178 @@ class HostCoordinator:
             line = f"Browser Verification: **FAIL** (`{err_txt[:160]}`)"
         saved_rel = shot_rel if shot_abs.is_file() and shot_abs.stat().st_size > 0 else None
         return res, line, saved_rel
+
+    def _resolve_preview_probe_url(self, target_id: str, fallback_url: str | None) -> str | None:
+        """Resolve direct local preview URL from PreviewManager when available, else fallback_url."""
+        try:
+            mgr = PreviewManager(self.config.redis_url, self.config)
+            info = mgr.get_preview(target_id)
+            if info and info.get("status") == "running":
+                local_url = str(info.get("local_url") or "").strip()
+                public_url = str(info.get("public_url") or "").strip()
+                if local_url:
+                    return local_url
+                if public_url:
+                    return public_url
+        except Exception:
+            pass
+        return fallback_url
+
+    @staticmethod
+    def _ux_audit_to_browser_verification(ux_audit: dict[str, Any], preview_url: str) -> dict[str, Any]:
+        return {
+            "passed": bool(ux_audit.get("passed")),
+            "url": preview_url,
+            "http_status": int(ux_audit.get("http_status") or 0),
+            "latency_ms": int(ux_audit.get("latency_ms") or 0),
+            "assets_checked": int(ux_audit.get("assets_checked") or 0),
+            "failed_assets": list(ux_audit.get("failed_assets") or []),
+            "interactive_elements": int(ux_audit.get("interactive_elements") or 0),
+            "errors": list(ux_audit.get("defects") or []),
+            "checked_at": ux_audit.get("checked_at"),
+        }
+
+    async def _best_effort_ux_audit(
+        self,
+        tid: str,
+        track: str,
+        worktree_path: Path,
+        preview_url: str | None,
+        prompt: str,
+        explicit_flag: Any = None,
+        *,
+        target_id: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str, list[str]]:
+        """Run multimodal UX & synthetic persona audit against a task preview when requested."""
+        if not preview_url or not should_browser_verify(prompt, explicit_flag):
+            return None, "", []
+        await self.bus.publish(
+            self.bus.discord_outbound_stream(tid),
+            TaskEventEnvelope(
+                task_id=tid,
+                track=track,
+                source="swarm",
+                kind="status",
+                actor=EventActor(type="agent", id="coordinator:ux-auditor"),
+                payload=EventPayload(
+                    summary=f"Running multimodal UX & persona audit against {preview_url}...",
+                    workflow_status="in_testing",
+                    preview_url=preview_url,
+                ),
+            ),
+        )
+        probe_url = await asyncio.to_thread(self._resolve_preview_probe_url, target_id or tid, preview_url)
+        shots_dir = worktree_path / ".artifacts" / "screenshots"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            ux_res = await asyncio.to_thread(
+                run_ux_and_persona_audit,
+                probe_url or preview_url,
+                prompt,
+                out_dir=shots_dir,
+            )
+        except Exception as exc:
+            ux_res = {
+                "passed": False,
+                "overall_score": 0,
+                "defects": [str(exc)],
+                "repair_instructions": [f"Fix preview/runtime error preventing UX audit: {exc}"],
+                "personas": [],
+                "http_status": 0,
+                "latency_ms": 0,
+                "assets_checked": 0,
+                "failed_assets": [],
+                "interactive_elements": 0,
+                "desktop_screenshot": None,
+                "mobile_screenshot": None,
+                "mode": "empirical",
+            }
+
+        saved_shots: list[str] = []
+        for fname in ("desktop_preview.png", "mobile_preview.png"):
+            fpath = shots_dir / fname
+            if fpath.is_file() and fpath.stat().st_size > 0:
+                saved_shots.append(f".worktrees/{tid}/{track}/.artifacts/screenshots/{fname}")
+
+        score = ux_res.get("overall_score", 0)
+        mode = ux_res.get("mode", "empirical")
+        if ux_res.get("passed"):
+            line = f"UX Audit: **PASS** (score `{score}/10`, mode `{mode}`)"
+        else:
+            defect_txt = "; ".join(str(d) for d in (ux_res.get("defects") or [])[:2]) or "audit failed"
+            line = f"UX Audit: **FAIL** (score `{score}/10`, `{defect_txt[:160]}`)"
+        return ux_res, line, saved_shots
+
+    @staticmethod
+    def _is_unrecoverable_runner_failure(
+        runner_name: str,
+        rc: int,
+        conversation_id: str,
+        output_text: str,
+    ) -> bool:
+        """Return True if auto-repair should be skipped (init-only runner or auth/empty-session crash)."""
+        if runner_name == "worktree-init":
+            return True
+        if rc != 0:
+            low = (output_text or "").lower()
+            auth_markers = (
+                "invalid api key",
+                "authentication failed",
+                "unauthorized",
+                "api key not found",
+                "not logged in",
+                "quota exceeded",
+                "credit balance is too low",
+            )
+            if not conversation_id or any(marker in low for marker in auth_markers):
+                return True
+        return False
+
+    @staticmethod
+    def _build_self_heal_prompt(
+        trigger: str,
+        attempt: int,
+        max_attempts: int,
+        *,
+        test_proc: subprocess.CompletedProcess[str] | None = None,
+        ux_audit: dict[str, Any] | None = None,
+    ) -> str:
+        """Build a focused repair prompt carrying exact pytest failures or UX audit defects."""
+        header = (
+            f"[Autonomous Self-Heal — Repair Attempt {attempt + 1}/{max_attempts}]\n"
+            f"Verification failed (`{trigger}`). Fix the root cause cleanly without breaking existing behavior.\n"
+        )
+        if trigger == "pytest_failed" and test_proc is not None:
+            stdout_snip = (test_proc.stdout or "").strip()[:2500]
+            stderr_snip = (test_proc.stderr or "").strip()[:1500]
+            body = [f"Pytest exited with code `{test_proc.returncode}`."]
+            if stdout_snip:
+                body.append(f"STDOUT:\n```text\n{stdout_snip}\n```")
+            if stderr_snip:
+                body.append(f"STDERR:\n```text\n{stderr_snip}\n```")
+            return header + "\n" + "\n\n".join(body)
+
+        if trigger == "ux_audit_failed" and isinstance(ux_audit, dict):
+            score = ux_audit.get("overall_score", 0)
+            defects = [str(d).strip() for d in (ux_audit.get("defects") or []) if str(d).strip()]
+            instructions = [
+                str(i).strip() for i in (ux_audit.get("repair_instructions") or []) if str(i).strip()
+            ]
+            body = [f"Multimodal UX & Persona Audit failed (overall score: `{score}/10`)."]
+            if defects:
+                body.append("Defects:\n" + "\n".join(f"- {d}" for d in defects[:10]))
+            if instructions:
+                body.append("Repair Instructions:\n" + "\n".join(f"- {i}" for i in instructions[:10]))
+            shots = [
+                s
+                for s in (ux_audit.get("desktop_screenshot"), ux_audit.get("mobile_screenshot"))
+                if s
+            ]
+            if shots:
+                body.append("Screenshots:\n" + "\n".join(f"- `{s}`" for s in shots))
+            return header + "\n" + "\n\n".join(body)
+
+        return header + "\nDiagnose the failure above, apply a focused fix, and verify all checks pass."
 
     @staticmethod
     def claude_available() -> str | None:
@@ -1032,6 +1212,156 @@ class HostCoordinator:
             diff_stat = f"{untracked_count} untracked file(s), {diff_lines} insertions(+)"
         return diff_lines, diff_stat
 
+    @staticmethod
+    def _capture_unified_diff(worktree_path: Path, max_chars: int = 4000) -> str:
+        """Capture tracked git diff plus untracked non-artifact file snippets, bounded to max_chars."""
+        parts: list[str] = []
+        diff_proc = subprocess.run(
+            ["git", "diff"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if diff_proc.stdout.strip():
+            parts.append(diff_proc.stdout.strip())
+
+        untracked = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        skip_prefixes = (".artifacts/", ".git/", ".venv/", "__pycache__/", "node_modules/")
+        for rel in untracked.stdout.splitlines():
+            rel = rel.strip()
+            if not rel or any(rel.startswith(p) for p in skip_prefixes):
+                continue
+            fpath = worktree_path / rel
+            if not fpath.is_file():
+                continue
+            try:
+                content = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            snippet_lines = content.splitlines()[:40]
+            body = "\n".join(f"+{ln}" for ln in snippet_lines)
+            parts.append(f"--- /dev/null\n+++ b/{rel}\n{body}")
+
+        return "\n\n".join(parts).strip()[:max_chars]
+
+    @staticmethod
+    def _preserve_track_eval_screenshot(
+        repo_root: Path,
+        worktree_path: Path,
+        tid: str,
+        track: str,
+        ux_audit: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Copy the best available track screenshot to `<repo_root>/.artifacts/evals/<tid>/<track>_preview.png`."""
+        candidates: list[Path] = []
+        if isinstance(ux_audit, dict) and ux_audit.get("desktop_screenshot"):
+            candidates.append(Path(str(ux_audit["desktop_screenshot"])))
+        shots_dir = worktree_path / ".artifacts" / "screenshots"
+        for name in ("desktop_preview.png", "app_preview.png", "browser_verify.png", "mobile_preview.png"):
+            candidates.append(shots_dir / name)
+        if shots_dir.is_dir():
+            for png in sorted(shots_dir.glob("*.png")):
+                if png not in candidates:
+                    candidates.append(png)
+
+        src = next((p for p in candidates if p.is_file() and p.stat().st_size > 0), None)
+        if src is None:
+            return None
+
+        dest_dir = repo_root / ".artifacts" / "evals" / tid
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / f"{track}_preview.png"
+        try:
+            shutil.copy2(src, dest_path)
+            return f".artifacts/evals/{tid}/{track}_preview.png"
+        except OSError:
+            return None
+
+    async def _build_approval_changelog(
+        self,
+        repo_root: Path,
+        wt_path: Path,
+        tid: str,
+        track: str,
+        *,
+        sha: str,
+        pr_url: str | None,
+        preview_url: str | None,
+    ) -> dict[str, Any] | None:
+        """Distill a stakeholder visual changelog entry without running extra git subprocesses."""
+        meta = await self.bus.client.hgetall(f"discord:task_meta:{tid}") or {}
+        title = str(meta.get("title") or "").strip()
+        summary = str(meta.get("last_summary") or "").strip()
+        diff_stat = str(meta.get("diff_stat") or "").strip()
+
+        brief_path = wt_path / ".artifacts" / "reports" / "brief.md"
+        if (not title or not summary) and brief_path.is_file():
+            try:
+                brief_lines = [
+                    ln.strip()
+                    for ln in brief_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    if ln.strip() and not ln.strip().startswith("#")
+                ]
+                if brief_lines:
+                    if not title:
+                        title = brief_lines[0][:120]
+                    if not summary:
+                        summary = "\n".join(brief_lines)[:1200]
+            except OSError:
+                pass
+
+        if not title:
+            title = f"Task {tid}"
+        if not summary:
+            summary = f"Approved {tid} (commit {sha})."
+
+        applied_learnings: list[dict[str, Any]] | None = None
+        raw_learnings = meta.get("applied_learnings")
+        if raw_learnings:
+            try:
+                parsed = json.loads(str(raw_learnings))
+                if isinstance(parsed, list):
+                    applied_learnings = [x for x in parsed if isinstance(x, dict)]
+            except json.JSONDecodeError:
+                pass
+
+        screenshot_rel: str | None = None
+        shots_dir = wt_path / ".artifacts" / "screenshots"
+        if shots_dir.is_dir():
+            for preferred in ("desktop_preview.png", "app_preview.png", "browser_verify.png", "mobile_preview.png"):
+                cand = shots_dir / preferred
+                if cand.is_file() and cand.stat().st_size > 0:
+                    screenshot_rel = f".worktrees/{tid}/{track}/.artifacts/screenshots/{preferred}"
+                    break
+            if screenshot_rel is None:
+                for cand in sorted(shots_dir.glob("*.png")):
+                    if cand.is_file() and cand.stat().st_size > 0:
+                        screenshot_rel = f".worktrees/{tid}/{track}/.artifacts/screenshots/{cand.name}"
+                        break
+
+        try:
+            return await asyncio.to_thread(
+                generate_visual_changelog,
+                repo_root,
+                tid,
+                title=title,
+                summary=summary,
+                pr_url=pr_url,
+                preview_url=preview_url,
+                screenshot_rel=screenshot_rel,
+                diff_stat=diff_stat,
+                applied_learnings=applied_learnings,
+            )
+        except Exception:
+            return None
+
     async def execute_container_track(
         self,
         command: list[str],
@@ -1094,6 +1424,7 @@ class HostCoordinator:
         wt_mgr: WorktreeManager,
         repo_root: Path,
         browser_verify: Any = None,
+        applied_learnings: list[dict[str, Any]] | None = None,
     ) -> None:
         """Execute competing tracks in parallel, verify in sandbox/scrubbed host, and pick a winner blindly."""
         await self.bus.publish(
@@ -1111,10 +1442,14 @@ class HostCoordinator:
             ),
         )
 
-        learnings = read_repo_learnings(repo_root)
-        learnings_block = f"\n\n<orchestrator_learnings>\n{learnings}\n</orchestrator_learnings>" if learnings else ""
+        if applied_learnings is None:
+            applied_learnings = retrieve_relevant_learnings(repo_root, prompt_summary, top_k=5)
+        raw_learnings_block = format_learnings_prompt_block(applied_learnings)
+        learnings_block = f"\n\n{raw_learnings_block}" if raw_learnings_block else ""
 
         base_ref = await asyncio.to_thread(self._sync_and_resolve_base_ref, repo_root)
+        project_name = str((await self.bus.client.hget("discord:task_projects", tid)) or repo_root.name)
+        wants_ux_audit = should_browser_verify(prompt_summary, browser_verify)
 
         async def _run_one(spec: TrackSpec) -> TrackOutcome:
             started = time.monotonic()
@@ -1176,8 +1511,44 @@ class HostCoordinator:
                     ),
                 ),
             )
-            t_rc, _t_out, sandboxed = await run_container_verification(self.containers, handle, repo_root)
+            t_rc, t_out, sandboxed = await run_container_verification(self.containers, handle, repo_root)
             diff_lines, diff_stat = await asyncio.to_thread(self._measure_worktree_diff, handle.path)
+            unified_diff = await asyncio.to_thread(self._capture_unified_diff, handle.path, 4000)
+
+            track_ux_audit: dict[str, Any] | None = None
+            if wants_ux_audit and rc == 0 and (t_rc is None or t_rc == 0):
+                track_target_id = f"{tid}-{spec.track}"
+                track_preview_url = await self._best_effort_start_preview(
+                    track_target_id,
+                    handle.path,
+                    project_name=project_name,
+                    task_id=tid,
+                )
+                if track_preview_url:
+                    track_ux_audit, _, _ = await self._best_effort_ux_audit(
+                        tid,
+                        spec.track,
+                        handle.path,
+                        track_preview_url,
+                        prompt_summary,
+                        browser_verify,
+                        target_id=track_target_id,
+                    )
+                    try:
+                        mgr = PreviewManager(self.config.redis_url, self.config)
+                        await asyncio.to_thread(mgr.stop_preview, track_target_id)
+                    except Exception:
+                        pass
+
+            # Preserve track screenshot BEFORE any loser worktree deletion
+            preserved_shot = await asyncio.to_thread(
+                self._preserve_track_eval_screenshot,
+                repo_root,
+                handle.path,
+                tid,
+                spec.track,
+                track_ux_audit,
+            )
             arts = await self._collect_review_artifacts(handle, tid, spec.track)
             return TrackOutcome(
                 track=spec.track,
@@ -1192,12 +1563,30 @@ class HostCoordinator:
                 artifacts=arts,
                 sandboxed=sandboxed,
                 conversation_id=conv_id,
+                unified_diff=unified_diff,
+                test_output=(t_out or "")[:2000],
+                ux_audit=track_ux_audit,
+                preview_screenshot=preserved_shot,
             )
 
         outcomes = list(await asyncio.gather(*(_run_one(s) for s in specs)))
-        verdict = await asyncio.to_thread(judge_competing_tracks, tid, outcomes, self.claude_available())
+        verdict = await asyncio.to_thread(
+            judge_competing_tracks,
+            tid,
+            outcomes,
+            self.claude_available(),
+            agy_bin=self.antigravity_available(),
+            prompt=prompt_summary,
+        )
         await self.bus.client.hset("discord:task_evals", tid, json.dumps(verdict))
-        append_repo_learning(repo_root, tid, verdict["decision"], verdict["rule_learned"], hypothesis=prompt_summary[:200])
+        append_repo_learning(
+            repo_root,
+            tid,
+            verdict["decision"],
+            verdict["rule_learned"],
+            hypothesis=prompt_summary[:200],
+            source="eval",
+        )
 
         winner_track = verdict.get("winner_track")
         for loser in verdict.get("loser_tracks") or []:
@@ -1215,6 +1604,7 @@ class HostCoordinator:
         pr_info = None
         preview_url: str | None = None
         browser_verification: dict[str, Any] | None = None
+        winner_ux_audit: dict[str, Any] | None = None
         bv_line = ""
         artifacts: list[str] = []
         wf_status = "killed"
@@ -1222,11 +1612,14 @@ class HostCoordinator:
         if winner_track:
             await self.bus.client.hset("discord:task_winning_track", tid, winner_track)
             winner_out = next(o for o in outcomes if o.track == winner_track)
+            winner_ux_audit = winner_out.ux_audit
             artifacts = list(winner_out.artifacts)
+            for out in outcomes:
+                if out.preview_screenshot and out.preview_screenshot not in artifacts:
+                    artifacts.insert(0, out.preview_screenshot)
             pr_info = await self._ensure_draft_pr(
                 wt_mgr, tid, winner_track, title=f"[{tid}] {verdict['decision']}", body=summary
             )
-            project_name = str((await self.bus.client.hget("discord:task_projects", tid)) or repo_root.name)
             winner_wt = wt_mgr.worktree_path(tid, winner_track)
             preview_url = await self._best_effort_start_preview(
                 tid,
@@ -1234,11 +1627,31 @@ class HostCoordinator:
                 project_name=project_name,
                 task_id=tid,
             )
-            browser_verification, bv_line, bv_shot = await self._best_effort_browser_verify(
-                tid, winner_track, winner_wt, preview_url, prompt_summary, browser_verify
-            )
-            if bv_shot and bv_shot not in artifacts:
-                artifacts.insert(0, bv_shot)
+            if winner_ux_audit is not None and preview_url:
+                browser_verification = self._ux_audit_to_browser_verification(winner_ux_audit, preview_url)
+                score = winner_ux_audit.get("overall_score", 0)
+                mode = winner_ux_audit.get("mode", "empirical")
+                bv_line = (
+                    f"UX Audit: **{'PASS' if winner_ux_audit.get('passed') else 'FAIL'}** "
+                    f"(score `{score}/10`, mode `{mode}`)"
+                )
+            elif preview_url and wants_ux_audit:
+                winner_ux_audit, bv_line, ux_shots = await self._best_effort_ux_audit(
+                    tid, winner_track, winner_wt, preview_url, prompt_summary, browser_verify
+                )
+                if winner_ux_audit is not None:
+                    browser_verification = self._ux_audit_to_browser_verification(winner_ux_audit, preview_url)
+                for shot in reversed(ux_shots):
+                    if shot not in artifacts:
+                        artifacts.insert(0, shot)
+            meta_mapping: dict[str, str] = {
+                "title": prompt_summary.splitlines()[0][:120],
+                "last_summary": summary[:1500],
+                "diff_stat": (winner_out.diff_stat or "")[:400],
+            }
+            if applied_learnings:
+                meta_mapping["applied_learnings"] = json.dumps(applied_learnings)
+            await self.bus.client.hset(f"discord:task_meta:{tid}", mapping=meta_mapping)
             wf_status = "in_review"
             kind = "verdict"
 
@@ -1254,12 +1667,15 @@ class HostCoordinator:
                     summary=summary
                     + (f"\nPR (Draft): {pr_info['url']}" if pr_info and pr_info.get("url") else "")
                     + (f"\n{bv_line}" if bv_line else ""),
-                    artifacts=artifacts,
+                    artifacts=artifacts[:10],
                     workflow_status=wf_status,
                     eval_decision=verdict["decision"],
                     pr_url=pr_info.get("url") if pr_info else None,
                     preview_url=preview_url,
                     browser_verification=browser_verification,
+                    ux_audit=winner_ux_audit,
+                    decision_brief=verdict,
+                    applied_learnings=applied_learnings or None,
                 ),
             ),
         )
@@ -1278,15 +1694,18 @@ class HostCoordinator:
         tid = env.task_id
         track = await self._resolve_active_track(wt_mgr, tid)
 
-        if cmd == "task":
+        if cmd in {"task", "heal"}:
             is_feedback = bool(extra.get("feedback_mode"))
-            if not is_feedback:
+            applied_learnings = retrieve_relevant_learnings(repo_root, env.payload.summary, top_k=5)
+            if cmd == "task" and not is_feedback:
                 planned = plan_task_tracks(
                     env.payload.summary,
                     explicit_mode=str(extra.get("mode") or "auto"),
                     claude_bin=self.claude_available(),
                     agy_bin=self.antigravity_available(),
                     explicit_runner=str(extra.get("runner") or "auto"),
+                    repo_root=repo_root,
+                    learnings=[r["rule"] for r in applied_learnings] or None,
                 )
                 if len(planned) > 1:
                     await self._run_experiment_tracks(
@@ -1296,6 +1715,7 @@ class HostCoordinator:
                         wt_mgr,
                         repo_root,
                         browser_verify=extra.get("browser_verify"),
+                        applied_learnings=applied_learnings,
                     )
                     return
 
@@ -1319,9 +1739,8 @@ class HostCoordinator:
             )
 
             conversation_id = ""
-            is_feedback = bool(extra.get("feedback_mode"))
-            learnings = read_repo_learnings(repo_root)
-            learnings_block = f"\n\n<orchestrator_learnings>\n{learnings}\n</orchestrator_learnings>" if learnings else ""
+            raw_learnings_block = format_learnings_prompt_block(applied_learnings)
+            learnings_block = f"\n\n{raw_learnings_block}" if raw_learnings_block else ""
             runner_choice = self._choose_runner(str(extra.get("runner") or ""))
             if runner_choice in {"claude", "agy"}:
                 augmented_prompt = (
@@ -1362,7 +1781,144 @@ class HostCoordinator:
                 output_text = proc.stdout.strip()
                 runner_name = "worktree-init"
 
+            project_name = str(
+                extra.get("project") or (await self.bus.client.hget("discord:task_projects", tid)) or repo_root.name
+            )
+            wants_ux_audit = should_browser_verify(env.payload.summary, extra.get("browser_verify"))
             test_proc = await asyncio.to_thread(self.run_repo_tests, repo_root, handle)
+            mcp_q = await self.bus.client.hget("discord:task_questions", tid)
+            tests_ok = test_proc is None or test_proc.returncode == 0
+            asked_question = bool(mcp_q) or (rc == 0 and tests_ok and (is_feedback or self._output_asks_question(output_text)))
+
+            preview_url: str | None = None
+            ux_audit: dict[str, Any] | None = None
+            ux_line = ""
+            ux_shots: list[str] = []
+            if not is_feedback and not asked_question and rc == 0 and tests_ok:
+                preview_url = await self._best_effort_start_preview(
+                    tid, handle.path, project_name=project_name, task_id=tid
+                )
+                if preview_url and wants_ux_audit:
+                    ux_audit, ux_line, ux_shots = await self._best_effort_ux_audit(
+                        tid, track, handle.path, preview_url, env.payload.summary, extra.get("browser_verify")
+                    )
+
+            def _detect_repair_trigger() -> str | None:
+                if test_proc is not None and test_proc.returncode != 0:
+                    return "pytest_failed"
+                if ux_audit is not None and not ux_audit.get("passed"):
+                    return "ux_audit_failed"
+                return None
+
+            repair_history: list[dict[str, Any]] = []
+            max_repairs = 2
+            attempt = 1
+            while attempt <= max_repairs:
+                trigger = _detect_repair_trigger()
+                if (
+                    not trigger
+                    or is_feedback
+                    or asked_question
+                    or self._is_unrecoverable_runner_failure(runner_name, rc, conversation_id, output_text)
+                ):
+                    break
+
+                await self.bus.publish(
+                    self.bus.discord_outbound_stream(tid),
+                    TaskEventEnvelope(
+                        task_id=tid,
+                        track=track,
+                        source="antigravity" if runner_name == "agy" else "swarm",
+                        kind="status",
+                        actor=EventActor(type="agent", id=f"coordinator:{runner_name}"),
+                        payload=EventPayload(
+                            summary=(
+                                f"Self-Heal: Attempt {attempt} failed ({trigger}) — "
+                                f"auto-repairing (Attempt {attempt + 1}/{max_repairs + 1})..."
+                            ),
+                            workflow_status="in_testing",
+                            preview_url=preview_url,
+                        ),
+                    ),
+                )
+                repair_prompt = self._build_self_heal_prompt(
+                    trigger,
+                    attempt,
+                    max_repairs + 1,
+                    test_proc=test_proc,
+                    ux_audit=ux_audit,
+                )
+                if runner_name == "claude":
+                    rc, output_text, new_sid = await self.run_claude_streaming(
+                        repair_prompt,
+                        handle,
+                        repo_root,
+                        tid,
+                        track,
+                        resume_session_id=conversation_id or None,
+                    )
+                else:
+                    rc, output_text, new_sid = await self.run_antigravity_streaming(
+                        repair_prompt,
+                        handle,
+                        tid,
+                        track,
+                        resume_session_id=conversation_id or None,
+                    )
+                if new_sid:
+                    conversation_id = new_sid
+
+                test_proc = await asyncio.to_thread(self.run_repo_tests, repo_root, handle)
+                tests_ok = test_proc is None or test_proc.returncode == 0
+                if rc == 0 and tests_ok:
+                    preview_url = await self._best_effort_start_preview(
+                        tid,
+                        handle.path,
+                        project_name=project_name,
+                        task_id=tid,
+                        restart=bool(preview_url),
+                    )
+                    if preview_url and wants_ux_audit:
+                        ux_audit, ux_line, ux_shots = await self._best_effort_ux_audit(
+                            tid, track, handle.path, preview_url, env.payload.summary, extra.get("browser_verify")
+                        )
+                    else:
+                        ux_audit = None
+                        ux_line = ""
+                        ux_shots = []
+                else:
+                    ux_audit = None
+                    ux_line = ""
+                    ux_shots = []
+
+                next_trigger = _detect_repair_trigger()
+                step_passed = rc == 0 and next_trigger is None
+                if step_passed:
+                    step_summary = f"Attempt {attempt + 1} resolved {trigger}; verification passed."
+                elif rc != 0:
+                    step_summary = f"Attempt {attempt + 1} runner exited {rc}."
+                elif next_trigger == "pytest_failed" and test_proc is not None:
+                    step_summary = f"Attempt {attempt + 1} pytest still failing (exit {test_proc.returncode})."
+                else:
+                    score = ux_audit.get("overall_score", 0) if isinstance(ux_audit, dict) else 0
+                    step_summary = f"Attempt {attempt + 1} UX audit still failing (score {score}/10)."
+
+                repair_history.append(
+                    {
+                        "attempt": attempt + 1,
+                        "trigger": trigger,
+                        "outcome": "passed" if step_passed else "failed",
+                        "summary": step_summary,
+                    }
+                )
+                mcp_q = await self.bus.client.hget("discord:task_questions", tid)
+                asked_question = bool(mcp_q) or (
+                    step_passed and (is_feedback or self._output_asks_question(output_text))
+                )
+                attempt += 1
+                if step_passed:
+                    break
+
             diff_stat = await asyncio.to_thread(
                 subprocess.run,
                 ["git", "diff", "--stat"],
@@ -1372,6 +1928,10 @@ class HostCoordinator:
                 check=False,
             )
             artifacts = await self._collect_review_artifacts(handle, tid, track)
+            for shot in reversed(ux_shots):
+                if shot not in artifacts:
+                    artifacts.insert(0, shot)
+            artifacts = artifacts[:10]
 
             parts = [f"Runner `{runner_name}` exited `{rc}` on `{handle.branch}`."]
             if conversation_id:
@@ -1380,15 +1940,23 @@ class HostCoordinator:
                 parts.append(f"Summary:\n```text\n{output_text[:900]}\n```")
             if test_proc is not None:
                 parts.append(f"Tests (`pytest -q`): exit `{test_proc.returncode}`\n```text\n{test_proc.stdout.strip()[:400]}\n```")
+            if ux_line:
+                parts.append(ux_line)
+            if repair_history:
+                parts.append(
+                    f"Self-Heal: {len(repair_history)} repair attempt(s) — last outcome `{repair_history[-1]['outcome']}`."
+                )
             if diff_stat.stdout.strip():
                 parts.append(f"Diff:\n```text\n{diff_stat.stdout.strip()[:400]}\n```")
 
-            mcp_q = await self.bus.client.hget("discord:task_questions", tid)
             mcp_eval_raw = await self.bus.client.hget("discord:task_evals", tid)
-            passed = rc == 0 and (test_proc is None or test_proc.returncode == 0)
+            passed = (
+                rc == 0
+                and (test_proc is None or test_proc.returncode == 0)
+                and (ux_audit is None or bool(ux_audit.get("passed")))
+            )
             asked_question = bool(mcp_q) or (passed and (is_feedback or self._output_asks_question(output_text)))
             pr_info: dict[str, Any] | None = None
-            preview_url: str | None = None
             eval_decision = "SHIP" if passed else "ITERATE"
             if mcp_eval_raw:
                 try:
@@ -1396,7 +1964,11 @@ class HostCoordinator:
                     eval_decision = str(eval_data.get("decision") or eval_decision).upper()
                 except json.JSONDecodeError:
                     pass
-            browser_verification: dict[str, Any] | None = None
+            browser_verification: dict[str, Any] | None = (
+                self._ux_audit_to_browser_verification(ux_audit, preview_url)
+                if ux_audit is not None and preview_url
+                else None
+            )
             if asked_question:
                 kind = "question"
                 wf_status = "waiting_for_input"
@@ -1413,24 +1985,37 @@ class HostCoordinator:
                 )
                 if pr_info and pr_info.get("url"):
                     parts.append(f"PR (Draft): {pr_info['url']}")
-                project_name = str(
-                    extra.get("project") or (await self.bus.client.hget("discord:task_projects", tid)) or repo_root.name
-                )
-                preview_url = await self._best_effort_start_preview(
-                    tid, handle.path, project_name=project_name, task_id=tid
-                )
-                browser_verification, bv_line, bv_shot = await self._best_effort_browser_verify(
-                    tid, track, handle.path, preview_url, env.payload.summary, extra.get("browser_verify")
-                )
-                if bv_line:
-                    parts.append(bv_line)
-                if bv_shot and bv_shot not in artifacts:
-                    artifacts.insert(0, bv_shot)
+                if preview_url is None:
+                    preview_url = await self._best_effort_start_preview(
+                        tid, handle.path, project_name=project_name, task_id=tid
+                    )
             else:
-                browser_verification = None
                 kind = "blocked"
                 wf_status = "blocked"
             summary = "\n".join(parts)
+
+            meta_mapping: dict[str, str] = {
+                "title": str(env.payload.summary).splitlines()[0][:120],
+                "last_summary": (output_text or env.payload.summary)[:1500],
+                "diff_stat": diff_stat.stdout.strip()[:400],
+            }
+            if applied_learnings:
+                meta_mapping["applied_learnings"] = json.dumps(applied_learnings)
+            await self.bus.client.hset(f"discord:task_meta:{tid}", mapping=meta_mapping)
+
+            incident_id = str(extra.get("incident_id") or "").strip()
+            if cmd == "heal" and incident_id:
+                try:
+                    healer = OpsHealer(self.config.redis_url, self.config)
+                    await asyncio.to_thread(
+                        healer.update_incident,
+                        incident_id,
+                        status="pr_ready" if passed else "failed",
+                        heal_task_id=tid,
+                        pr_url=pr_info.get("url") if pr_info else None,
+                    )
+                except Exception:
+                    pass
 
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
@@ -1448,6 +2033,9 @@ class HostCoordinator:
                         pr_url=pr_info.get("url") if pr_info else None,
                         preview_url=preview_url,
                         browser_verification=browser_verification,
+                        repair_history=repair_history or None,
+                        ux_audit=ux_audit,
+                        applied_learnings=applied_learnings or None,
                         question_text=str(mcp_q or output_text)[:3000] if asked_question else None,
                         eval_decision=eval_decision,
                     ),
@@ -1505,7 +2093,7 @@ class HostCoordinator:
             except Exception:
                 pass
             hypothesis = str(await self.bus.client.hget(f"discord:task_meta:{tid}", "hypothesis") or "")
-            append_repo_learning(repo_root, tid, "KILL", reason, hypothesis=hypothesis)
+            append_repo_learning(repo_root, tid, "KILL", reason, hypothesis=hypothesis, source="kill")
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
                 TaskEventEnvelope(
@@ -1640,6 +2228,18 @@ class HostCoordinator:
             elif pushed:
                 pr_note = f"\nBranch pushed: `{branch}` (install/auth `gh` for auto-PR creation)"
 
+            changelog_entry: dict[str, Any] | None = None
+            if pushed:
+                changelog_entry = await self._build_approval_changelog(
+                    repo_root,
+                    wt_path,
+                    tid,
+                    track,
+                    sha=sha,
+                    pr_url=pr_url or None,
+                    preview_url=preview_url,
+                )
+
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
                 TaskEventEnvelope(
@@ -1653,6 +2253,7 @@ class HostCoordinator:
                         sha=sha,
                         pr_url=pr_url or None,
                         preview_url=preview_url,
+                        changelog=changelog_entry,
                         workflow_status="done" if pushed else "re_integrating",
                     ),
                 ),
@@ -1660,6 +2261,17 @@ class HostCoordinator:
             return
 
         # steer / feedback / thread_reply -> log and resume Antigravity session if available (or create worktree if started from #feedback)
+        steer_text = (env.payload.summary or "").strip()
+        if cmd == "steer" and len(steer_text) >= 15:
+            distilled_rule = " ".join(steer_text.splitlines()).strip()[:280]
+            append_repo_learning(
+                repo_root,
+                tid,
+                "STEER",
+                distilled_rule,
+                hypothesis=f"Operator steering directive on {tid}",
+                source="steer",
+            )
         wt_path = wt_mgr.worktree_path(tid, track)
         if not wt_path.is_dir() and cmd in {"steer", "feedback"} and self.antigravity_available():
             handle = wt_mgr.create_worktree(tid, track)

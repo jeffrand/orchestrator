@@ -169,8 +169,8 @@ def test_status_embed_includes_review_pr_field(tmp_path: Path) -> None:
         pr_url="https://github.com/jeffrand/orchestrator/pull/42",
     )
     field_map = {f["name"]: f["value"] for f in embed["fields"]}
-    assert field_map["Review PR"] == "https://github.com/jeffrand/orchestrator/pull/42"
-    assert field_map["Full Steps / Responses"] == "https://dash.example.test/tasks/task_20261206_aa11bb"
+    assert field_map["Review PR"] == "[Open PR ↗](https://github.com/jeffrand/orchestrator/pull/42)"
+    assert field_map["Full Steps / Responses"] == "[Transcript ↗](https://dash.example.test/tasks/task_20261206_aa11bb)"
 
 
 def test_format_step_update_falls_back_to_thinking_when_text_empty() -> None:
@@ -529,3 +529,342 @@ ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
         mgr.stop_preview("chirp-demo")
         server.shutdown()
         server.server_close()
+
+
+def test_dashboard_explores_and_ops_api_endpoints(redis_url: str, tmp_path: Path) -> None:
+    import threading
+    import httpx
+    import redis as sync_redis
+    from orchestrator.discovery import DiscoveryManager
+    from orchestrator.preview import PreviewManager
+    from orchestrator.projects import ProjectConfig, ProjectRegistry
+    from orchestrator.web_dashboard import _QuietThreadingHTTPServer, make_handler
+
+    r = sync_redis.from_url(redis_url, decode_responses=True)
+    r.flushdb()
+
+    repo = tmp_path / "ops-demo"
+    repo.mkdir()
+    reg = ProjectRegistry(tmp_path / "projects.json")
+    reg.register(ProjectConfig(name="ops-demo", channel_id="chan-ops", repo_root=str(repo)))
+    mgr = PreviewManager(redis_url)
+    disc = DiscoveryManager(redis_url)
+
+    session = disc.create_and_build_prototypes(
+        "Build a sleek billing settings workspace",
+        project="ops-demo",
+        repo_root=repo,
+        channel_id="chan-ops",
+        user_id="user-1",
+        use_llm=False,
+    )
+    explore_id = session["explore_id"]
+
+    server = _QuietThreadingHTTPServer(("127.0.0.1", 0), make_handler(redis_url, registry=reg, preview_manager=mgr))
+    dash_port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{dash_port}"
+
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            # 1. GET /api/explores returns active explore session (even with preview Referer header)
+            ref_headers = {"Referer": f"{base}/preview/ops-demo/"}
+            exp_resp = client.get(f"{base}/api/explores", headers=ref_headers)
+            assert exp_resp.status_code == 200
+            explores = exp_resp.json()["explores"]
+            assert any(e["explore_id"] == explore_id and "a" in e["options"] and "b" in e["options"] for e in explores)
+
+            # 2. POST /api/ops/report-error records incident and triggers heal on first occurrence
+            first = client.post(
+                f"{base}/api/ops/report-error",
+                json={
+                    "project": "ops-demo",
+                    "error": "500 Internal Server Error at 2026-12-06T12:00:01Z req=11111111-1111-1111-1111-111111111111",
+                    "source": "preview_probe",
+                    "url": "https://dash.example.test/preview/ops-demo/checkout",
+                },
+            )
+            assert first.status_code == 200
+            first_data = first.json()
+            assert first_data["ok"] is True
+            assert first_data["should_trigger_heal"] is True
+            assert first_data["incident"]["occurrences"] == 1
+            inc_id = first_data["incident"]["incident_id"]
+
+            # 3. Second report with volatile timestamp/UUID changes deduplicates within cooldown
+            second = client.post(
+                f"{base}/api/ops/report-error",
+                json={
+                    "project": "ops-demo",
+                    "error": "500 Internal Server Error at 2026-12-06T12:00:45Z req=22222222-2222-2222-2222-222222222222",
+                    "source": "preview_probe",
+                },
+            )
+            assert second.status_code == 200
+            second_data = second.json()
+            assert second_data["ok"] is True
+            assert second_data["should_trigger_heal"] is False
+            assert second_data["incident"]["incident_id"] == inc_id
+            assert second_data["incident"]["occurrences"] == 2
+
+            # 4. Bad request validation
+            bad = client.post(f"{base}/api/ops/report-error", json={"project": "ops-demo"})
+            assert bad.status_code == 400
+            assert bad.json()["ok"] is False
+
+            # 5. GET /api/ops/incidents lists deduplicated incident
+            inc_resp = client.get(f"{base}/api/ops/incidents", headers=ref_headers)
+            assert inc_resp.status_code == 200
+            incidents = inc_resp.json()["incidents"]
+            assert any(i["incident_id"] == inc_id and i["occurrences"] == 2 for i in incidents)
+    finally:
+        disc.kill_explore(explore_id)
+        server.shutdown()
+        server.server_close()
+
+
+def test_dashboard_eval_screenshots_and_security(redis_url: str, tmp_path: Path) -> None:
+    import threading
+    import httpx
+    from orchestrator.preview import PreviewManager
+    from orchestrator.projects import ProjectConfig, ProjectRegistry
+    from orchestrator.web_dashboard import _QuietThreadingHTTPServer, make_handler
+
+    repo = tmp_path / "eval-proj"
+    tid = "task_20261206_aa22bb"
+    eval_dir = repo / ".artifacts" / "evals" / tid
+    eval_dir.mkdir(parents=True)
+    png_bytes = b"\x89PNG\r\n\x1a\nfake-track-a"
+    (eval_dir / "track-a_preview.png").write_bytes(png_bytes)
+
+    secret = tmp_path / "secret.txt"
+    secret.write_text("top-secret", encoding="utf-8")
+    (eval_dir / "symlink_escape.png").symlink_to(secret)
+
+    reg = ProjectRegistry(tmp_path / "projects.json")
+    reg.register(ProjectConfig(name="eval-proj", channel_id="chan-eval", repo_root=str(repo)))
+    mgr = PreviewManager(redis_url)
+
+    server = _QuietThreadingHTTPServer(("127.0.0.1", 0), make_handler(redis_url, registry=reg, preview_manager=mgr))
+    dash_port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{dash_port}"
+
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            ok_resp = client.get(f"{base}/api/eval-screenshots/{tid}/track-a_preview.png")
+            assert ok_resp.status_code == 200
+            assert ok_resp.headers["content-type"].startswith("image/png")
+            assert ok_resp.content == png_bytes
+
+            missing = client.get(f"{base}/api/eval-screenshots/{tid}/does-not-exist.png")
+            assert missing.status_code == 404
+
+            traversal = client.get(f"{base}/api/eval-screenshots/{tid}/..%2F..%2Fsecret.txt")
+            assert traversal.status_code == 404
+
+            bad_tid = client.get(f"{base}/api/eval-screenshots/not_valid_tid!/track-a_preview.png")
+            assert bad_tid.status_code == 404
+
+            symlink_resp = client.get(f"{base}/api/eval-screenshots/{tid}/symlink_escape.png")
+            assert symlink_resp.status_code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_dashboard_enriched_tasks_and_ui_proof_contracts(redis_url: str, tmp_path: Path) -> None:
+    import json
+    import threading
+    import httpx
+    import redis as sync_redis
+    from orchestrator.preview import PREVIEWS_REDIS_KEY, PreviewManager
+    from orchestrator.projects import ProjectConfig, ProjectRegistry
+    from orchestrator.web_dashboard import (
+        DASHBOARD_HTML,
+        TASK_TRANSCRIPT_HTML,
+        _QuietThreadingHTTPServer,
+        make_handler,
+    )
+
+    r = sync_redis.from_url(redis_url, decode_responses=True)
+    r.flushdb()
+
+    tid_rich = "task_20261206_cc33dd"
+    tid_plain = "task_20261206_ee44ff"
+
+    ux_audit = {
+        "passed": True,
+        "overall_score": 9.0,
+        "visual_polish": 9,
+        "layout_contrast": 9,
+        "spec_match": 9,
+        "personas": [
+            {"persona": "First-Time Mobile User", "status": "PASS", "finding": "Clear mobile layout"},
+            {"persona": "Power User", "status": "PASS", "finding": "Fast keyboard controls"},
+            {"persona": "Accessibility & Design Critic", "status": "WARN", "finding": "Check muted label contrast"},
+        ],
+        "defects": [],
+        "repair_instructions": "",
+        "mode": "vlm",
+        "http_status": 200,
+        "latency_ms": 42,
+    }
+    repair_history = [
+        {"attempt": 1, "trigger": "pytest", "outcome": "failed", "summary": "1 failing assertion"},
+        {"attempt": 2, "trigger": "pytest", "outcome": "passed", "summary": "All 12 tests passed"},
+    ]
+    decision_brief = {
+        "decision": "SHIP track-b",
+        "winner_track": "track-b",
+        "loser_tracks": ["track-a"],
+        "verdict_rationale": "Track B passed mobile UX audit with stronger contrast.",
+        "rubric": [
+            {
+                "track": "track-a",
+                "runner": "claude",
+                "correctness": 8.5,
+                "ux_polish": 7.0,
+                "simplicity": 9.0,
+                "total": 24.5,
+                "tests_passed": True,
+                "diff_lines": 45,
+                "duration_sec": 12.1,
+                "selected": False,
+            },
+            {
+                "track": "track-b",
+                "runner": "agy",
+                "correctness": 9.5,
+                "ux_polish": 9.2,
+                "simplicity": 8.8,
+                "total": 27.5,
+                "tests_passed": True,
+                "diff_lines": 62,
+                "duration_sec": 14.4,
+                "selected": True,
+            },
+        ],
+        "risks_for_human": ["Verify OAuth redirect URL in staging."],
+        "screenshots": {
+            "track-a": f".artifacts/evals/{tid_rich}/track-a_preview.png",
+            "track-b": f".artifacts/evals/{tid_rich}/track-b_preview.png",
+        },
+        "rule_learned": "Always include viewport meta and responsive touch targets.",
+    }
+    applied_learnings = [
+        {"id": "lrn-1", "task_id": "prev-1234", "decision": "SHIP", "rule": "Prefer mobile-first grids", "source": "eval", "tags": ["ui"]}
+    ]
+    changelog = {
+        "task_id": tid_rich,
+        "title": "Checkout Polish",
+        "headline": "Shipped responsive checkout with mobile UX verification",
+        "bullets": ["Added responsive grid", "Auto-repaired validation test", "Verified desktop + mobile views"],
+        "diff_stat": "3 files changed, 62 insertions(+)",
+    }
+
+    bus = RedisEventBus(redis_url)
+    try:
+        await bus.publish(
+            bus.discord_outbound_stream(tid_rich),
+            TaskEventEnvelope(
+                task_id=tid_rich,
+                track="track-b",
+                source="antigravity",
+                kind="verdict",
+                actor=EventActor(type="agent", id="coordinator:agy"),
+                payload=EventPayload(
+                    summary="Ready for review",
+                    project="demo-app",
+                    workflow_status="in_review",
+                    ux_audit=ux_audit,
+                    repair_history=repair_history,
+                    decision_brief=decision_brief,
+                    applied_learnings=applied_learnings,
+                    changelog=changelog,
+                ),
+            ),
+        )
+        await bus.publish(
+            bus.discord_outbound_stream(tid_plain),
+            TaskEventEnvelope(
+                task_id=tid_plain,
+                track="track-main",
+                source="antigravity",
+                kind="status",
+                actor=EventActor(type="agent", id="coordinator:agy"),
+                payload=EventPayload(summary="Working", project="demo-app", workflow_status="in_progress"),
+            ),
+        )
+    finally:
+        await bus.close()
+
+    r.hset(
+        PREVIEWS_REDIS_KEY,
+        tid_rich,
+        json.dumps({"target_id": tid_rich, "task_id": tid_rich, "project": "demo-app", "status": "running", "port": 18080}),
+    )
+
+    reg = ProjectRegistry(tmp_path / "projects.json")
+    mgr = PreviewManager(redis_url)
+    server = _QuietThreadingHTTPServer(("127.0.0.1", 0), make_handler(redis_url, registry=reg, preview_manager=mgr))
+    dash_port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{dash_port}"
+
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            tasks_resp = client.get(f"{base}/api/tasks")
+            assert tasks_resp.status_code == 200
+            tasks_by_id = {t["task_id"]: t for t in tasks_resp.json()["tasks"]}
+
+            rich = tasks_by_id[tid_rich]
+            assert rich["ux_audit"] == ux_audit
+            assert rich["repair_history"] == repair_history
+            assert rich["decision_brief"] == decision_brief
+            assert rich["applied_learnings"] == applied_learnings
+            assert rich["changelog"] == changelog
+            assert rich["has_preview"] is True
+
+            plain = tasks_by_id[tid_plain]
+            assert plain["ux_audit"] is None
+            assert plain["repair_history"] == []
+            assert plain["decision_brief"] is None
+            assert plain["applied_learnings"] == []
+            assert plain["changelog"] is None
+            assert plain["has_preview"] is False
+
+            tr_resp = client.get(f"{base}/api/tasks/{tid_rich}/transcript")
+            assert tr_resp.status_code == 200
+            tr = tr_resp.json()
+            assert tr["ux_audit"] == ux_audit
+            assert tr["decision_brief"] == decision_brief
+            assert tr["repair_history"] == repair_history
+            assert tr["applied_learnings"] == applied_learnings
+            assert tr["changelog"] == changelog
+            assert tr["has_preview"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Verify Mission Control UI contracts
+    assert "defaultInspectorTab" in DASHBOARD_HTML
+    assert "/api/eval-screenshots/" in DASHBOARD_HTML
+    assert "Rubric Matrix" in DASHBOARD_HTML
+    assert "Risks for Human" in DASHBOARD_HTML
+    assert "Multi-Viewport UX &amp; Persona Audit" in DASHBOARD_HTML
+    assert "Self-Heal Attempt Timeline" in DASHBOARD_HTML
+    assert "Applied Learned Rules" in DASHBOARD_HTML
+    assert "Visual Changelog" in DASHBOARD_HTML
+    assert "Explores / Ops" in DASHBOARD_HTML
+    assert "Option A ↗" in DASHBOARD_HTML
+    assert "Option B ↗" in DASHBOARD_HTML
+    assert "/api/explores" in DASHBOARD_HTML
+    assert "/api/ops/incidents" in DASHBOARD_HTML
+    # Verify setFilter in TASK_TRANSCRIPT_HTML only toggles .filter-btn (never clearing #preview-link)
+    assert "querySelectorAll('.filter-btn')" in TASK_TRANSCRIPT_HTML
+    assert "querySelectorAll('.btn')" not in TASK_TRANSCRIPT_HTML

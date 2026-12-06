@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from orchestrator.config import OrchestratorConfig
+from orchestrator.discovery import DiscoveryManager
 from orchestrator.discord_bridge import (
     ALLOWED_MENTIONS_NONE,
     SLASH_COMMANDS,
@@ -18,6 +19,7 @@ from orchestrator.discord_bridge import (
     wrap_untrusted_input,
 )
 from orchestrator.ic1 import EventActor, EventPayload, RedisEventBus, TaskEventEnvelope
+from orchestrator.ops_healer import OpsHealer
 from orchestrator.preview import PREVIEWS_REDIS_KEY, PreviewManager
 from orchestrator.projects import ProjectConfig, ProjectRegistry
 
@@ -881,5 +883,437 @@ async def test_bot_mention_in_project_channel_preview_posts_embed_and_buttons(
         assert comps[0]["components"][1]["custom_id"] == "orch_preview_verify:chirp"
     finally:
         PreviewManager(redis_url, cfg).stop_preview("chirp")
+        await rest.close()
+        await bus.close()
+
+
+def test_slash_commands_and_help_include_phase1_to_5_surfaces() -> None:
+    by_name = {c["name"]: c for c in SLASH_COMMANDS}
+    assert "explore" in by_name
+    explore_opts = {o["name"]: o for o in by_name["explore"]["options"]}
+    assert set(explore_opts.keys()) == {"goal", "project"}
+    assert explore_opts["goal"]["required"] is True
+    assert explore_opts["project"]["required"] is False
+
+    assert "heal" in by_name
+    heal_opts = {o["name"]: o for o in by_name["heal"]["options"]}
+    assert set(heal_opts.keys()) == {"error", "project"}
+    assert heal_opts["error"]["required"] is True
+    assert heal_opts["project"]["required"] is False
+
+    help_text = DiscordGatewayClient._format_help_text()
+    for token in ("/explore", "/heal", "/kill", "mode: experiment", "browser_verify: true", "@orchestrator"):
+        assert token in help_text
+
+
+@pytest.mark.asyncio
+async def test_slash_explore_promote_and_kill_flow(redis_url: str, tmp_path: Path) -> None:
+    app_dir = tmp_path / "chirp"
+    app_dir.mkdir()
+    projects = ProjectRegistry(tmp_path / "projects.json")
+    projects.register(ProjectConfig(name="chirp", channel_id="chan_chirp", repo_root=str(app_dir)))
+
+    edits: list[dict[str, object]] = []
+    patched_msgs: list[dict[str, object]] = []
+    thread_creations: list[str] = []
+    posted_msgs: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/callback"):
+            return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if "@original" in request.url.path:
+            edits.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"id": "msg_orig"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.method == "PATCH" and "/messages/" in request.url.path:
+            patched_msgs.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"id": "msg_card"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.url.path.endswith("/threads"):
+            thread_creations.append(request.url.path)
+            return httpx.Response(200, json={"id": "thread_promoted_1"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.url.path.endswith("/messages"):
+            posted_msgs.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"id": "msg_1"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="https://demo-dash.trycloudflare.com",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest, projects=projects, mention_use_llm=False)
+    created_explores: list[str] = []
+
+    try:
+        # 1. /explore creates 2 prototypes and posts Discovery Card
+        res = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_exp_1",
+                "token": "tok_exp_1",
+                "channel_id": "chan_chirp",
+                "member": {"user": {"id": "owner_1"}},
+                "data": {
+                    "name": "explore",
+                    "options": [{"name": "goal", "value": "Redesign team inbox triage"}],
+                },
+            },
+        )
+        assert res is None
+        card = edits[-1]
+        embed = card["embeds"][0]  # type: ignore[index]
+        embed_blob = json.dumps(embed)
+        assert "Redesign team inbox triage" in embed_blob
+        assert "High-Velocity Power Workspace" in embed_blob
+        assert "Calm Guided Editorial Experience" in embed_blob
+        assert any(f["name"] == "Tradeoff Questions" for f in embed["fields"])
+
+        rows = card["components"]  # type: ignore[index]
+        assert len(rows) == 2
+        row1 = rows[0]["components"]
+        assert [b["label"] for b in row1] == ["Try Option A ↗", "Try Option B ↗"]
+        assert all(b["style"] == 5 for b in row1)
+        row2 = rows[1]["components"]
+        assert [b["label"] for b in row2] == ["Build from Option A", "Build from Option B", "Kill Both"]
+        assert row2[0]["style"] == 3
+        assert row2[1]["style"] == 3
+        assert row2[2]["style"] == 4
+        promote_a_cid = str(row2[0]["custom_id"])
+        assert promote_a_cid.startswith("orch_promote:") and promote_a_cid.endswith(":a")
+        explore_id = promote_a_cid.split(":")[1]
+        created_explores.append(explore_id)
+
+        # 2. Click "Build from Option A" -> promotes SPEC.md, updates card, creates thread, returns TaskEventEnvelope
+        env = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_prom_1",
+                "token": "tok_prom_1",
+                "type": 3,
+                "channel_id": "chan_chirp",
+                "message": {"id": "msg_card"},
+                "member": {"user": {"id": "owner_1"}},
+                "data": {"custom_id": promote_a_cid},
+            },
+        )
+        assert env is not None
+        assert env.payload.command == "task"
+        assert env.payload.project == "chirp"
+        assert "SPEC.md" in env.payload.summary
+        assert env.payload.browser_verify is True
+        assert thread_creations == ["/api/v10/channels/chan_chirp/threads"]
+        assert gw.tracked_threads["thread_promoted_1"] == env.task_id
+
+        # Card updated to promoted state (no Row 2 action buttons)
+        assert patched_msgs
+        promoted_rows = patched_msgs[-1]["components"]  # type: ignore[index]
+        assert len(promoted_rows) == 1
+        assert "Promoted" in json.dumps(patched_msgs[-1]["embeds"])
+
+        # Inbound event published to Redis
+        entries = await bus.read_group(
+            bus.discord_inbound_stream(env.task_id),
+            group="coordinator",
+            consumer="c1",
+            block_ms=200,
+        )
+        assert len(entries) == 1
+        assert entries[0][1].payload.command == "task"
+
+        # 3. @orchestrator explore <goal> + Kill Both button
+        mention_res = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_m_exp",
+                "channel_id": "chan_chirp",
+                "author": {"id": "owner_1", "bot": False},
+                "mentions": [{"id": "app_1"}],
+                "content": "<@app_1> explore onboarding wizard",
+            },
+        )
+        assert mention_res is None
+        mention_card = posted_msgs[-1]
+        kill_cid = str(mention_card["components"][1]["components"][2]["custom_id"])  # type: ignore[index]
+        assert kill_cid.startswith("orch_explore_kill:")
+        explore_id_2 = kill_cid.split(":", 1)[1]
+        created_explores.append(explore_id_2)
+
+        kill_res = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_kill_exp",
+                "token": "tok_kill_exp",
+                "type": 3,
+                "channel_id": "chan_chirp",
+                "message": {"id": "msg_card_2"},
+                "member": {"user": {"id": "owner_1"}},
+                "data": {"custom_id": kill_cid},
+            },
+        )
+        assert kill_res is None
+        assert "Killed" in json.dumps(edits[-1]["embeds"])
+        assert edits[-1]["components"] == []
+    finally:
+        mgr = DiscoveryManager(redis_url, cfg)
+        for eid in created_explores:
+            mgr.kill_explore(eid)
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_slash_heal_and_mention_heal_record_incident_and_dispatch(redis_url: str, tmp_path: Path) -> None:
+    app_dir = tmp_path / "chirp"
+    app_dir.mkdir()
+    projects = ProjectRegistry(tmp_path / "projects.json")
+    projects.register(ProjectConfig(name="chirp", channel_id="chan_chirp", repo_root=str(app_dir)))
+
+    thread_creations: list[str] = []
+    edits: list[dict[str, object]] = []
+    posted_msgs: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/callback"):
+            return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if "@original" in request.url.path:
+            edits.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"id": "msg_h_orig"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.url.path.endswith("/threads"):
+            thread_creations.append(request.url.path)
+            return httpx.Response(200, json={"id": f"thread_heal_{len(thread_creations)}"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.url.path.endswith("/messages"):
+            posted_msgs.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"id": "msg_h"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest, projects=projects, mention_use_llm=False)
+
+    try:
+        # 1. /heal slash command
+        env = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_heal_1",
+                "token": "tok_heal_1",
+                "channel_id": "chan_chirp",
+                "member": {"user": {"id": "ops_1"}},
+                "data": {
+                    "name": "heal",
+                    "options": [{"name": "error", "value": "HTTP 500 ZeroDivisionError in /api/stats"}],
+                },
+            },
+        )
+        assert env is not None
+        assert env.payload.command == "heal"
+        assert env.payload.project == "chirp"
+        incident_id = getattr(env.payload, "incident_id", None)
+        assert incident_id and str(incident_id).startswith("inc-")
+        assert "regression test" in env.payload.summary.lower()
+        assert thread_creations == ["/api/v10/channels/chan_chirp/threads"]
+
+        healer = OpsHealer(redis_url, cfg)
+        stored = healer.get_incident(str(incident_id))
+        assert stored is not None
+        assert stored["heal_task_id"] == env.task_id
+
+        # 2. @orchestrator heal <error> mention
+        mention_env = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_m_heal",
+                "channel_id": "chan_chirp",
+                "author": {"id": "ops_2", "bot": False},
+                "mentions": [{"id": "app_1"}],
+                "content": "<@app_1> heal 500 crash on /api/checkout",
+            },
+        )
+        assert mention_env is not None
+        assert mention_env.payload.command == "heal"
+        assert getattr(mention_env.payload, "incident_id", None)
+        assert mention_env.payload.raw_action == "bot_mention"
+        assert any("Routed @mention -> `/heal`" in str(b.get("content", "")) for b in posted_msgs)
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+def test_action_components_hide_approve_button_when_blocked_or_waiting() -> None:
+    review_rows = DiscordGatewayClient._build_action_components(
+        "task-1234", "in_review", preview_url="https://example.com/preview/task-1234/"
+    )
+    review_labels = [b["label"] for b in review_rows[0]["components"]]
+    assert review_labels == ["Approve & Merge", "Steer / Revise", "Kill Hypothesis", "Open Live App ↗"]
+
+    blocked_rows = DiscordGatewayClient._build_action_components(
+        "task-1234", "blocked", preview_url="https://example.com/preview/task-1234/"
+    )
+    blocked_labels = [b["label"] for b in blocked_rows[0]["components"]]
+    assert "Approve & Merge" not in blocked_labels
+    assert blocked_labels == ["Steer / Revise", "Kill Hypothesis", "Open Live App ↗"]
+
+    waiting_rows = DiscordGatewayClient._build_action_components("task-1234", "waiting_for_input")
+    waiting_labels = [b["label"] for b in waiting_rows[0]["components"]]
+    assert "Approve & Merge" not in waiting_labels
+    assert waiting_labels == ["Steer / Revise", "Kill Hypothesis"]
+
+
+@pytest.mark.asyncio
+async def test_rich_status_embed_fields_and_visual_changelog_on_done(redis_url: str, tmp_path: Path) -> None:
+    posted_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            posted_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"id": f"msg_{len(posted_bodies) + 1}"},
+            headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"},
+        )
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="https://demo.trycloudflare.com",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest)
+    tid = "rich-embed-1234"
+    gw.task_threads[tid] = "thread_rich"
+    gw.tracked_threads["thread_rich"] = tid
+    gw.task_projects[tid] = "chirp"
+    gw.task_owners[tid] = "owner_9"
+
+    try:
+        # 1. Verify rich in_review embed fields & clean markdown links
+        embed = gw._build_status_embed(
+            tid,
+            "track-a",
+            "verdict",
+            "Winner track-a passed all gates.",
+            ["Tests failed on Attempt 1", "Auto-repaired on Attempt 2"],
+            workflow_status="in_review",
+            pr_url="https://github.com/org/repo/pull/99",
+            preview_url="https://demo.trycloudflare.com/preview/rich-embed-1234/",
+            repair_history=[{"attempt": 1, "trigger": "pytest", "outcome": "repaired", "summary": "Fixed assertion"}],
+            ux_audit={
+                "passed": True,
+                "visual_polish": 9,
+                "layout_contrast": 9,
+                "spec_match": 9,
+                "personas": [
+                    {"name": "First-Time Mobile User", "passed": True},
+                    {"name": "Power User", "passed": True},
+                    {"name": "Accessibility & Design Critic", "passed": True},
+                ],
+            },
+            decision_brief={
+                "winner_track": "track-a",
+                "verdict_rationale": "Cleaner API and zero layout shift on mobile.",
+                "rubric": [
+                    {"track": "track-a", "correctness": 10, "ux_polish": 9, "simplicity": 9, "total": 28, "selected": True},
+                    {"track": "track-b", "correctness": 9, "ux_polish": 7, "simplicity": 8, "total": 24, "selected": False},
+                ],
+                "risks_for_human": ["Verify cache TTL in production Redis"],
+            },
+            applied_learnings=[
+                {"id": "l1", "rule": "Always include mobile viewport meta tag on HTML prototypes."},
+            ],
+        )
+        fields_by_name = {f["name"]: f["value"] for f in embed["fields"]}
+        assert fields_by_name["Project Dashboard"] == "[Mission Control ↗](https://demo.trycloudflare.com/projects/chirp)"
+        assert fields_by_name["Full Steps / Responses"] == f"[Transcript ↗](https://demo.trycloudflare.com/tasks/{tid})"
+        assert fields_by_name["Review PR"] == "[Open PR ↗](https://github.com/org/repo/pull/99)"
+        assert fields_by_name["Live Preview"] == "[Open Live App ↗](https://demo.trycloudflare.com/preview/rich-embed-1234/)"
+        assert "Auto-repaired on Attempt 2" in fields_by_name["Self-Heal"]
+        assert "Visual 9/10 · Layout 9/10 · Spec 9/10 (3 Personas)" in fields_by_name["UX & Persona Audit"]
+        assert "track-a" in fields_by_name["Decision Brief"]
+        assert "28/30" in fields_by_name["Decision Brief"]
+        assert "Verify cache TTL in production Redis" in fields_by_name["Decision Brief"]
+        assert "mobile viewport meta tag" in fields_by_name["Applied Learned Rules"]
+
+        # Failing UX audit rendering
+        fail_embed = gw._build_status_embed(
+            tid,
+            "track-a",
+            "blocked",
+            "UX audit failed",
+            ["Audit failed"],
+            ux_audit={"passed": False, "visual_polish": 4, "layout_contrast": 3, "spec_match": 6, "defects": ["Low contrast CTA", "Horizontal overflow"]},
+        )
+        fail_fields = {f["name"]: f["value"] for f in fail_embed["fields"]}
+        assert "❌ Defects:" in fail_fields["UX & Persona Audit"]
+        assert "Low contrast CTA" in fail_fields["UX & Persona Audit"]
+
+        # 2. pump_outbound_once with workflow_status="done" + changelog posts Stakeholder Visual Changelog card
+        await bus.publish(
+            bus.discord_outbound_stream(tid),
+            TaskEventEnvelope(
+                task_id=tid,
+                track="track-a",
+                source="antigravity",
+                kind="verdict",
+                actor=EventActor(type="agent", id="coordinator:agy"),
+                payload=EventPayload(
+                    summary="Merged PR #99.",
+                    workflow_status="done",
+                    pr_url="https://github.com/org/repo/pull/99",
+                    preview_url="https://demo.trycloudflare.com/preview/rich-embed-1234/",
+                    repair_history=[{"attempt": 1, "trigger": "pytest", "outcome": "repaired"}],
+                    ux_audit={"passed": True, "visual_polish": 9, "layout_contrast": 9, "spec_match": 9, "personas": [{}, {}, {}]},
+                    decision_brief={"winner_track": "track-a", "verdict_rationale": "Stronger UX."},
+                    applied_learnings=[{"rule": "Keep diffs focused."}],
+                    changelog={
+                        "task_id": tid,
+                        "title": "Team Inbox Triage",
+                        "headline": "Shipped faster triage shortcuts and mobile drawer.",
+                        "bullets": [
+                            "Added keyboard shortcuts for instant triage.",
+                            "Fixed mobile viewport contrast and overflow.",
+                            "Added regression tests covering empty states.",
+                        ],
+                        "pr_url": "https://github.com/org/repo/pull/99",
+                        "preview_url": "https://demo.trycloudflare.com/preview/rich-embed-1234/",
+                        "diff_stat": "3 files changed, 120 insertions(+), 14 deletions(-)",
+                    },
+                ),
+            ),
+        )
+        posted = await gw.pump_outbound_once(tid)
+        assert posted == 1
+
+        # Verify status embed got rich fields AND a separate Visual Changelog embed was posted
+        changelog_posts = [
+            b
+            for b in posted_bodies
+            if b.get("embeds") and str(b["embeds"][0].get("title", "")).startswith("📢 Shipped — ")  # type: ignore[index]
+        ]
+        assert len(changelog_posts) == 1
+        cl_embed = changelog_posts[0]["embeds"][0]  # type: ignore[index]
+        assert cl_embed["title"] == "📢 Shipped — Team Inbox Triage"
+        assert "• Added keyboard shortcuts for instant triage." in cl_embed["description"]
+        assert "• Fixed mobile viewport contrast and overflow." in cl_embed["description"]
+        assert "• Added regression tests covering empty states." in cl_embed["description"]
+        cl_buttons = changelog_posts[0]["components"][0]["components"]  # type: ignore[index]
+        assert cl_buttons == [
+            {
+                "type": 2,
+                "style": 5,
+                "label": "Open Live App ↗",
+                "url": "https://demo.trycloudflare.com/preview/rich-embed-1234/",
+            }
+        ]
+    finally:
         await rest.close()
         await bus.close()

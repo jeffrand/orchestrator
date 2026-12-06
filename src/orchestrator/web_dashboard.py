@@ -16,8 +16,10 @@ from urllib.parse import quote, unquote
 import httpx
 import redis as sync_redis
 
+from orchestrator.discovery import DiscoveryManager
 from orchestrator.ic1 import TASK_ID_RE, open_artifact_nofollow
-from orchestrator.preview import PreviewManager, rewrite_html_for_preview
+from orchestrator.ops_healer import OpsHealer
+from orchestrator.preview import PREVIEWS_REDIS_KEY, PreviewManager, rewrite_html_for_preview
 from orchestrator.projects import ProjectRegistry
 
 WORKFLOW_STATUSES = [
@@ -81,6 +83,16 @@ def infer_workflow_status(events: list[dict[str, Any]]) -> str:
     return stage
 
 
+def _is_safe_filename(filename: str) -> bool:
+    return (
+        bool(filename)
+        and filename not in {".", ".."}
+        and "/" not in filename
+        and "\\" not in filename
+        and Path(filename).name == filename
+    )
+
+
 def _find_task_screenshots(task_id: str, registry: ProjectRegistry | None = None) -> list[str]:
     if not TASK_ID_RE.match(task_id):
         return []
@@ -100,8 +112,24 @@ def _find_task_screenshots(task_id: str, registry: ProjectRegistry | None = None
     return seen
 
 
+def _find_eval_screenshots(task_id: str, registry: ProjectRegistry | None = None) -> list[str]:
+    if not TASK_ID_RE.match(task_id):
+        return []
+    reg = registry or ProjectRegistry()
+    seen: list[str] = []
+    for proj in reg.list_projects():
+        eval_dir = proj.repo_path / ".artifacts" / "evals" / task_id
+        if not eval_dir.is_dir():
+            continue
+        for img in sorted(eval_dir.iterdir()):
+            if img.is_file() and img.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+                if img.name not in seen:
+                    seen.append(img.name)
+    return seen
+
+
 def _resolve_screenshot_bytes(task_id: str, filename: str, registry: ProjectRegistry | None = None) -> tuple[bytes, str] | None:
-    if not TASK_ID_RE.match(task_id) or Path(filename).name != filename:
+    if not TASK_ID_RE.match(task_id) or not _is_safe_filename(filename):
         return None
     reg = registry or ProjectRegistry()
     for proj in reg.list_projects():
@@ -112,10 +140,99 @@ def _resolve_screenshot_bytes(task_id: str, filename: str, registry: ProjectRegi
             candidate = track_dir / ".artifacts" / "screenshots" / filename
             if candidate.is_file():
                 rel = candidate.relative_to(proj.repo_path).as_posix()
-                data = open_artifact_nofollow(proj.repo_path, rel)
+                try:
+                    data = open_artifact_nofollow(proj.repo_path, rel)
+                except (OSError, ValueError):
+                    continue
                 mime, _ = mimetypes.guess_type(filename)
                 return data, (mime or "image/png")
     return None
+
+
+def _resolve_eval_screenshot_bytes(
+    task_id: str,
+    filename: str,
+    registry: ProjectRegistry | None = None,
+) -> tuple[bytes, str] | None:
+    if not TASK_ID_RE.match(task_id) or not _is_safe_filename(filename):
+        return None
+    reg = registry or ProjectRegistry()
+    for proj in reg.list_projects():
+        candidate = proj.repo_path / ".artifacts" / "evals" / task_id / filename
+        if candidate.is_file():
+            rel = candidate.relative_to(proj.repo_path).as_posix()
+            try:
+                data = open_artifact_nofollow(proj.repo_path, rel)
+            except (OSError, ValueError):
+                continue
+            mime, _ = mimetypes.guess_type(filename)
+            return data, (mime or "image/png")
+    return None
+
+
+def _collect_preview_status(client: sync_redis.Redis) -> tuple[set[str], set[str], set[str]]:
+    """Return `(running_targets, running_task_ids, stopped_targets)` from `discord:previews`."""
+    running_targets: set[str] = set()
+    running_task_ids: set[str] = set()
+    stopped_targets: set[str] = set()
+    raw_previews = client.hgetall(PREVIEWS_REDIS_KEY) or {}
+    for key, raw_val in raw_previews.items():
+        try:
+            pv = json.loads(raw_val)
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(pv, dict):
+            continue
+        target_id = str(pv.get("target_id") or key)
+        status = str(pv.get("status") or "").lower()
+        if status == "running":
+            running_targets.add(target_id)
+            if pv.get("task_id"):
+                running_task_ids.add(str(pv["task_id"]))
+        else:
+            stopped_targets.add(target_id)
+    return running_targets, running_task_ids, stopped_targets
+
+
+def _extract_rich_task_fields(
+    events: list[dict[str, Any]],
+    eval_obj: dict[str, Any],
+) -> tuple[
+    dict[str, Any] | None,
+    list[dict[str, Any]],
+    dict[str, Any] | None,
+    list[dict[str, Any]],
+    dict[str, Any] | None,
+    str | None,
+]:
+    ux_audit: dict[str, Any] | None = None
+    repair_history: list[dict[str, Any]] = []
+    decision_brief: dict[str, Any] | None = None
+    applied_learnings: list[dict[str, Any]] = []
+    changelog: dict[str, Any] | None = None
+    preview_url: str | None = None
+
+    for ev in events:
+        payload = ev.get("payload") or {}
+        if isinstance(payload.get("ux_audit"), dict) and payload["ux_audit"]:
+            ux_audit = payload["ux_audit"]
+        if isinstance(payload.get("repair_history"), list) and payload["repair_history"]:
+            repair_history = payload["repair_history"]
+        if isinstance(payload.get("decision_brief"), dict) and payload["decision_brief"]:
+            decision_brief = payload["decision_brief"]
+        if isinstance(payload.get("applied_learnings"), list) and payload["applied_learnings"]:
+            applied_learnings = payload["applied_learnings"]
+        if isinstance(payload.get("changelog"), dict) and payload["changelog"]:
+            changelog = payload["changelog"]
+        if isinstance(payload.get("preview_url"), str) and payload["preview_url"].strip():
+            preview_url = payload["preview_url"].strip()
+
+    if decision_brief is None and isinstance(eval_obj, dict) and any(
+        k in eval_obj for k in ("rubric", "verdict_rationale", "risks_for_human", "screenshots")
+    ):
+        decision_brief = eval_obj
+
+    return ux_audit, repair_history, decision_brief, applied_learnings, changelog, preview_url
 
 
 def fetch_dashboard_state(
@@ -135,6 +252,7 @@ def fetch_dashboard_state(
     task_projects = client.hgetall("discord:task_projects")
     task_titles = client.hgetall("discord:task_titles")
     task_evals = client.hgetall("discord:task_evals")
+    running_preview_targets, running_preview_tasks, stopped_preview_targets = _collect_preview_status(client)
     tasks: list[dict[str, Any]] = []
     seen_ids = set(threads.keys())
 
@@ -212,6 +330,24 @@ def fetch_dashboard_state(
                     eval_obj = {"decision": ed}
                     break
 
+        (
+            ux_audit,
+            repair_history,
+            decision_brief,
+            applied_learnings,
+            changelog,
+            preview_url,
+        ) = _extract_rich_task_fields(events, eval_obj)
+        if not eval_obj and decision_brief:
+            eval_obj = decision_brief
+        if not preview_url and meta.get("preview_url"):
+            preview_url = str(meta["preview_url"])
+        has_preview = (
+            tid in running_preview_targets
+            or tid in running_preview_tasks
+            or (bool(preview_url) and tid not in stopped_preview_targets)
+        )
+
         raw_steps = client.lrange(f"discord:task_steps:{tid}", -80, -1)
         steps: list[dict[str, Any]] = []
         for sraw in raw_steps:
@@ -221,6 +357,7 @@ def fetch_dashboard_state(
                 continue
 
         screenshots = _find_task_screenshots(tid, registry=reg)
+        eval_screenshots = _find_eval_screenshots(tid, registry=reg)
         tasks.append(
             {
                 "task_id": tid,
@@ -236,7 +373,15 @@ def fetch_dashboard_state(
                 "duration_ms": meta.get("duration_ms"),
                 "pr_url": pr_url,
                 "eval": eval_obj,
+                "decision_brief": decision_brief,
+                "ux_audit": ux_audit,
+                "repair_history": repair_history,
+                "applied_learnings": applied_learnings,
+                "changelog": changelog,
+                "has_preview": has_preview,
+                "preview_url": preview_url,
                 "screenshots": screenshots,
+                "eval_screenshots": eval_screenshots,
                 "parent_task_id": parent_task_id,
                 "depends_on": depends_on,
                 "subtasks": subtasks[-8:],
@@ -285,7 +430,26 @@ def fetch_task_transcript(redis_url: str, task_id: str, registry: ProjectRegistr
         events.append(env)
 
     stage = infer_workflow_status(events)
+    (
+        ux_audit,
+        repair_history,
+        decision_brief,
+        applied_learnings,
+        changelog,
+        preview_url,
+    ) = _extract_rich_task_fields(events, eval_obj)
+    if not eval_obj and decision_brief:
+        eval_obj = decision_brief
+    if not preview_url and meta.get("preview_url"):
+        preview_url = str(meta["preview_url"])
+    running_targets, running_tasks, stopped_targets = _collect_preview_status(client)
+    has_preview = (
+        task_id in running_targets
+        or task_id in running_tasks
+        or (bool(preview_url) and task_id not in stopped_targets)
+    )
     screenshots = _find_task_screenshots(task_id, registry=registry)
+    eval_screenshots = _find_eval_screenshots(task_id, registry=registry)
     return {
         "task_id": task_id,
         "title": title,
@@ -293,7 +457,15 @@ def fetch_task_transcript(redis_url: str, task_id: str, registry: ProjectRegistr
         "stage": stage,
         "meta": meta,
         "eval": eval_obj,
+        "decision_brief": decision_brief,
+        "ux_audit": ux_audit,
+        "repair_history": repair_history,
+        "applied_learnings": applied_learnings,
+        "changelog": changelog,
+        "has_preview": has_preview,
+        "preview_url": preview_url,
         "screenshots": screenshots,
+        "eval_screenshots": eval_screenshots,
         "steps": steps,
         "events": events,
     }
@@ -323,15 +495,16 @@ DASHBOARD_HTML = """<!doctype html>
   @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.45} }
   h1 { font-size:15px; font-weight:600; margin:0; letter-spacing:-0.01em; }
   .nav { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
-  .pill { background:var(--surface); color:var(--muted); border:1px solid var(--border); padding:4px 11px; border-radius:999px; font-size:12px; font-weight:500; text-decoration:none; }
+  .pill { background:var(--surface); color:var(--muted); border:1px solid var(--border); padding:4px 11px; border-radius:999px; font-size:12px; font-weight:500; text-decoration:none; display:inline-flex; align-items:center; gap:5px; }
   .pill:hover { color:var(--text); border-color:#3a4e70; }
   .pill.active { background:#1f6feb22; border-color:var(--accent); color:var(--accent); }
   .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   .search { background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:7px; padding:5px 10px; font-size:12px; width:175px; outline:none; }
   .search:focus { border-color:var(--accent); }
   .tabs { display:flex; background:var(--surface); border:1px solid var(--border); border-radius:7px; padding:2px; gap:2px; }
-  .tab { background:transparent; color:var(--muted); border:none; padding:5px 11px; border-radius:5px; font-size:12px; font-weight:500; cursor:pointer; }
+  .tab { background:transparent; color:var(--muted); border:none; padding:5px 11px; border-radius:5px; font-size:12px; font-weight:500; cursor:pointer; display:inline-flex; align-items:center; gap:5px; }
   .tab.active { background:var(--card); color:var(--text); }
+  .badge-count { background:#d2992233; color:var(--yellow); border:1px solid #d2992266; border-radius:999px; padding:0 6px; font-size:10px; font-weight:700; line-height:1.5; }
   .mc-layout { display:grid; grid-template-columns:320px minmax(0,1fr); height:calc(100vh - 53px); }
   @media (max-width:900px) { .mc-layout { grid-template-columns:1fr; height:auto; } }
   .rail { border-right:1px solid var(--border); background:var(--surface); overflow-y:auto; padding:12px; }
@@ -346,21 +519,50 @@ DASHBOARD_HTML = """<!doctype html>
   .tag-proj { background:#a371f722; color:var(--purple); font-family:inherit; }
   .tag-ship { background:#3fb95022; color:var(--green); font-family:inherit; font-weight:600; }
   .tag-kill { background:#f8514922; color:var(--red); font-family:inherit; font-weight:600; }
+  .tag-warn { background:#d2992222; color:var(--yellow); font-family:inherit; font-weight:600; }
+  .tag-cyan { background:#39c5cf22; color:var(--cyan); font-family:inherit; font-weight:600; }
   .canvas { display:flex; flex-direction:column; overflow-y:auto; padding:16px 20px; gap:14px; }
   .panel { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }
   .panel-hdr { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px; }
-  .inspector-tabs { display:flex; gap:6px; border-bottom:1px solid var(--border); padding-bottom:8px; margin-bottom:12px; }
-  .itab { background:transparent; border:1px solid transparent; color:var(--muted); padding:4px 10px; border-radius:6px; font-size:12px; cursor:pointer; }
+  .inspector-tabs { display:flex; gap:6px; border-bottom:1px solid var(--border); padding-bottom:8px; margin-bottom:12px; flex-wrap:wrap; }
+  .itab { background:transparent; border:1px solid transparent; color:var(--muted); padding:5px 11px; border-radius:6px; font-size:12px; cursor:pointer; display:inline-flex; align-items:center; gap:5px; }
   .itab.active { background:var(--card); border-color:var(--border); color:var(--text); font-weight:600; }
   .dag-wrap { overflow-x:auto; }
   .phase-group { border:1px solid var(--border); border-radius:7px; padding:7px 10px; margin-bottom:8px; background:var(--card); font-size:12px; color:var(--muted); }
-  .step-card { border-left:3px solid var(--green); background:var(--card); border-radius:7px; padding:10px 12px; margin-bottom:8px; font-size:12.5px; line-height:1.5; }
+  .step-card { border-left:3px solid var(--green); background:var(--card); border-radius:7px; padding:10px 12px; margin-bottom:10px; font-size:12.5px; line-height:1.5; }
   .step-card.is-tool { border-left-color:var(--accent); font-family:ui-monospace,monospace; font-size:11.5px; }
+  .section-card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px 14px; margin-bottom:12px; }
+  .section-title { font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.05em; color:var(--muted); margin:0 0 8px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  .risk-box { background:#d2992214; border:1px solid #d2992266; border-left:4px solid var(--yellow); border-radius:8px; padding:10px 13px; margin-top:12px; font-size:12.5px; }
+  .risk-box ul { margin:6px 0 0 18px; padding:0; }
+  .risk-box li { margin-bottom:4px; }
+  .compare-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; margin-top:12px; }
+  .compare-card { background:#0b101b; border:1px solid var(--border); border-radius:8px; padding:10px; }
+  .compare-card.winner { border-color:var(--green); }
+  .rubric-table { width:100%; border-collapse:collapse; margin-top:10px; font-size:12px; border-top:1px solid var(--border); }
+  .rubric-table th, .rubric-table td { padding:6px 8px; text-align:left; border-bottom:1px solid #1d293e; }
+  .rubric-table th { color:var(--muted); font-size:11px; font-weight:600; }
+  .rubric-table tr.winner-row { background:#3fb95012; }
+  .score-row { display:grid; grid-template-columns:repeat(auto-fit,minmax(110px,1fr)); gap:8px; margin:8px 0 12px; }
+  .score-tile { background:#0b101b; border:1px solid var(--border); border-radius:7px; padding:8px 10px; text-align:center; }
+  .score-tile .s-lbl { font-size:10.5px; color:var(--muted); text-transform:uppercase; letter-spacing:0.04em; }
+  .score-tile .s-val { font-size:18px; font-weight:700; margin-top:2px; font-family:ui-monospace,monospace; }
+  .persona-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:8px; margin-top:8px; }
+  .persona-card { background:#0b101b; border:1px solid var(--border); border-radius:7px; padding:9px 11px; font-size:12px; }
+  .persona-card.PASS { border-left:3px solid var(--green); }
+  .persona-card.WARN { border-left:3px solid var(--yellow); }
+  .persona-card.FAIL { border-left:3px solid var(--red); }
+  .heal-item { display:flex; gap:10px; align-items:flex-start; padding:8px 10px; background:#0b101b; border:1px solid var(--border); border-radius:7px; margin-bottom:7px; font-size:12px; }
+  .rule-item { padding:7px 10px; background:#0b101b; border:1px solid var(--border); border-left:3px solid var(--purple); border-radius:6px; margin-bottom:6px; font-size:12px; }
   .md h1,.md h2,.md h3 { margin:6px 0 4px; font-size:13.5px; }
   .md code { background:#0b101b; padding:1px 5px; border-radius:4px; font-family:ui-monospace,monospace; font-size:11.5px; }
   .md pre { background:#0b101b; padding:8px; border-radius:6px; overflow-x:auto; font-size:11px; }
   .proof-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; }
-  .proof-img { width:100%; border-radius:8px; border:1px solid var(--border); background:#000; }
+  .proof-card { background:#0b101b; border:1px solid var(--border); border-radius:8px; padding:10px; }
+  .proof-img { width:100%; border-radius:6px; border:1px solid var(--border); background:#000; display:block; }
+  .proof-img.is-mobile { max-width:260px; margin:0 auto; }
+  .ops-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(360px,1fr)); gap:16px; padding:20px; max-width:1360px; margin:0 auto; }
+  .ops-card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px 14px; margin-bottom:10px; font-size:12.5px; }
   .timeline { display:flex; flex-direction:column; gap:10px; max-width:960px; margin:20px auto; padding:0 20px; }
   .timeline-item { background:var(--surface); border:1px solid var(--border); border-left:3px solid var(--accent); border-radius:8px; padding:12px 14px; font-size:12px; }
   @keyframes flow { to { stroke-dashoffset:-18; } }
@@ -378,9 +580,10 @@ DASHBOARD_HTML = """<!doctype html>
     <input id="search" class="search" type="search" placeholder="Filter tasks..." oninput="render()" />
     <div id="proj-preview-slot"></div>
     <div class="tabs">
-      <button class="tab active" onclick="setView('mission', this)">Mission Control</button>
-      <button class="tab" onclick="setView('dag', this)">Dependency DAG</button>
-      <button class="tab" onclick="setView('timeline', this)">Timeline</button>
+      <button class="tab active" data-view="mission" onclick="setView('mission', this)">Mission Control</button>
+      <button class="tab" data-view="dag" onclick="setView('dag', this)">Dependency DAG</button>
+      <button class="tab" data-view="ops" onclick="setView('ops', this)">Explores / Ops <span id="ops-badge" class="badge-count" style="display:none"></span></button>
+      <button class="tab" data-view="timeline" onclick="setView('timeline', this)">Timeline</button>
     </div>
   </div>
 </header>
@@ -389,9 +592,11 @@ DASHBOARD_HTML = """<!doctype html>
 const match = window.location.pathname.match(/^\\/projects\\/([^\\/]+)/);
 const activeProject = match ? decodeURIComponent(match[1]) : null;
 let currentView = 'mission';
-let inspectorTab = 'trace';
+let inspectorTab = 'eval';
 let selectedId = null;
 let latestData = { projects: [], tasks: [] };
+let latestExplores = [];
+let latestIncidents = [];
 
 const STATUS_COLORS = {
   pending:'#8698b3', in_progress:'#d29922', in_testing:'#58a6ff',
@@ -414,10 +619,44 @@ function renderMarkdownSafe(md) {
   return `<div class="md">${out}</div>`;
 }
 
+function hasEvalContent(t) {
+  if (!t) return false;
+  if (t.decision_brief && Object.keys(t.decision_brief).length > 0) return true;
+  if (t.eval && Object.keys(t.eval).length > 0) return true;
+  return false;
+}
+
+function hasProofContent(t) {
+  if (!t) return false;
+  if (Array.isArray(t.screenshots) && t.screenshots.length > 0) return true;
+  if (t.ux_audit && Object.keys(t.ux_audit).length > 0) return true;
+  return false;
+}
+
+function defaultInspectorTab(t) {
+  if (!t) return 'trace';
+  if (hasEvalContent(t)) return 'eval';
+  if (hasProofContent(t)) return 'proof';
+  return 'trace';
+}
+
+function evalShotSrc(taskId, rawPath) {
+  const s = String(rawPath || '').trim();
+  if (!s) return '';
+  if (s.startsWith('/api/') || s.startsWith('http://') || s.startsWith('https://')) return s;
+  const base = s.split('/').pop();
+  return `/api/eval-screenshots/${encodeURIComponent(taskId)}/${encodeURIComponent(base)}`;
+}
+
 function setView(v, btn) {
   currentView = v;
-  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active');
+  document.querySelectorAll('.tabs .tab').forEach(b => b.classList.remove('active'));
+  if (btn) {
+    btn.classList.add('active');
+  } else {
+    const target = document.querySelector(`.tabs .tab[data-view="${v}"]`);
+    if (target) target.classList.add('active');
+  }
   render();
 }
 
@@ -427,8 +666,28 @@ function setInspector(tab) {
 }
 
 function selectTask(tid) {
+  const changed = selectedId !== tid;
   selectedId = tid;
+  if (changed) {
+    const t = (latestData.tasks || []).find(x => x.task_id === tid);
+    inspectorTab = defaultInspectorTab(t);
+  }
   render();
+}
+
+function updateOpsBadge() {
+  const badge = document.getElementById('ops-badge');
+  if (!badge) return;
+  const scopedExplores = activeProject ? latestExplores.filter(e => e.project === activeProject) : latestExplores;
+  const scopedIncidents = activeProject ? latestIncidents.filter(i => i.project === activeProject) : latestIncidents;
+  const activeCount = scopedExplores.filter(e => e.status === 'active' || e.status === 'open').length
+    + scopedIncidents.filter(i => i.status === 'open').length;
+  if (activeCount > 0) {
+    badge.textContent = String(activeCount);
+    badge.style.display = 'inline-block';
+  } else {
+    badge.style.display = 'none';
+  }
 }
 
 function renderNav() {
@@ -444,6 +703,7 @@ function renderNav() {
       ? `<a class="pill active" href="/preview/${encodeURIComponent(activeProject)}/" target="_blank" rel="noopener">Live Preview ↗</a>`
       : '';
   }
+  updateOpsBadge();
 }
 
 function renderDag(tasks) {
@@ -492,7 +752,8 @@ function renderDag(tasks) {
       }
     });
     const title = (t.title || t.task_id).slice(0, 26);
-    const ev = (t.eval && t.eval.decision) ? t.eval.decision : '';
+    const brief = t.decision_brief || t.eval || {};
+    const ev = brief.decision ? brief.decision : '';
     nodes += `
       <g style="cursor:pointer" onclick="selectTask('${esc(t.task_id)}')">
         <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="9" fill="#141c2b" stroke="${t.task_id===selectedId?'#f0f4fa':col}" stroke-width="${t.task_id===selectedId?2.5:1.8}"/>
@@ -540,38 +801,260 @@ function renderTrace(task) {
   return out.join('');
 }
 
+function renderEvalBrief(task) {
+  const brief = (task.decision_brief && Object.keys(task.decision_brief).length) ? task.decision_brief : (task.eval || {});
+  const dec = brief.decision || (task.stage === 'killed' ? 'KILL' : task.stage === 'done' ? 'SHIP' : 'PENDING');
+  const rationale = brief.verdict_rationale || brief.evidence || '';
+
+  // Side-by-side track screenshots
+  let shotEntries = [];
+  if (brief.screenshots && typeof brief.screenshots === 'object') {
+    shotEntries = Object.entries(brief.screenshots).filter(([, v]) => !!v).map(([trk, p]) => ({
+      track: trk,
+      src: evalShotSrc(task.task_id, p),
+      winner: brief.winner_track === trk,
+    }));
+  } else if (Array.isArray(task.eval_screenshots) && task.eval_screenshots.length) {
+    shotEntries = task.eval_screenshots.map(fn => {
+      const trk = fn.replace(/_preview\\.[^.]+$/i, '');
+      return {
+        track: trk,
+        src: `/api/eval-screenshots/${encodeURIComponent(task.task_id)}/${encodeURIComponent(fn)}`,
+        winner: brief.winner_track === trk,
+      };
+    });
+  }
+  const compareHtml = shotEntries.length ? `
+    <div style="margin-top:12px">
+      <div class="section-title"><span>Side-by-Side Track Comparison</span><span>${shotEntries.length} track${shotEntries.length>1?'s':''}</span></div>
+      <div class="compare-grid">
+        ${shotEntries.map(item => `
+          <div class="compare-card ${item.winner ? 'winner' : ''}">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:12px">
+              <strong>${esc(item.track)}</strong>
+              <span class="tag ${item.winner ? 'tag-ship' : ''}">${item.winner ? '🏆 Winner' : 'Alternative'}</span>
+            </div>
+            <img class="proof-img" src="${item.src}" alt="${esc(item.track)} preview" />
+          </div>`).join('')}
+      </div>
+    </div>` : '';
+
+  // Structured Rubric Matrix (fallback to legacy scorecard)
+  let matrixHtml = '';
+  if (Array.isArray(brief.rubric) && brief.rubric.length) {
+    const rows = brief.rubric.map(r => `
+      <tr class="${r.selected ? 'winner-row' : ''}">
+        <td><strong>${esc(r.track)}</strong></td>
+        <td>${esc(r.runner || '')}</td>
+        <td>${esc(r.correctness)}/10</td>
+        <td>${esc(r.ux_polish)}/10</td>
+        <td>${esc(r.simplicity)}/10</td>
+        <td><strong>${esc(r.total)}/30</strong></td>
+        <td><span class="tag ${r.tests_passed ? 'tag-ship' : 'tag-kill'}">${r.tests_passed ? 'PASS' : 'FAIL'}</span></td>
+        <td>${esc(r.diff_lines)}L</td>
+        <td>${r.selected ? '🏆 SHIP' : '🛑 KILL'}</td>
+      </tr>`).join('');
+    matrixHtml = `
+      <div style="margin-top:12px">
+        <div class="section-title"><span>Rubric Matrix</span></div>
+        <table class="rubric-table">
+          <thead><tr><th>Track</th><th>Runner</th><th>Correctness</th><th>UX Polish</th><th>Simplicity</th><th>Total</th><th>Tests</th><th>Diff</th><th>Verdict</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>`;
+  } else if (Array.isArray(brief.scorecard) && brief.scorecard.length) {
+    const scRows = brief.scorecard.map(r => `
+      <tr class="${r.selected ? 'winner-row' : ''}">
+        <td>${esc(r.track)}</td><td>${esc(r.runner)}</td><td>${r.tests_passed ? 'PASS' : 'FAIL'}</td>
+        <td>${esc(r.diff_lines)}L</td><td>${esc(r.duration_sec)}s</td><td>${r.selected ? '🏆 SHIP' : '🛑 KILL'}</td>
+      </tr>`).join('');
+    matrixHtml = `
+      <table class="rubric-table">
+        <thead><tr><th>Track</th><th>Runner</th><th>Tests</th><th>Diff</th><th>Time</th><th>Verdict</th></tr></thead>
+        <tbody>${scRows}</tbody>
+      </table>`;
+  }
+
+  // Risks for Human callout box
+  const risks = Array.isArray(brief.risks_for_human) ? brief.risks_for_human.filter(Boolean) : [];
+  const risksHtml = risks.length ? `
+    <div class="risk-box">
+      <strong style="color:var(--yellow)">⚠️ Risks for Human</strong>
+      <ul>${risks.map(r => `<li>${esc(r)}</li>`).join('')}</ul>
+    </div>` : '';
+
+  const ruleHtml = brief.rule_learned
+    ? `<div class="rule-item" style="margin-top:12px"><strong>Rule Learned:</strong> ${esc(brief.rule_learned)}</div>`
+    : '';
+
+  return `
+    <div class="step-card" style="border-left-color:${dec.includes('KILL')?'var(--red)':dec==='PENDING'?'var(--muted)':'var(--green)'}">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+        <div><strong>Recommendation:</strong> <span class="tag ${dec.includes('KILL')?'tag-kill':dec==='PENDING'?'':'tag-ship'}">${esc(dec)}</span></div>
+        ${task.cost_usd ? `<span style="font-size:11px;color:var(--muted)">Cost: $${esc(task.cost_usd)} • Duration: ${esc(task.duration_ms || '')}ms</span>` : ''}
+      </div>
+      ${rationale ? `<div style="margin-top:8px;font-size:13px"><strong>Verdict Rationale:</strong> ${esc(rationale)}</div>` : ''}
+      ${task.hypothesis ? `<div style="margin-top:6px;color:var(--muted)"><strong>Hypothesis:</strong> ${esc(task.hypothesis)}</div>` : ''}
+      ${task.success_criteria ? `<div style="margin-top:4px;color:var(--muted)"><strong>Criteria:</strong> ${esc(task.success_criteria)}</div>` : ''}
+      ${compareHtml}
+      ${matrixHtml}
+      ${risksHtml}
+      ${ruleHtml}
+    </div>`;
+}
+
+function renderVisualProof(task) {
+  const parts = [];
+
+  // 1. Multi-Viewport UX & 3-Persona Audit
+  const ux = task.ux_audit;
+  if (ux && typeof ux === 'object') {
+    const passed = !!ux.passed;
+    const personas = Array.isArray(ux.personas) ? ux.personas : [];
+    const defects = Array.isArray(ux.defects) ? ux.defects.filter(Boolean) : [];
+    const personaHtml = personas.length ? `
+      <div class="persona-grid">
+        ${personas.map(p => {
+          const st = String(p.status || 'WARN').toUpperCase();
+          const tagCls = st === 'PASS' ? 'tag-ship' : st === 'FAIL' ? 'tag-kill' : 'tag-warn';
+          return `<div class="persona-card ${esc(st)}">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">
+              <strong>${esc(p.persona)}</strong>
+              <span class="tag ${tagCls}">${esc(st)}</span>
+            </div>
+            <div style="color:var(--muted);line-height:1.45">${esc(p.finding)}</div>
+          </div>`;
+        }).join('')}
+      </div>` : '';
+    const defectsHtml = defects.length ? `
+      <div class="risk-box" style="margin-top:10px">
+        <strong style="color:var(--yellow)">Detected UX Defects</strong>
+        <ul>${defects.map(d => `<li>${esc(d)}</li>`).join('')}</ul>
+        ${ux.repair_instructions ? `<div style="margin-top:6px;color:var(--text)"><strong>Repair Instructions:</strong> ${esc(ux.repair_instructions)}</div>` : ''}
+      </div>` : '';
+    parts.push(`
+      <div class="section-card">
+        <div class="section-title">
+          <span>Multi-Viewport UX &amp; Persona Audit</span>
+          <span style="display:flex;gap:6px;align-items:center">
+            <span class="tag ${passed ? 'tag-ship' : 'tag-kill'}">${passed ? '✅ UX PASS' : '❌ UX FAIL'}</span>
+            ${ux.overall_score !== undefined ? `<span class="tag tag-cyan">${esc(ux.overall_score)}/10</span>` : ''}
+            ${ux.mode ? `<span class="tag">${esc(ux.mode)}</span>` : ''}
+          </span>
+        </div>
+        <div class="score-row">
+          <div class="score-tile"><div class="s-lbl">Visual</div><div class="s-val">${esc(ux.visual_polish ?? '—')}/10</div></div>
+          <div class="score-tile"><div class="s-lbl">Layout</div><div class="s-val">${esc(ux.layout_contrast ?? '—')}/10</div></div>
+          <div class="score-tile"><div class="s-lbl">Spec</div><div class="s-val">${esc(ux.spec_match ?? '—')}/10</div></div>
+          <div class="score-tile"><div class="s-lbl">HTTP / Latency</div><div class="s-val" style="font-size:14px">${esc(ux.http_status || 200)} · ${esc(ux.latency_ms ?? 0)}ms</div></div>
+        </div>
+        ${personaHtml}
+        ${defectsHtml}
+      </div>`);
+  }
+
+  // 2. Desktop + Mobile Screenshots
+  const shots = Array.isArray(task.screenshots) ? task.screenshots : [];
+  if (shots.length) {
+    const cards = shots.map(fn => {
+      const lower = String(fn).toLowerCase();
+      const isMobile = lower.includes('mobile');
+      const isDesktop = lower.includes('desktop');
+      const label = isMobile ? '📱 Mobile (390×844)' : (isDesktop ? '🖥️ Desktop (1280×800)' : fn);
+      return `<div class="proof-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted);margin-bottom:6px">
+          <strong>${esc(label)}</strong><span>${esc(fn)}</span>
+        </div>
+        <img class="proof-img ${isMobile ? 'is-mobile' : ''}" src="/api/artifacts/${encodeURIComponent(task.task_id)}/${encodeURIComponent(fn)}" alt="${esc(fn)}" />
+      </div>`;
+    }).join('');
+    parts.push(`<div class="section-card"><div class="section-title"><span>Live Browser Captures</span><span>${shots.length} screenshot${shots.length>1?'s':''}</span></div><div class="proof-grid">${cards}</div></div>`);
+  }
+
+  // 3. Self-Heal Attempt Timeline
+  const repairs = Array.isArray(task.repair_history) ? task.repair_history : [];
+  if (repairs.length) {
+    parts.push(`
+      <div class="section-card">
+        <div class="section-title"><span>🩹 Self-Heal Attempt Timeline</span><span>${repairs.length} attempt${repairs.length>1?'s':''}</span></div>
+        ${repairs.map(r => {
+          const outcome = String(r.outcome || 'unknown');
+          const outLow = outcome.toLowerCase();
+          const cls = (outLow.includes('pass') || outLow.includes('fix') || outLow.includes('ok')) ? 'tag-ship' : (outLow.includes('fail') ? 'tag-kill' : 'tag-warn');
+          return `<div class="heal-item">
+            <span class="tag">Attempt ${esc(r.attempt ?? '?')}</span>
+            <span class="tag tag-warn">${esc(r.trigger || 'check')}</span>
+            <span class="tag ${cls}">${esc(outcome)}</span>
+            <div style="flex:1;color:var(--text)">${esc(r.summary || '')}</div>
+          </div>`;
+        }).join('')}
+      </div>`);
+  }
+
+  // 4. Applied Learned Rules
+  const learnings = Array.isArray(task.applied_learnings) ? task.applied_learnings : [];
+  if (learnings.length) {
+    parts.push(`
+      <div class="section-card">
+        <div class="section-title"><span>🧠 Applied Learned Rules</span><span>${learnings.length} rule${learnings.length>1?'s':''}</span></div>
+        ${learnings.map(l => `
+          <div class="rule-item">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:3px">
+              ${l.source ? `<span class="tag tag-proj">${esc(l.source)}</span>` : ''}
+              ${l.decision ? `<span class="tag">${esc(l.decision)}</span>` : ''}
+              ${Array.isArray(l.tags) ? l.tags.map(tg => `<span class="tag">${esc(tg)}</span>`).join('') : ''}
+            </div>
+            <div>${esc(l.rule || l.rule_learned || '')}</div>
+          </div>`).join('')}
+      </div>`);
+  }
+
+  // 5. Stakeholder Visual Changelog
+  const cl = task.changelog;
+  if (cl && typeof cl === 'object') {
+    const bullets = Array.isArray(cl.bullets) ? cl.bullets : [];
+    parts.push(`
+      <div class="section-card">
+        <div class="section-title"><span>📢 Visual Changelog</span>${cl.diff_stat ? `<span class="tag">${esc(cl.diff_stat)}</span>` : ''}</div>
+        <div style="font-size:13.5px;font-weight:600;margin-bottom:6px">${esc(cl.headline || cl.title || task.title)}</div>
+        ${bullets.length ? `<ul style="margin:6px 0 8px 18px;padding:0;font-size:12.5px;line-height:1.5">${bullets.map(b => `<li>${esc(b)}</li>`).join('')}</ul>` : ''}
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${cl.pr_url ? `<a class="pill active" href="${esc(cl.pr_url)}" target="_blank" rel="noopener">PR ↗</a>` : ''}
+          ${cl.preview_url ? `<a class="pill active" href="${esc(cl.preview_url)}" target="_blank" rel="noopener">Live App ↗</a>` : ''}
+        </div>
+      </div>`);
+  }
+
+  return parts.join('') || '<p style="color:var(--muted);font-size:12px">No screenshots or UX audit captured for this task yet.</p>';
+}
+
 function renderInspector(task) {
-  if (!task) return '<div class="panel"><p style="color:var(--muted)">Select a task to inspect its DAG, trace, visual proof, and eval scorecard.</p></div>';
+  if (!task) return '<div class="panel"><p style="color:var(--muted)">Select a task to inspect its decision brief, visual proof, UX audit, and live trace.</p></div>';
   const sc = STATUS_COLORS[task.stage] || '#58a6ff';
   const prChip = task.pr_url ? `<a class="pill active" href="${esc(task.pr_url)}" target="_blank" rel="noopener">Review PR ↗</a>` : '';
-  const previewChip = `<a class="pill active" href="/preview/${encodeURIComponent(task.task_id)}/" target="_blank" rel="noopener">Live Preview ↗</a>`;
+  const previewHref = task.has_preview
+    ? `/preview/${encodeURIComponent(task.task_id)}/`
+    : (activeProject ? `/preview/${encodeURIComponent(activeProject)}/` : '');
+  const previewChip = previewHref
+    ? `<a class="pill active" href="${previewHref}" target="_blank" rel="noopener">Live Preview ↗</a>`
+    : '';
   const fullLink = `<a class="pill" href="/tasks/${encodeURIComponent(task.task_id)}">Full Page Transcript ↗</a>`;
 
   let body = '';
-  if (inspectorTab === 'trace') {
-    body = renderTrace(task);
+  if (inspectorTab === 'eval') {
+    body = renderEvalBrief(task);
   } else if (inspectorTab === 'proof') {
-    const imgs = (task.screenshots || []).map(fn =>
-      `<div><div style="font-size:11px;color:var(--muted);margin-bottom:4px">${esc(fn)}</div><img class="proof-img" src="/api/artifacts/${encodeURIComponent(task.task_id)}/${encodeURIComponent(fn)}" alt="${esc(fn)}" /></div>`
-    ).join('');
-    body = imgs ? `<div class="proof-grid">${imgs}</div>` : '<p style="color:var(--muted);font-size:12px">No screenshots captured for this task yet.</p>';
+    body = renderVisualProof(task);
   } else {
-    const ev = task.eval || {};
-    const dec = ev.decision || (task.stage === 'killed' ? 'KILL' : task.stage === 'done' ? 'SHIP' : 'PENDING');
-    const scRows = (ev.scorecard || []).map(r =>
-      `<tr><td style="padding:5px 8px">${esc(r.track)}</td><td style="padding:5px 8px">${esc(r.runner)}</td><td style="padding:5px 8px">${r.tests_passed?'PASS':'FAIL'}</td><td style="padding:5px 8px">${esc(r.diff_lines)}L</td><td style="padding:5px 8px">${esc(r.duration_sec)}s</td><td style="padding:5px 8px">${r.selected?'🏆 SHIP':'🛑 KILL'}</td></tr>`
-    ).join('');
-    const scTable = scRows ? `<table style="width:100%;border-collapse:collapse;margin-top:10px;font-size:11.5px;border-top:1px solid var(--border)"><thead><tr style="color:var(--muted);text-align:left"><th style="padding:6px 8px">Track</th><th style="padding:6px 8px">Runner</th><th style="padding:6px 8px">Tests</th><th style="padding:6px 8px">Diff</th><th style="padding:6px 8px">Time</th><th style="padding:6px 8px">Verdict</th></tr></thead><tbody>${scRows}</tbody></table>` : '';
-    body = `
-      <div class="step-card" style="border-left-color:${dec.includes('KILL')?'var(--red)':'var(--green)'}">
-        <div><strong>Recommendation:</strong> <span class="tag ${dec.includes('KILL')?'tag-kill':'tag-ship'}">${esc(dec)}</span></div>
-        ${task.hypothesis ? `<div style="margin-top:6px"><strong>Hypothesis:</strong> ${esc(task.hypothesis)}</div>` : ''}
-        ${task.success_criteria ? `<div style="margin-top:4px"><strong>Criteria:</strong> ${esc(task.success_criteria)}</div>` : ''}
-        ${ev.evidence ? `<div style="margin-top:4px"><strong>Evidence:</strong> ${esc(ev.evidence)}</div>` : ''}
-        ${task.cost_usd ? `<div style="margin-top:4px;color:var(--muted)">Cost: $${esc(task.cost_usd)} • Duration: ${esc(task.duration_ms || '')}ms</div>` : ''}
-        ${scTable}
-      </div>`;
+    body = renderTrace(task);
   }
+
+  const uxBadge = task.ux_audit
+    ? `<span class="tag ${task.ux_audit.passed ? 'tag-ship' : 'tag-kill'}">${task.ux_audit.passed ? 'UX ✓' : 'UX ✕'}</span>`
+    : '';
+  const healBadge = (task.repair_history && task.repair_history.length)
+    ? `<span class="tag tag-warn">🩹 ${task.repair_history.length}</span>`
+    : '';
 
   return `
     <div class="panel">
@@ -582,16 +1065,79 @@ function renderInspector(task) {
           <span class="tag" style="margin-left:6px">${esc(task.task_id)}</span>
           <span class="tag tag-proj">${esc(task.project)}</span>
           <span class="tag">${esc(task.runner || 'agy')}</span>
+          ${uxBadge}${healBadge}
         </div>
-        <div style="display:flex;gap:8px;align-items:center">${prChip}${previewChip}${fullLink}</div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${prChip}${previewChip}${fullLink}</div>
       </div>
       <div class="inspector-tabs">
-        <button class="itab ${inspectorTab==='trace'?'active':''}" onclick="setInspector('trace')">Live Trace (${(task.steps||[]).length})</button>
-        <button class="itab ${inspectorTab==='proof'?'active':''}" onclick="setInspector('proof')">Visual Proof (${(task.screenshots||[]).length})</button>
         <button class="itab ${inspectorTab==='eval'?'active':''}" onclick="setInspector('eval')">Eval &amp; Ship/Kill Gate</button>
+        <button class="itab ${inspectorTab==='proof'?'active':''}" onclick="setInspector('proof')">Visual Proof (${(task.screenshots||[]).length})${task.ux_audit ? ' • UX' : ''}</button>
+        <button class="itab ${inspectorTab==='trace'?'active':''}" onclick="setInspector('trace')">Live Trace (${(task.steps||[]).length})</button>
       </div>
       ${body}
     </div>`;
+}
+
+function renderOpsView() {
+  const explores = activeProject ? latestExplores.filter(e => e.project === activeProject) : latestExplores;
+  const incidents = activeProject ? latestIncidents.filter(i => i.project === activeProject) : latestIncidents;
+
+  const exploreCards = explores.length ? explores.map(ex => {
+    const opts = ex.options || {};
+    const optA = opts.a || {};
+    const optB = opts.b || {};
+    const hrefA = optA.preview_path || (optA.preview_target_id ? `/preview/${encodeURIComponent(optA.preview_target_id)}/` : (optA.public_url || ''));
+    const hrefB = optB.preview_path || (optB.preview_target_id ? `/preview/${encodeURIComponent(optB.preview_target_id)}/` : (optB.public_url || ''));
+    const st = String(ex.status || 'active');
+    const stCls = st === 'promoted' ? 'tag-ship' : st === 'killed' ? 'tag-kill' : 'tag-cyan';
+    const qs = Array.isArray(ex.tradeoff_questions) ? ex.tradeoff_questions : [];
+    return `<div class="ops-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <strong>${esc(ex.goal || ex.explore_id)}</strong>
+        <span style="display:flex;gap:5px"><span class="tag tag-proj">${esc(ex.project || '')}</span><span class="tag ${stCls}">${esc(st)}</span></span>
+      </div>
+      <div style="font-size:11px;color:var(--muted);margin-top:4px">${esc(ex.explore_id)}${ex.promoted_option ? ` • Promoted Option ${esc(String(ex.promoted_option).toUpperCase())}` : ''}</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:9px">
+        ${hrefA ? `<a class="pill ${ex.promoted_option==='a'||st==='active'?'active':''}" href="${esc(hrefA)}" target="_blank" rel="noopener">Option A ↗</a>` : ''}
+        ${hrefB ? `<a class="pill ${ex.promoted_option==='b'||st==='active'?'active':''}" href="${esc(hrefB)}" target="_blank" rel="noopener">Option B ↗</a>` : ''}
+      </div>
+      ${qs.length ? `<details class="phase-group" style="margin-top:9px;margin-bottom:0"><summary>Tradeoff Questions (${qs.length})</summary><ol style="margin:6px 0 0 18px;padding:0">${qs.map(q => `<li style="margin-bottom:3px">${esc(q)}</li>`).join('')}</ol></details>` : ''}
+    </div>`;
+  }).join('') : '<p style="color:var(--muted);font-size:12px">No /explore prototype sessions yet.</p>';
+
+  const incidentCards = incidents.length ? incidents.map(inc => {
+    const st = String(inc.status || 'open');
+    const stCls = st === 'pr_ready' ? 'tag-ship' : st === 'failed' ? 'tag-kill' : st === 'open' ? 'tag-warn' : '';
+    const healLink = inc.heal_task_id
+      ? `<a class="pill active" href="/tasks/${encodeURIComponent(inc.heal_task_id)}">Heal Task ↗</a>`
+      : '';
+    return `<div class="ops-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <div><strong>${esc(inc.incident_id)}</strong> <span class="tag tag-proj">${esc(inc.project || '')}</span></div>
+        <div style="display:flex;gap:5px;align-items:center">
+          <span class="tag ${stCls}">${esc(st)}</span>
+          <span class="tag">×${esc(inc.occurrences || 1)}</span>
+          <span class="tag">${esc(inc.source || 'runtime_error')}</span>
+        </div>
+      </div>
+      <div style="margin-top:6px;font-family:ui-monospace,monospace;font-size:11.5px;color:#d6e0f0;word-break:break-word">${esc(String(inc.error_text || '').slice(0, 260))}</div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;font-size:11px;color:var(--muted)">
+        <span>${inc.url ? esc(inc.url) : esc(inc.updated_at || '')}</span>
+        ${healLink}
+      </div>
+    </div>`;
+  }).join('') : '<p style="color:var(--muted);font-size:12px">No Ops Healer incidents recorded.</p>';
+
+  return `<div class="ops-grid">
+    <div class="panel">
+      <div class="panel-hdr"><strong style="font-size:14px">🧪 Active /explore Prototypes (${explores.length})</strong></div>
+      ${exploreCards}
+    </div>
+    <div class="panel">
+      <div class="panel-hdr"><strong style="font-size:14px">🩺 Ops Healer Incidents (${incidents.length})</strong></div>
+      ${incidentCards}
+    </div>
+  </div>`;
 }
 
 function render() {
@@ -600,32 +1146,39 @@ function render() {
   const allTasks = latestData.tasks || [];
   const tasks = q ? allTasks.filter(t => (t.title||'').toLowerCase().includes(q) || t.task_id.toLowerCase().includes(q) || t.stage.includes(q)) : allTasks;
   if (!selectedId || !tasks.some(t => t.task_id === selectedId)) {
-    selectedId = tasks.length ? tasks[0].task_id : null;
+    const nextTask = tasks.length ? tasks[0] : null;
+    selectedId = nextTask ? nextTask.task_id : null;
+    inspectorTab = defaultInspectorTab(nextTask);
   }
   const root = document.getElementById('root');
   if (currentView === 'mission') {
     const groups = [
-      { label: 'Active', list: tasks.filter(t => ['pending','in_progress','in_testing','re_integrating'].includes(t.stage)) },
       { label: 'Needs Decision', list: tasks.filter(t => ['in_review','waiting_for_input','blocked'].includes(t.stage)) },
+      { label: 'Active', list: tasks.filter(t => ['pending','in_progress','in_testing','re_integrating'].includes(t.stage)) },
       { label: 'Shipped / Killed', list: tasks.filter(t => ['done','killed'].includes(t.stage)) },
     ];
     const rail = groups.map(g => {
       if (!g.list.length) return '';
       const rows = g.list.map(t => {
         const col = STATUS_COLORS[t.stage] || '#58a6ff';
-        const ev = (t.eval && t.eval.decision) ? `<span class="tag ${t.eval.decision==='KILL'?'tag-kill':'tag-ship'}">${esc(t.eval.decision)}</span>` : '';
+        const brief = t.decision_brief || t.eval || {};
+        const ev = brief.decision ? `<span class="tag ${brief.decision.includes('KILL')?'tag-kill':'tag-ship'}">${esc(brief.decision)}</span>` : '';
+        const uxPill = t.ux_audit ? `<span class="tag ${t.ux_audit.passed?'tag-ship':'tag-kill'}">UX ${esc(t.ux_audit.overall_score ?? '')}</span>` : '';
+        const healPill = (t.repair_history && t.repair_history.length) ? `<span class="tag tag-warn">🩹${t.repair_history.length}</span>` : '';
         return `<div class="task-row ${t.task_id===selectedId?'selected':''}" onclick="selectTask('${esc(t.task_id)}')">
           <div class="row-top"><span class="dot" style="background:${col}"></span><span>${esc(t.title || t.task_id)}</span></div>
-          <div class="row-meta"><span class="tag">${esc(t.runner||'agy')}</span><span class="tag tag-proj">${esc(t.project)}</span>${ev}</div>
+          <div class="row-meta"><span class="tag">${esc(t.runner||'agy')}</span><span class="tag tag-proj">${esc(t.project)}</span>${ev}${uxPill}${healPill}</div>
         </div>`;
       }).join('');
       return `<div class="group-hdr">${g.label} (${g.list.length})</div>${rows}`;
     }).join('') || '<p style="color:var(--muted);font-size:12px">No tasks recorded yet.</p>';
     const sel = tasks.find(t => t.task_id === selectedId);
     const dagTasks = tasks.slice(0, 12);
-    root.innerHTML = `<div class="mc-layout"><aside class="rail">${rail}</aside><section class="canvas"><div class="panel"><div class="panel-hdr"><strong style="font-size:13px">Execution Pipeline &amp; Dependencies</strong></div>${renderDag(dagTasks)}</div>${renderInspector(sel)}</section></div>`;
+    root.innerHTML = `<div class="mc-layout"><aside class="rail">${rail}</aside><section class="canvas">${renderInspector(sel)}<div class="panel"><div class="panel-hdr"><strong style="font-size:13px">Execution Pipeline &amp; Dependencies</strong></div>${renderDag(dagTasks)}</div></section></div>`;
   } else if (currentView === 'dag') {
     root.innerHTML = `<div style="padding:20px"><div class="panel">${renderDag(tasks)}</div></div>`;
+  } else if (currentView === 'ops') {
+    root.innerHTML = renderOpsView();
   } else {
     const all = tasks.flatMap(t => t.events).sort((a,b) => (b.timestamp_utc||'').localeCompare(a.timestamp_utc||''));
     root.innerHTML = '<div class="timeline">' + (all.slice(0, 60).map(e => `
@@ -642,8 +1195,20 @@ function render() {
 async function refresh() {
   try {
     const api = activeProject ? `/api/projects/${encodeURIComponent(activeProject)}/tasks` : '/api/tasks';
-    const r = await fetch(api);
-    latestData = await r.json();
+    const [tasksResp, exploresResp, opsResp] = await Promise.all([
+      fetch(api),
+      fetch('/api/explores').catch(() => null),
+      fetch('/api/ops/incidents').catch(() => null),
+    ]);
+    latestData = await tasksResp.json();
+    if (exploresResp && exploresResp.ok) {
+      const exData = await exploresResp.json();
+      latestExplores = exData.explores || [];
+    }
+    if (opsResp && opsResp.ok) {
+      const incData = await opsResp.json();
+      latestIncidents = incData.incidents || [];
+    }
     render();
   } catch (e) { console.error(e); }
 }
@@ -665,15 +1230,20 @@ TASK_TRANSCRIPT_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Task Run Inspector</title>
 <style>
-  :root { --bg:#070b12; --surface:#0e1420; --card:#141c2b; --border:#223047; --text:#f0f4fa; --muted:#8698b3; --accent:#58a6ff; --green:#3fb950; --red:#f85149; }
+  :root { --bg:#070b12; --surface:#0e1420; --card:#141c2b; --border:#223047; --text:#f0f4fa; --muted:#8698b3; --accent:#58a6ff; --green:#3fb950; --red:#f85149; --yellow:#d29922; --purple:#a371f7; }
   * { box-sizing:border-box; }
   body { margin:0; font-family:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
   header { position:sticky; top:0; z-index:20; backdrop-filter:blur(12px); background:rgba(7,11,18,0.88); padding:12px 24px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; }
   .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-  .btn { background:var(--surface); color:var(--muted); border:1px solid var(--border); padding:5px 11px; border-radius:7px; font-size:12px; cursor:pointer; }
-  .btn.active { border-color:var(--accent); color:var(--accent); background:#1f6feb22; }
+  .btn { background:var(--surface); color:var(--muted); border:1px solid var(--border); padding:5px 11px; border-radius:7px; font-size:12px; cursor:pointer; display:inline-flex; align-items:center; gap:5px; }
+  .btn.active, .btn.preview-btn { border-color:var(--accent); color:var(--accent); background:#1f6feb22; }
   main { max-width:980px; margin:0 auto; padding:20px 24px 48px; }
   .hero { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:14px 16px; margin-bottom:16px; }
+  .meta-card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-top:10px; font-size:12.5px; }
+  .tag { font-size:10.5px; padding:1px 6px; border-radius:4px; background:#1f6feb22; color:var(--accent); font-family:ui-monospace,monospace; }
+  .tag-pass { background:#3fb95022; color:var(--green); font-family:inherit; font-weight:600; }
+  .tag-fail { background:#f8514922; color:var(--red); font-family:inherit; font-weight:600; }
+  .tag-warn { background:#d2992222; color:var(--yellow); font-family:inherit; font-weight:600; }
   .shots { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:10px; margin-top:12px; }
   .shots img { width:100%; border-radius:8px; border:1px solid var(--border); }
   .step { background:var(--surface); border:1px solid var(--border); border-radius:9px; padding:12px 15px; margin-bottom:10px; }
@@ -694,10 +1264,10 @@ TASK_TRANSCRIPT_HTML = """<!doctype html>
     <div id="subtitle" style="font-size:12px;color:var(--muted);margin-top:2px">Live stream</div>
   </div>
   <div class="controls">
-    <button class="btn active" onclick="setFilter('all', this)">All Steps</button>
-    <button class="btn" onclick="setFilter('response', this)">Responses</button>
-    <button class="btn" onclick="setFilter('tool', this)">Tools</button>
-    <a id="preview-link" class="btn active" href="#" target="_blank" rel="noopener">Live Preview ↗</a>
+    <button class="btn filter-btn active" onclick="setFilter('all', this)">All Steps</button>
+    <button class="btn filter-btn" onclick="setFilter('response', this)">Responses</button>
+    <button class="btn filter-btn" onclick="setFilter('tool', this)">Tools</button>
+    <a id="preview-link" class="btn preview-btn" href="#" target="_blank" rel="noopener" style="display:none">Live Preview ↗</a>
     <a id="back-link" href="/" style="margin-left:8px">← Mission Control</a>
   </div>
 </header>
@@ -707,7 +1277,8 @@ TASK_TRANSCRIPT_HTML = """<!doctype html>
 </main>
 <script>
 const tid = decodeURIComponent(window.location.pathname.replace(/^\\/tasks\\//, '').split('/')[0]);
-document.getElementById('preview-link').href = `/preview/${encodeURIComponent(tid)}/`;
+const previewLinkEl = document.getElementById('preview-link');
+previewLinkEl.href = `/preview/${encodeURIComponent(tid)}/`;
 let stepFilter = 'all';
 let latest = null;
 function esc(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
@@ -721,24 +1292,39 @@ function renderMd(md) {
 }
 function setFilter(f, btn) {
   stepFilter = f;
-  document.querySelectorAll('.btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
   if (latest) renderTranscript(latest);
 }
 function renderTranscript(data) {
   document.getElementById('title').textContent = data.title || data.task_id;
   const meta = data.meta || {};
-  const ev = data.eval || {};
+  const ev = data.decision_brief || data.eval || {};
   document.getElementById('subtitle').textContent = `${data.task_id} • ${data.project} • ${data.stage} • ${(data.steps||[]).length} steps`;
   document.getElementById('back-link').href = `/projects/${encodeURIComponent(data.project)}`;
+  previewLinkEl.style.display = data.has_preview ? 'inline-flex' : 'none';
   const prLink = meta.pr_url ? `<a href="${esc(meta.pr_url)}" target="_blank" rel="noopener">Review PR ↗</a>` : '';
   const shots = (data.screenshots || []).map(fn => `<img src="/api/artifacts/${encodeURIComponent(data.task_id)}/${encodeURIComponent(fn)}" alt="${esc(fn)}" />`).join('');
+
+  const ux = data.ux_audit;
+  const uxHtml = ux ? `<div class="meta-card"><strong>UX &amp; Persona Audit:</strong> <span class="tag ${ux.passed?'tag-pass':'tag-fail'}">${ux.passed?'PASS':'FAIL'}</span> Visual ${esc(ux.visual_polish)}/10 · Layout ${esc(ux.layout_contrast)}/10 · Spec ${esc(ux.spec_match)}/10</div>` : '';
+  const briefHtml = (ev.verdict_rationale || (ev.risks_for_human && ev.risks_for_human.length))
+    ? `<div class="meta-card"><strong>Decision Brief (${esc(ev.decision||'PENDING')}):</strong> ${esc(ev.verdict_rationale || ev.evidence || '')}${(ev.risks_for_human||[]).length ? `<div style="margin-top:4px;color:var(--yellow)">⚠️ Risks: ${esc(ev.risks_for_human.join(' • '))}</div>` : ''}</div>`
+    : '';
+  const healHtml = (data.repair_history && data.repair_history.length)
+    ? `<div class="meta-card"><strong>🩹 Self-Heal Timeline:</strong> ${data.repair_history.map(r => `Attempt ${esc(r.attempt)} (${esc(r.trigger)}: ${esc(r.outcome)})`).join(' → ')}</div>`
+    : '';
+  const clHtml = data.changelog
+    ? `<div class="meta-card"><strong>📢 Changelog:</strong> ${esc(data.changelog.headline || data.changelog.title || '')}</div>`
+    : '';
+
   document.getElementById('hero').innerHTML = `
     <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;align-items:center">
       <div><strong>Stage:</strong> ${esc(data.stage)} &nbsp; <strong>Runner:</strong> ${esc(meta.runner||'agy')} ${ev.decision ? `&nbsp; <strong>Eval:</strong> ${esc(ev.decision)}` : ''}</div>
       <div>${prLink}</div>
     </div>
     ${meta.hypothesis ? `<div style="margin-top:6px;font-size:12.5px;color:var(--muted)"><strong>Hypothesis:</strong> ${esc(meta.hypothesis)}</div>` : ''}
+    ${briefHtml}${uxHtml}${healHtml}${clHtml}
     ${shots ? `<div class="shots">${shots}</div>` : ''}`;
 
   let steps = data.steps || [];
@@ -811,6 +1397,9 @@ _MC_API_PREFIXES = (
     "/api/projects",
     "/api/events",
     "/api/artifacts",
+    "/api/eval-screenshots",
+    "/api/explores",
+    "/api/ops",
     "/api/healthz",
     "/api/previews",
 )
@@ -908,6 +1497,53 @@ def make_handler(
                 self._send_json({"previews": mgr.list_previews()})
                 return
 
+            if method == "GET" and path == "/api/explores":
+                self._send_json({"explores": DiscoveryManager(redis_url).list_explores()})
+                return
+
+            if method == "GET" and path == "/api/ops/incidents":
+                self._send_json({"incidents": OpsHealer(redis_url).list_incidents()})
+                return
+
+            if method == "POST" and path == "/api/ops/report-error":
+                content_len = int(self.headers.get("Content-Length") or "0")
+                raw_body = self.rfile.read(content_len) if content_len > 0 else b""
+                try:
+                    body = json.loads(raw_body.decode("utf-8") or "{}")
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json({"ok": False, "error": "Invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if not isinstance(body, dict):
+                    self._send_json({"ok": False, "error": "JSON object expected"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                project = str(body.get("project") or "").strip()
+                error_text = str(body.get("error") or body.get("error_text") or "").strip()
+                if not project or not error_text:
+                    self._send_json(
+                        {"ok": False, "error": "Both 'project' and 'error' are required"},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                source = str(body.get("source") or "runtime_error").strip() or "runtime_error"
+                raw_url = body.get("url")
+                url = str(raw_url).strip() if isinstance(raw_url, str) and raw_url.strip() else None
+                kwargs: dict[str, Any] = {"source": source, "url": url}
+                if "cooldown_sec" in body and body["cooldown_sec"] is not None:
+                    try:
+                        kwargs["cooldown_sec"] = int(body["cooldown_sec"])
+                    except (TypeError, ValueError):
+                        self._send_json({"ok": False, "error": "Invalid cooldown_sec"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                incident, should_trigger = OpsHealer(redis_url).record_incident(project, error_text, **kwargs)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "incident": incident,
+                        "should_trigger_heal": should_trigger,
+                    }
+                )
+                return
+
             if method == "POST" and path.startswith("/api/previews/") and path.endswith("/start"):
                 target_id = unquote(path[len("/api/previews/") : -len("/start")].strip("/"))
                 if not target_id or "/" in target_id:
@@ -973,6 +1609,22 @@ def make_handler(
                 if len(parts) == 2:
                     tid, fname = unquote(parts[0]), unquote(parts[1])
                     found = _resolve_screenshot_bytes(tid, fname, registry=reg)
+                    if found is not None:
+                        raw_bytes, mime = found
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", mime)
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(raw_bytes)))
+                        self.end_headers()
+                        self.wfile.write(raw_bytes)
+                        return
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            if path.startswith("/api/eval-screenshots/"):
+                parts = path[len("/api/eval-screenshots/") :].split("/", 1)
+                if len(parts) == 2:
+                    tid, fname = unquote(parts[0]), unquote(parts[1])
+                    found = _resolve_eval_screenshot_bytes(tid, fname, registry=reg)
                     if found is not None:
                         raw_bytes, mime = found
                         self.send_response(HTTPStatus.OK)

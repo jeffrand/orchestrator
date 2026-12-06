@@ -21,6 +21,7 @@ import httpx
 import websockets
 
 from orchestrator.config import OrchestratorConfig
+from orchestrator.discovery import DiscoveryManager
 from orchestrator.ic1 import (
     EventActor,
     EventPayload,
@@ -31,6 +32,7 @@ from orchestrator.ic1 import (
     open_artifact_nofollow,
 )
 from orchestrator.mention_router import RoutedIntent, route_mention_intent, strip_bot_mention
+from orchestrator.ops_healer import OpsHealer
 from orchestrator.preview import PREVIEWS_REDIS_KEY, PreviewManager, ensure_preview_config
 from orchestrator.projects import ProjectConfig, ProjectRegistry
 
@@ -173,6 +175,32 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
                     {"name": "Verify in Browser", "value": "verify"},
                     {"name": "Stop", "value": "stop"},
                 ],
+            },
+        ],
+    },
+    {
+        "name": "explore",
+        "description": "Spin up 2 clickable throwaway prototypes on live URLs before production code",
+        "options": [
+            {"name": "goal", "description": "Product idea or UX flow to prototype", "type": 3, "required": True},
+            {
+                "name": "project",
+                "description": "Optional project name (defaults to current #proj-<name>)",
+                "type": 3,
+                "required": False,
+            },
+        ],
+    },
+    {
+        "name": "heal",
+        "description": "Record an ops incident and trigger an auto-repro + regression-test + fix PR",
+        "options": [
+            {"name": "error", "description": "Error message, traceback, or failing symptom", "type": 3, "required": True},
+            {
+                "name": "project",
+                "description": "Optional project name (defaults to current #proj-<name>)",
+                "type": 3,
+                "required": False,
             },
         ],
     },
@@ -653,23 +681,25 @@ class DiscordGatewayClient:
     def _format_help_text() -> str:
         return (
             "**Orchestrator Commands**\n"
-            "- `/project-add name:<name> [repo:<path>]` — Create `#proj-<name>` Forum channel & bind/init repo\n"
+            "- `/project-add name:<name> [repo:<path>]` — Create `#proj-<name>` channel & bind/init repo\n"
             "- `/projects` — List registered project channels and repo paths\n"
-            "- `/task prompt:<text>` — Create a task thread, isolated worktree, and run Antigravity (`agy`)\n"
+            "- `/explore goal:<idea> [project:<name>]` — Spin up 2 clickable throwaway prototypes (Option A vs B) on live URLs before production code\n"
+            "- `/task prompt:<text> [mode: experiment] [browser_verify: true]` — Create a task thread, isolated worktree, optional 2-track A/B experiment, and live UX/browser verification\n"
+            "- `/heal error:<symptom> [project:<name>]` — Record an ops incident and trigger an auto-repro + regression-test + fix PR\n"
             "- `/status [task_id]` — Check active worktree and task status\n"
             "- `/steer message:<text> [task_id]` — Send new direction to a task (or reply in thread)\n"
-            "- `/approve [task_id]` — Commit & push the task branch (and open PR if `gh` is configured)\n"
+            "- `/approve [task_id]` — Commit, push, and merge the task PR (+ post Visual Changelog)\n"
+            "- `/kill reason:<text> [task_id]` — Kill an unviable hypothesis, close its PR, remove worktree, and bank the lesson\n"
             "- `/abort [task_id]` — Park task worktrees to detached `HEAD`\n"
             "- `/dashboard` — Get the live public Workflow Dashboard URL\n"
-            "- `/preview [target] [action]` — Start, check, or stop a live prototype preview URL\n"
+            "- `/preview [target] [action]` — Start, check, verify, or stop a live prototype preview URL\n"
             "- `/reload [task_id]` — Merge task into `main`, run `pytest`, and hot-reload the bot\n"
-            "- `@orchestrator <natural language>` — Mention me in `#proj-<name>`, a task thread, or `#general` to run any command\n\n"
+            "- `@orchestrator <natural language>` — Mention me in `#proj-<name>`, a task thread, or `#general` to route commands (e.g. `@orchestrator explore <goal>`, `@orchestrator heal <error>`, `@orchestrator build ... and verify in browser`)\n\n"
             "**Quick Demo Flow**\n"
-            "1. `#general`: `/project-add name: demo-api`\n"
-            "2. `#proj-demo-api`: `/task prompt: Build a FastAPI /healthz endpoint with pytest tests`\n"
-            "3. Open the created thread to watch live `agy` steps + `pytest` verdict + `.diff`\n"
-            "4. Optional in thread: `/steer message: Also add /readyz` or `/status`\n"
-            "5. In thread: `/approve` (commits & pushes `swarm/<task_id>/track-main` to GitHub)"
+            "1. `#proj-<name>`: `/explore goal: Redesign onboarding` — test Option A & Option B live, click **Build from Option A/B**\n"
+            "2. `#proj-<name>`: `/task prompt: Build feature mode: experiment browser_verify: true`\n"
+            "3. Watch live **Self-Heal**, **UX & Persona Audit**, and **Decision Brief** updates in the thread\n"
+            "4. Reply in thread (or `/steer` / `/kill`), or click **Approve & Merge** to ship + post Visual Changelog"
         )
 
     def _format_projects_text(self) -> str:
@@ -775,6 +805,414 @@ class DiscordGatewayClient:
         embed, components = self._build_preview_embed(resolved_target, info, dash_base=dash_base)
         return "", [embed], components
 
+    def _resolve_project_for_command(
+        self,
+        channel_id: str,
+        project_name: str | None = None,
+    ) -> tuple[ProjectConfig | None, str, Path]:
+        explicit = (project_name or "").strip().lower()
+        if explicit:
+            for item in self.projects.list_projects():
+                if item.name.lower() == explicit:
+                    return item, item.name, item.repo_path
+        proj = self.projects.get_by_channel(channel_id)
+        if proj is not None:
+            return proj, proj.name, proj.repo_path
+        if channel_id in self.tracked_threads:
+            tid_lookup = self.tracked_threads[channel_id]
+            pname = self.task_projects.get(tid_lookup)
+            if pname:
+                for item in self.projects.list_projects():
+                    if item.name == pname:
+                        return item, item.name, item.repo_path
+        fallback_name = (project_name or "").strip() or self.config.repo_root.name or "default"
+        return None, fallback_name, self.config.repo_root
+
+    @staticmethod
+    def _build_explore_embed(session: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Build an interactive Prototype Discovery Card embed and Option A/B action buttons."""
+        explore_id = str(session.get("explore_id") or "exp-unknown")
+        goal = str(session.get("goal") or "Product Prototype Exploration").strip()
+        project = str(session.get("project") or "default").strip()
+        raw_status = str(session.get("status") or "open").strip().lower()
+        is_open = raw_status in {"open", "active"}
+        promoted_opt = str(session.get("promoted_option") or "").strip().lower()
+        spec_path = str(session.get("spec_path") or "").strip()
+
+        options_map = session.get("options") if isinstance(session.get("options"), dict) else {}
+        opt_a = options_map.get("a") if isinstance(options_map.get("a"), dict) else (
+            session.get("option_a") if isinstance(session.get("option_a"), dict) else {}
+        )
+        opt_b = options_map.get("b") if isinstance(options_map.get("b"), dict) else (
+            session.get("option_b") if isinstance(session.get("option_b"), dict) else {}
+        )
+
+        name_a = str(opt_a.get("name") or "High-Velocity Power Workspace")
+        summary_a = str(
+            opt_a.get("summary")
+            or "Dark compact 3-pane, command-first layout with live search and inline inspector."
+        )
+        url_a = str(opt_a.get("public_url") or opt_a.get("url") or "").strip()
+
+        name_b = str(opt_b.get("name") or "Calm Guided Editorial Experience")
+        summary_b = str(
+            opt_b.get("summary")
+            or "Airy card-first split layout with guided stepper and tradeoff notes."
+        )
+        url_b = str(opt_b.get("public_url") or opt_b.get("url") or "").strip()
+
+        questions = [str(q).strip() for q in (session.get("tradeoff_questions") or []) if str(q).strip()]
+        questions_text = (
+            "\n".join(f"{idx + 1}. {q}" for idx, q in enumerate(questions[:3]))
+            or "1. Which interaction model fits your primary workflow best?"
+        )
+
+        if raw_status == "promoted":
+            color = 0x3FB950
+            status_badge = f"🚀 Promoted (Option {promoted_opt.upper() or '?'})"
+            desc = f"**Goal:** {goal}\nPromoted **Option {promoted_opt.upper()}** to production build."
+            if spec_path:
+                desc += f" Spec saved to `{Path(spec_path).name}`."
+        elif raw_status == "killed":
+            color = 0x6E7681
+            status_badge = "🛑 Killed"
+            desc = f"**Goal:** {goal}\nBoth throwaway prototypes were stopped and discarded."
+        else:
+            color = 0x58A6FF
+            status_badge = "🧪 Open"
+            desc = (
+                f"**Goal:** {goal}\n"
+                "Click both live prototypes below to compare directions, then promote the winner into a production build."
+            )
+
+        val_a = summary_a + (f"\n[Try Option A ↗]({url_a})" if url_a else "")
+        val_b = summary_b + (f"\n[Try Option B ↗]({url_b})" if url_b else "")
+
+        fields: list[dict[str, Any]] = [
+            {"name": "Status", "value": status_badge, "inline": True},
+            {"name": "Project", "value": f"`{project}`", "inline": True},
+            {"name": "Explore ID", "value": f"`{explore_id}`", "inline": True},
+            {"name": f"Option A — {name_a}", "value": clamp_text(val_a, 1000), "inline": False},
+            {"name": f"Option B — {name_b}", "value": clamp_text(val_b, 1000), "inline": False},
+            {"name": "Tradeoff Questions", "value": clamp_text(questions_text, 1000), "inline": False},
+        ]
+
+        embed: dict[str, Any] = {
+            "title": f"🧭 Prototype Discovery — {clamp_text(goal, 80)}",
+            "description": clamp_text(desc, 1600),
+            "color": color,
+            "fields": fields,
+            "footer": {"text": f"{explore_id} • status: {'open' if is_open else raw_status}"},
+        }
+
+        components: list[dict[str, Any]] = []
+        if raw_status != "killed":
+            link_buttons: list[dict[str, Any]] = []
+            if url_a:
+                link_buttons.append({"type": 2, "style": 5, "label": "Try Option A ↗", "url": url_a})
+            if url_b:
+                link_buttons.append({"type": 2, "style": 5, "label": "Try Option B ↗", "url": url_b})
+            if link_buttons:
+                components.append({"type": 1, "components": link_buttons})
+
+        if is_open:
+            components.append(
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 2,
+                            "style": 3,
+                            "label": "Build from Option A",
+                            "custom_id": f"orch_promote:{explore_id}:a",
+                        },
+                        {
+                            "type": 2,
+                            "style": 3,
+                            "label": "Build from Option B",
+                            "custom_id": f"orch_promote:{explore_id}:b",
+                        },
+                        {
+                            "type": 2,
+                            "style": 4,
+                            "label": "Kill Both",
+                            "custom_id": f"orch_explore_kill:{explore_id}",
+                        },
+                    ],
+                }
+            )
+
+        return embed, components
+
+    async def _execute_explore(
+        self,
+        channel_id: str,
+        user_id: str,
+        goal: str,
+        project_name: str | None = None,
+    ) -> tuple[str, list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
+        clean_goal = (goal or "").strip()
+        if not clean_goal:
+            return "Provide a `goal` describing the UX flow or feature to prototype.", None, None
+        _, resolved_proj_name, resolved_repo = self._resolve_project_for_command(channel_id, project_name)
+        mgr = DiscoveryManager(self.config.redis_url, self.config)
+        try:
+            session = await asyncio.to_thread(
+                mgr.create_and_build_prototypes,
+                clean_goal,
+                project=resolved_proj_name,
+                repo_root=resolved_repo,
+                channel_id=channel_id,
+                user_id=user_id,
+            )
+        except Exception as exc:
+            return f"Failed to build throwaway prototypes for `{resolved_proj_name}`: `{exc}`", None, None
+        embed, components = self._build_explore_embed(session)
+        return "", [embed], components
+
+    async def _handle_explore_promote_button(
+        self,
+        *,
+        interaction_id: str,
+        interaction_token: str,
+        channel_id: str,
+        user_id: str,
+        custom_id: str,
+        message_id: str | None = None,
+    ) -> TaskEventEnvelope | None:
+        parts = custom_id.split(":")
+        if len(parts) != 3 or parts[2].lower() not in {"a", "b"}:
+            await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
+            await self.rest.edit_original_interaction(
+                interaction_token,
+                f"Invalid promote button payload: `{custom_id}`.",
+            )
+            return None
+        explore_id, choice = parts[1], parts[2].lower()
+        await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=False)
+
+        mgr = DiscoveryManager(self.config.redis_url, self.config)
+        try:
+            promoted = await asyncio.to_thread(mgr.promote_option, explore_id, choice)
+        except Exception as exc:
+            await self.rest.edit_original_interaction(
+                interaction_token,
+                f"Failed to promote Option {choice.upper()} for `{explore_id}`: `{exc}`",
+            )
+            return None
+
+        session = await asyncio.to_thread(mgr.get_explore, explore_id)
+        embeds: list[dict[str, Any]] | None = None
+        components: list[dict[str, Any]] | None = None
+        if session is not None:
+            embed, comps = self._build_explore_embed(session)
+            embeds = [embed]
+            components = comps
+            if message_id:
+                try:
+                    await self.rest.edit_message(channel_id, message_id, embeds=embeds, components=components)
+                except Exception:
+                    pass
+
+        prompt_text = str(promoted["prompt"])
+        proj_name = str(promoted.get("project") or "")
+        resolved_proj, resolved_proj_name, resolved_repo = self._resolve_project_for_command(channel_id, proj_name)
+        if resolved_proj is None and promoted.get("repo_root"):
+            resolved_repo = Path(str(promoted["repo_root"]))
+
+        goal_text = str((session or {}).get("goal") or prompt_text)
+        task_id = generate_task_id(prompt=goal_text)
+        _, inferred_title = infer_task_name(goal_text)
+        self.task_titles[task_id] = inferred_title
+        await self.bus.client.hset("discord:task_titles", task_id, inferred_title)
+        if user_id != "unknown":
+            self.task_owners[task_id] = user_id
+            await self.bus.client.hset("discord:task_owners", task_id, user_id)
+        if resolved_proj_name:
+            self.task_projects[task_id] = resolved_proj.name if resolved_proj else resolved_proj_name
+            await self.bus.client.hset("discord:task_projects", task_id, self.task_projects[task_id])
+
+        target_channel = resolved_proj.channel_id if resolved_proj else channel_id
+        is_forum = (resolved_proj.channel_type == "forum") if resolved_proj else False
+        thread = await self.rest.create_task_thread(
+            channel_id=target_channel,
+            task_id=task_id,
+            title=f"{inferred_title} (Option {choice.upper()})",
+            initial_message=(
+                f"Promoting **Option {choice.upper()}** from `{explore_id}` into **{inferred_title}** "
+                f"(`{task_id}`) for <@{user_id}>:\n> {prompt_text[:300]}"
+            ),
+            is_forum=is_forum,
+        )
+        tid_str = str(thread.get("id", ""))
+        thread_link = ""
+        if tid_str:
+            self.tracked_threads[tid_str] = task_id
+            self.task_threads[task_id] = tid_str
+            await self.bus.client.hset("discord:threads", task_id, tid_str)
+            thread_link = f" -> <#{tid_str}>"
+
+        wrapped = wrap_untrusted_input(prompt_text, user_id=user_id)
+        env = TaskEventEnvelope(
+            task_id=task_id,
+            track="coordinator",
+            source="discord",
+            kind="directive",
+            actor=EventActor(type="human", id=user_id),
+            payload=EventPayload(
+                summary=wrapped,
+                command="task",
+                options={
+                    "prompt": prompt_text,
+                    "explore_id": explore_id,
+                    "promoted_option": choice,
+                    "spec_path": str(promoted.get("spec_path") or ""),
+                    "browser_verify": True,
+                },
+                raw_action="explore_promote",
+                project=resolved_proj.name if resolved_proj else (resolved_proj_name or None),
+                repo_root=str(resolved_repo),
+                runner="auto",
+                mode="auto",
+                browser_verify=True,
+            ),
+        )
+        await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
+        if self.on_inbound is not None:
+            asyncio.create_task(self.on_inbound(env))
+        await self.rest.edit_original_interaction(
+            interaction_token,
+            f"🚀 Promoted **Option {choice.upper()}** (`{explore_id}`) -> started production task `{task_id}`{thread_link}.",
+            embeds=embeds,
+            components=components,
+        )
+        return env
+
+    async def _handle_explore_kill_button(
+        self,
+        *,
+        interaction_id: str,
+        interaction_token: str,
+        channel_id: str,
+        custom_id: str,
+        message_id: str | None = None,
+    ) -> None:
+        explore_id = custom_id.split(":", 1)[1].strip() if ":" in custom_id else ""
+        await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=False)
+        if not explore_id:
+            await self.rest.edit_original_interaction(interaction_token, "Missing `explore_id` to kill.")
+            return
+        mgr = DiscoveryManager(self.config.redis_url, self.config)
+        await asyncio.to_thread(mgr.kill_explore, explore_id)
+        session = await asyncio.to_thread(mgr.get_explore, explore_id)
+        if session is not None:
+            embed, components = self._build_explore_embed(session)
+            if message_id:
+                try:
+                    await self.rest.edit_message(channel_id, message_id, embeds=[embed], components=components)
+                except Exception:
+                    pass
+            await self.rest.edit_original_interaction(
+                interaction_token,
+                f"🛑 Killed throwaway prototypes for `{explore_id}`.",
+                embeds=[embed],
+                components=components,
+            )
+        else:
+            await self.rest.edit_original_interaction(
+                interaction_token,
+                f"🛑 Stopped previews for `{explore_id}`.",
+            )
+
+    async def _dispatch_heal(
+        self,
+        *,
+        channel_id: str,
+        user_id: str,
+        error_text: str,
+        project_name: str | None = None,
+        raw_action: str | None = None,
+    ) -> tuple[TaskEventEnvelope | None, str]:
+        clean_error = (error_text or "").strip()
+        if not clean_error:
+            return None, "Provide an `error` message, traceback, or failing route to heal."
+        resolved_proj, resolved_proj_name, resolved_repo = self._resolve_project_for_command(channel_id, project_name)
+        healer = OpsHealer(self.config.redis_url, self.config)
+        incident, _ = await asyncio.to_thread(
+            healer.record_incident,
+            resolved_proj_name,
+            clean_error,
+            source="discord_heal",
+        )
+        incident_id = str(incident["incident_id"])
+        heal_prompt = healer.build_heal_prompt(incident)
+
+        task_id = generate_task_id(prompt=f"heal {clean_error[:60]}")
+        _, inferred_slug_title = infer_task_name(clean_error)
+        inferred_title = f"Heal: {inferred_slug_title}"[:60]
+        self.task_titles[task_id] = inferred_title
+        await self.bus.client.hset("discord:task_titles", task_id, inferred_title)
+        if user_id != "unknown":
+            self.task_owners[task_id] = user_id
+            await self.bus.client.hset("discord:task_owners", task_id, user_id)
+        if resolved_proj_name:
+            self.task_projects[task_id] = resolved_proj.name if resolved_proj else resolved_proj_name
+            await self.bus.client.hset("discord:task_projects", task_id, self.task_projects[task_id])
+
+        await asyncio.to_thread(healer.update_incident, incident_id, heal_task_id=task_id)
+
+        target_channel = resolved_proj.channel_id if resolved_proj else channel_id
+        is_forum = (resolved_proj.channel_type == "forum") if resolved_proj else False
+        thread = await self.rest.create_task_thread(
+            channel_id=target_channel,
+            task_id=task_id,
+            title=f"{inferred_title} — {incident_id}",
+            initial_message=(
+                f"🩹 Starting ops self-heal for incident `{incident_id}` (`{task_id}`) for <@{user_id}>:\n"
+                f"> {clean_error[:300]}"
+            ),
+            is_forum=is_forum,
+        )
+        tid_str = str(thread.get("id", ""))
+        thread_link = ""
+        if tid_str:
+            self.tracked_threads[tid_str] = task_id
+            self.task_threads[task_id] = tid_str
+            await self.bus.client.hset("discord:threads", task_id, tid_str)
+            thread_link = f" -> <#{tid_str}>"
+
+        wrapped = wrap_untrusted_input(heal_prompt, user_id=user_id)
+        payload_kwargs: dict[str, Any] = {
+            "summary": wrapped,
+            "command": "heal",
+            "incident_id": incident_id,
+            "options": {
+                "error": clean_error,
+                "project": resolved_proj_name,
+                "incident_id": incident_id,
+            },
+            "project": resolved_proj.name if resolved_proj else resolved_proj_name,
+            "repo_root": str(resolved_repo),
+            "runner": "auto",
+            "mode": "single",
+        }
+        if raw_action is not None:
+            payload_kwargs["raw_action"] = raw_action
+
+        env = TaskEventEnvelope(
+            task_id=task_id,
+            track="coordinator",
+            source="discord",
+            kind="directive",
+            actor=EventActor(type="human", id=user_id),
+            payload=EventPayload(**payload_kwargs),
+        )
+        await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
+        if self.on_inbound is not None:
+            asyncio.create_task(self.on_inbound(env))
+        proj_label = f" (project `{resolved_proj_name}`)" if resolved_proj_name else ""
+        return env, f"🩹 Recorded incident `{incident_id}` and started `/heal` (`{task_id}`){proj_label}{thread_link}."
+
     async def _handle_bot_mention(self, data: dict[str, Any]) -> TaskEventEnvelope | None:
         author = data.get("author", {})
         user_id = str(author.get("id", "unknown"))
@@ -831,6 +1269,27 @@ class DiscordGatewayClient:
             text, embeds, components = await self._execute_preview(channel_id, target_id, action)
             await self.rest.post_message(channel_id, text, embeds=embeds, components=components)
             return None
+        if cmd_name == "explore":
+            goal = str(options.get("goal") or options.get("prompt") or cleaned_text).strip()
+            proj_opt = str(options.get("project") or "").strip() or None
+            text, embeds, components = await self._execute_explore(channel_id, user_id, goal, project_name=proj_opt)
+            await self.rest.post_message(channel_id, text, embeds=embeds, components=components)
+            return None
+        if cmd_name == "heal":
+            error_text = str(options.get("error") or options.get("prompt") or cleaned_text).strip()
+            proj_opt = str(options.get("project") or "").strip() or None
+            env, reply_text = await self._dispatch_heal(
+                channel_id=channel_id,
+                user_id=user_id,
+                error_text=error_text,
+                project_name=proj_opt,
+                raw_action="bot_mention",
+            )
+            await self.rest.post_message(
+                channel_id,
+                f"🤖 Routed @mention -> `/heal` — {reply_text}" if env else reply_text,
+            )
+            return env
 
         prompt_text = str(options.get("prompt") or options.get("message") or cleaned_text or cmd_name)
         task_id = str(options.get("task_id") or "").strip()
@@ -1182,6 +1641,24 @@ class DiscordGatewayClient:
                     placeholder="Why is this approach unviable?",
                 )
                 return None
+            elif cid.startswith("orch_promote:"):
+                return await self._handle_explore_promote_button(
+                    interaction_id=interaction_id,
+                    interaction_token=interaction_token,
+                    channel_id=channel_id,
+                    user_id=user_id,
+                    custom_id=cid,
+                    message_id=str((data.get("message") or {}).get("id") or "") or None,
+                )
+            elif cid.startswith("orch_explore_kill:"):
+                await self._handle_explore_kill_button(
+                    interaction_id=interaction_id,
+                    interaction_token=interaction_token,
+                    channel_id=channel_id,
+                    custom_id=cid,
+                    message_id=str((data.get("message") or {}).get("id") or "") or None,
+                )
+                return None
             elif cid.startswith("orch_preview_"):
                 prefix_action, target_val = cid.split(":", 1) if ":" in cid else (cid, "")
                 action_map = {
@@ -1296,6 +1773,29 @@ class DiscordGatewayClient:
                 interaction_token, text, embeds=embeds, components=components
             )
             return None
+
+        if cmd_name == "explore":
+            await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=False)
+            goal = str(options.get("goal") or "").strip()
+            proj_opt = str(options.get("project") or "").strip() or None
+            text, embeds, components = await self._execute_explore(channel_id, user_id, goal, project_name=proj_opt)
+            await self.rest.edit_original_interaction(
+                interaction_token, text, embeds=embeds, components=components
+            )
+            return None
+
+        if cmd_name == "heal":
+            await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=False)
+            error_text = str(options.get("error") or "").strip()
+            proj_opt = str(options.get("project") or "").strip() or None
+            env, reply_text = await self._dispatch_heal(
+                channel_id=channel_id,
+                user_id=user_id,
+                error_text=error_text,
+                project_name=proj_opt,
+            )
+            await self.rest.edit_original_interaction(interaction_token, reply_text)
+            return env
 
         if cmd_name == "reload":
             await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=False)
@@ -1584,6 +2084,150 @@ class DiscordGatewayClient:
         ]
         return embed, components
 
+    @staticmethod
+    def _format_repair_history(repair_history: list[dict[str, Any]]) -> str:
+        items = [item for item in repair_history if isinstance(item, dict)]
+        if not items:
+            return ""
+        success_outcomes = {"passed", "repaired", "fixed", "ok", "success", "resolved"}
+        last = items[-1]
+        last_outcome = str(last.get("outcome") or "").strip().lower()
+        succeeded = last_outcome in success_outcomes or bool(last.get("passed"))
+
+        first = items[0]
+        first_attempt = int(first.get("attempt") or 1)
+        last_attempt = int(last.get("attempt") or len(items))
+        trigger = str(last.get("trigger") or first.get("trigger") or "").strip()
+        trigger_note = f" ({trigger})" if trigger else ""
+
+        if succeeded:
+            repaired_attempt = last_attempt if len(items) > 1 and last_attempt > first_attempt else first_attempt + 1
+            return clamp_text(
+                f"🩹 Attempt {first_attempt} failed{trigger_note} → Auto-repaired on Attempt {repaired_attempt} ✅",
+                1000,
+            )
+
+        summary = str(last.get("summary") or "").strip()
+        suffix = f" — {summary}" if summary else ""
+        return clamp_text(
+            f"🩹 Attempt {last_attempt} failed{trigger_note} ❌{suffix}",
+            1000,
+        )
+
+    @staticmethod
+    def _format_ux_audit(ux_audit: dict[str, Any]) -> str:
+        visual = ux_audit.get("visual_polish", ux_audit.get("overall_score", "-"))
+        layout = ux_audit.get("layout_contrast", "-")
+        spec = ux_audit.get("spec_match", "-")
+        personas = ux_audit.get("personas")
+        persona_count = len(personas) if isinstance(personas, (list, dict)) and len(personas) > 0 else 3
+        if ux_audit.get("passed"):
+            return f"✅ Visual {visual}/10 · Layout {layout}/10 · Spec {spec}/10 ({persona_count} Personas)"
+        defects = [str(d).strip() for d in (ux_audit.get("defects") or []) if str(d).strip()]
+        defect_summary = "; ".join(defects[:3]) or "Visual/UX quality gate failed"
+        return clamp_text(
+            f"❌ Defects: {defect_summary} (Visual {visual}/10 · Layout {layout}/10 · Spec {spec}/10)",
+            1000,
+        )
+
+    @staticmethod
+    def _format_decision_brief(decision_brief: dict[str, Any]) -> str:
+        lines: list[str] = []
+        winner = str(decision_brief.get("winner_track") or "").strip()
+        rationale = str(
+            decision_brief.get("verdict_rationale") or decision_brief.get("evidence") or ""
+        ).strip()
+        if winner and rationale:
+            lines.append(f"**Winner (`{winner}`):** {clamp_text(rationale, 320)}")
+        elif winner:
+            lines.append(f"**Winner:** `{winner}`")
+        elif rationale:
+            lines.append(clamp_text(rationale, 320))
+
+        rubric = decision_brief.get("rubric")
+        if isinstance(rubric, list) and rubric:
+            parts: list[str] = []
+            for row in rubric[:4]:
+                if not isinstance(row, dict):
+                    continue
+                tname = str(row.get("track") or "?")
+                total = row.get("total", "?")
+                corr = row.get("correctness", "?")
+                ux = row.get("ux_polish", "?")
+                simp = row.get("simplicity", "?")
+                mark = "🏆 " if row.get("selected") or (winner and tname == winner) else ""
+                parts.append(f"{mark}`{tname}` {total}/30 (C:{corr} UX:{ux} S:{simp})")
+            if parts:
+                lines.append("**Rubric:** " + " · ".join(parts))
+
+        risks = [str(r).strip() for r in (decision_brief.get("risks_for_human") or []) if str(r).strip()]
+        if risks:
+            lines.append("**Risks for Human:** " + "; ".join(risks[:2]))
+
+        return clamp_text("\n".join(lines), 1000)
+
+    @staticmethod
+    def _format_applied_learnings(applied_learnings: list[Any]) -> str:
+        bullets: list[str] = []
+        for item in applied_learnings[:5]:
+            if isinstance(item, dict):
+                rule = str(item.get("rule") or item.get("rule_learned") or "").strip()
+                if rule:
+                    bullets.append(f"• {rule}")
+            elif isinstance(item, str) and item.strip():
+                bullets.append(f"• {item.strip()}")
+        return clamp_text("\n".join(bullets), 1000)
+
+    @staticmethod
+    def _build_changelog_embed(
+        changelog: dict[str, Any],
+        *,
+        fallback_preview_url: str | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Build a crisp Stakeholder Visual Changelog embed + optional Open Live App button."""
+        title = str(changelog.get("title") or changelog.get("task_id") or "Release Update").strip()
+        headline = str(changelog.get("headline") or "").strip()
+        raw_bullets = [str(b).strip() for b in (changelog.get("bullets") or []) if str(b).strip()][:3]
+        pr_url = str(changelog.get("pr_url") or "").strip() or None
+        preview_url = str(changelog.get("preview_url") or fallback_preview_url or "").strip() or None
+        diff_stat = str(changelog.get("diff_stat") or "").strip()
+        task_id = str(changelog.get("task_id") or "").strip()
+
+        desc_parts: list[str] = []
+        if headline:
+            desc_parts.append(f"*{headline}*")
+        if raw_bullets:
+            desc_parts.append("\n".join(f"• {b}" for b in raw_bullets))
+        description = "\n\n".join(desc_parts) or "Changes shipped and verified."
+
+        fields: list[dict[str, Any]] = []
+        if pr_url:
+            fields.append({"name": "Review PR", "value": f"[Open PR ↗]({pr_url})", "inline": True})
+        if preview_url:
+            fields.append({"name": "Live Preview", "value": f"[Open Live App ↗]({preview_url})", "inline": True})
+        if diff_stat:
+            compact_stat = diff_stat.splitlines()[-1].strip()
+            fields.append({"name": "Scope", "value": f"`{compact_stat[:120]}`", "inline": True})
+
+        embed: dict[str, Any] = {
+            "title": f"📢 Shipped — {clamp_text(title, 180)}",
+            "description": clamp_text(description, 1600),
+            "color": 0x3FB950,
+            "fields": fields,
+            "footer": {"text": f"{task_id} • Stakeholder Visual Changelog" if task_id else "Stakeholder Visual Changelog"},
+        }
+        components: list[dict[str, Any]] = []
+        if preview_url:
+            components.append(
+                {
+                    "type": 1,
+                    "components": [
+                        {"type": 2, "style": 5, "label": "Open Live App ↗", "url": preview_url},
+                    ],
+                }
+            )
+        return embed, components
+
     def _build_status_embed(
         self,
         task_id: str,
@@ -1595,6 +2239,10 @@ class DiscordGatewayClient:
         pr_url: str | None = None,
         preview_url: str | None = None,
         browser_verification: dict[str, Any] | None = None,
+        repair_history: list[dict[str, Any]] | None = None,
+        ux_audit: dict[str, Any] | None = None,
+        decision_brief: dict[str, Any] | None = None,
+        applied_learnings: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         status_key = workflow_status or (
             "waiting_for_input" if kind == "question"
@@ -1632,11 +2280,11 @@ class DiscordGatewayClient:
         cleaned_summary = self._sanitize_discord_text(current_summary)
         fields = [
             {"name": "Recent Progress", "value": clamp_text(recent, 1000), "inline": False},
-            {"name": "Project Dashboard", "value": dash_url, "inline": True},
-            {"name": "Full Steps / Responses", "value": transcript_url, "inline": True},
+            {"name": "Project Dashboard", "value": f"[Mission Control ↗]({dash_url})", "inline": True},
+            {"name": "Full Steps / Responses", "value": f"[Transcript ↗]({transcript_url})", "inline": True},
         ]
         if pr_url:
-            fields.append({"name": "Review PR", "value": pr_url, "inline": True})
+            fields.append({"name": "Review PR", "value": f"[Open PR ↗]({pr_url})", "inline": True})
         if preview_url:
             fields.append({"name": "Live Preview", "value": f"[Open Live App ↗]({preview_url})", "inline": True})
         if isinstance(browser_verification, dict):
@@ -1647,6 +2295,26 @@ class DiscordGatewayClient:
                     "inline": False,
                 }
             )
+        if isinstance(repair_history, list) and repair_history:
+            repair_text = self._format_repair_history(repair_history)
+            if repair_text:
+                fields.append({"name": "Self-Heal", "value": repair_text, "inline": False})
+        if isinstance(ux_audit, dict) and ux_audit:
+            fields.append(
+                {
+                    "name": "UX & Persona Audit",
+                    "value": self._format_ux_audit(ux_audit),
+                    "inline": False,
+                }
+            )
+        if isinstance(decision_brief, dict) and decision_brief:
+            brief_text = self._format_decision_brief(decision_brief)
+            if brief_text:
+                fields.append({"name": "Decision Brief", "value": brief_text, "inline": False})
+        if isinstance(applied_learnings, list) and applied_learnings:
+            rules_text = self._format_applied_learnings(applied_learnings)
+            if rules_text:
+                fields.append({"name": "Applied Learned Rules", "value": rules_text, "inline": False})
         task_title = self.task_titles.get(task_id)
         display_name = task_title if task_title else f"`{task_id}`"
         desc_text = self._clean_progress_line(cleaned_summary) if "\n" not in cleaned_summary else cleaned_summary
@@ -1666,10 +2334,13 @@ class DiscordGatewayClient:
         preview_url: str | None = None,
     ) -> list[dict[str, Any]]:
         buttons: list[dict[str, Any]] = []
+        if status_key == "in_review":
+            buttons.append(
+                {"type": 2, "style": 3, "label": "Approve & Merge", "custom_id": f"orch_approve:{task_id}"}
+            )
         if status_key in {"in_review", "waiting_for_input", "blocked"}:
             buttons.extend(
                 [
-                    {"type": 2, "style": 3, "label": "Approve & Merge", "custom_id": f"orch_approve:{task_id}"},
                     {"type": 2, "style": 1, "label": "Steer / Revise", "custom_id": f"orch_steer:{task_id}"},
                     {"type": 2, "style": 4, "label": "Kill Hypothesis", "custom_id": f"orch_kill:{task_id}"},
                 ]
@@ -1722,6 +2393,11 @@ class DiscordGatewayClient:
             pr_url = str(extra.get("pr_url")) if extra.get("pr_url") else None
             preview_url = env.payload.preview_url or (str(extra.get("preview_url")) if extra.get("preview_url") else None)
             browser_verification = env.payload.browser_verification
+            repair_history = env.payload.repair_history or extra.get("repair_history")
+            ux_audit = env.payload.ux_audit or extra.get("ux_audit")
+            decision_brief = env.payload.decision_brief or extra.get("decision_brief")
+            applied_learnings = env.payload.applied_learnings or extra.get("applied_learnings")
+            changelog = env.payload.changelog or extra.get("changelog")
             if not preview_url:
                 dash_base = (self.config.dashboard_url or "http://127.0.0.1:8765").rstrip("/")
                 for candidate_id in (task_id, self.task_projects.get(task_id)):
@@ -1748,6 +2424,10 @@ class DiscordGatewayClient:
                 pr_url=pr_url,
                 preview_url=preview_url,
                 browser_verification=browser_verification,
+                repair_history=repair_history if isinstance(repair_history, list) else None,
+                ux_audit=ux_audit if isinstance(ux_audit, dict) else None,
+                decision_brief=decision_brief if isinstance(decision_brief, dict) else None,
+                applied_learnings=applied_learnings if isinstance(applied_learnings, list) else None,
             )
             status_msg_id = self.status_message_ids.get(task_id)
 
@@ -1858,6 +2538,18 @@ class DiscordGatewayClient:
                             f"<@{owner_id}> Task `{task_id}` {label}.",
                             allowed_mentions={"parse": [], "users": [owner_id]},
                         )
+
+            if wf_status == "done" and isinstance(changelog, dict):
+                cl_embed, cl_components = self._build_changelog_embed(
+                    changelog,
+                    fallback_preview_url=preview_url,
+                )
+                await self.rest.post_message(
+                    thread_id,
+                    "",
+                    embeds=[cl_embed],
+                    components=cl_components or None,
+                )
 
             if env.kind == "blocked":
                 await self.report_error(

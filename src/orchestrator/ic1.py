@@ -60,6 +60,12 @@ IC1_JSON_SCHEMA: dict[str, Any] = {
                 "artifacts": {"type": "array", "items": {"type": "string"}},
                 "sha": {"type": ["string", "null"]},
                 "preview_url": {"type": ["string", "null"]},
+                "browser_verification": {"type": ["object", "null"]},
+                "repair_history": {"type": ["array", "null"], "items": {"type": "object"}},
+                "ux_audit": {"type": ["object", "null"]},
+                "decision_brief": {"type": ["object", "null"]},
+                "applied_learnings": {"type": ["array", "null"], "items": {"type": "object"}},
+                "changelog": {"type": ["object", "null"]},
             },
         },
         "timestamp_utc": {"type": "string", "minLength": 10},
@@ -181,6 +187,11 @@ class EventPayload(BaseModel):
     sha: str | None = None
     preview_url: str | None = None
     browser_verification: dict[str, Any] | None = None
+    repair_history: list[dict[str, Any]] | None = None
+    ux_audit: dict[str, Any] | None = None
+    decision_brief: dict[str, Any] | None = None
+    applied_learnings: list[dict[str, Any]] | None = None
+    changelog: dict[str, Any] | None = None
 
     @field_validator("details_path")
     @classmethod

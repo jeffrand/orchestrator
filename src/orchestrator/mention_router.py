@@ -22,6 +22,8 @@ SUPPORTED_COMMANDS: frozenset[str] = frozenset(
         "dashboard",
         "projects",
         "help",
+        "explore",
+        "heal",
     }
 )
 
@@ -186,6 +188,37 @@ _HELP_RE = re.compile(
     re.IGNORECASE,
 )
 
+_EXPLORE_RE = re.compile(
+    r"^(?:please\s+|can\s+you\s+|could\s+you\s+)?"
+    r"(?:"
+    r"explore(?:\s+(?:2|two)\s+(?:directions|options|prototypes|concepts))?(?:\s+(?:for|of))?"
+    r"|(?:prototype|sketch|mock\s*up)\s+(?:2|two)\s+(?:throwaway\s+)?(?:directions|options|prototypes|concepts)(?:\s+(?:for|of))?"
+    r"|(?:2|two)\s+throwaway\s+prototypes(?:\s+(?:for|of))?"
+    r"|throwaway\s+prototypes?(?:\s+(?:for|of))?"
+    r")"
+    r"(?:[\s,:;-]+(?P<goal>.+))?$",
+    re.IGNORECASE,
+)
+
+_HEAL_PREFIX_RE = re.compile(
+    r"^(?:please\s+|can\s+you\s+|could\s+you\s+)?"
+    r"(?:"
+    r"heal(?:\s+(?:error|incident|crash|bug|failure))?"
+    r"|self[\s-]+heal(?:\s+(?:error|incident|crash|bug|failure))?"
+    r"|auto[\s-]+fix(?:\s+(?:error|incident|crash|bug|failure))?"
+    r")"
+    r"(?:[\s,:;-]+(?P<error>.+))?$",
+    re.IGNORECASE,
+)
+
+_HEAL_HTTP_OR_RUNTIME_RE = re.compile(
+    r"^(?:please\s+|can\s+you\s+|could\s+you\s+)?"
+    r"(?:fix|resolve|investigate\s+and\s+fix|patch)\s+"
+    r"(?:the\s+|this\s+|a\s+)?"
+    r"(?P<error>(?:(?:http\s+)?5\d\d(?:\s+(?:error|exception|crash|failure|bug|response))?|(?:runtime|server|production)\s+(?:error|exception|traceback|crash|failure)|traceback)\b.*)$",
+    re.IGNORECASE,
+)
+
 
 @dataclass
 class RoutedIntent:
@@ -291,7 +324,41 @@ def _heuristic_route(
                 method="heuristic",
             )
 
-    # 2. Approve (only inside a task thread or when a task_id is present/extracted).
+    # 2. Explore (throwaway A/B prototype discovery).
+    explore_match = _EXPLORE_RE.match(cleaned)
+    if explore_match:
+        goal = (explore_match.group("goal") or "").strip()
+        return RoutedIntent(
+            command="explore",
+            options={"goal": goal},
+            confidence=0.95,
+            rationale="Matched explore/prototype discovery heuristic",
+            method="heuristic",
+        )
+
+    # 3. Heal (error-to-PR self-healing ops).
+    heal_match = _HEAL_PREFIX_RE.match(cleaned)
+    if heal_match:
+        error_text = (heal_match.group("error") or "").strip()
+        return RoutedIntent(
+            command="heal",
+            options={"error": error_text},
+            confidence=0.95,
+            rationale="Matched heal/auto-fix ops heuristic",
+            method="heuristic",
+        )
+    heal_err_match = _HEAL_HTTP_OR_RUNTIME_RE.match(cleaned)
+    if heal_err_match:
+        error_text = (heal_err_match.group("error") or cleaned).strip()
+        return RoutedIntent(
+            command="heal",
+            options={"error": error_text},
+            confidence=0.94,
+            rationale="Matched 5xx/runtime error self-healing heuristic",
+            method="heuristic",
+        )
+
+    # 4. Approve (only inside a task thread or when a task_id is present/extracted).
     if (in_thread or effective_task_id) and not _NEGATION_OR_CAVEAT_RE.search(cleaned):
         if _APPROVE_RE.match(cleaned):
             opts: dict[str, Any] = {}
@@ -403,7 +470,7 @@ def _build_llm_prompt(
     return (
         "You are a strict intent classifier for a Discord coding orchestrator bot.\n"
         "Classify the user message into exactly one command from:\n"
-        "task, steer, approve, status, preview, kill, abort, dashboard, projects, help.\n\n"
+        "task, steer, approve, status, preview, kill, abort, dashboard, projects, help, explore, heal.\n\n"
         "Rules:\n"
         "- Do not run tools or modify files. Output ONLY a single JSON object with keys:\n"
         '  {"command": "<cmd>", "options": {...}, "rationale": "<short reason>"}\n'
@@ -415,6 +482,8 @@ def _build_llm_prompt(
         '  - preview: {"action": "start"|"verify"|"stop"|"restart"|"status", "target": "<id or project or null>"}\n'
         '  - kill: {"reason": "<text>", "task_id": "<id or null>"}\n'
         '  - abort: {"task_id": "<id or null>"}\n'
+        '  - explore: {"goal": "<text>"}\n'
+        '  - heal: {"error": "<text>"}\n'
         "  - dashboard / projects / help: {}\n"
         "- Set browser_verify=true if the user asks to verify/test in a browser.\n"
         '- Set mode="experiment" if the user asks for competing approaches, A/B testing, or an experiment.\n'
@@ -535,6 +604,14 @@ def _normalize_llm_intent(
     elif command == "status":
         if effective_task_id or options.get("task_id"):
             options["task_id"] = options.get("task_id") or effective_task_id
+    elif command == "explore":
+        goal = options.get("goal")
+        if not isinstance(goal, str) or not goal.strip():
+            options["goal"] = cleaned
+    elif command == "heal":
+        err = options.get("error")
+        if not isinstance(err, str) or not err.strip():
+            options["error"] = cleaned
     elif command in {"dashboard", "projects", "help"}:
         options = {}
 

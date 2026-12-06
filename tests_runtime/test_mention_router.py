@@ -250,7 +250,8 @@ def test_helper_detectors():
     assert should_browser_verify("just add unit tests") is False
     assert should_use_experiment_mode("run an A/B experiment on checkout UI") is True
     assert should_use_experiment_mode("fix typo in README") is False
-    assert len(SUPPORTED_COMMANDS) == 10
+    assert len(SUPPORTED_COMMANDS) == 12
+    assert {"explore", "heal"}.issubset(SUPPORTED_COMMANDS)
 
 
 def test_llm_classifier_direct_json_and_flag_preservation(monkeypatch: pytest.MonkeyPatch):
