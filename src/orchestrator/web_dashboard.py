@@ -7,10 +7,11 @@ import mimetypes
 import re
 import time
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import httpx
 import redis as sync_redis
@@ -814,10 +815,49 @@ _MC_API_PREFIXES = (
     "/api/previews",
 )
 _PREVIEW_REFERER_RE = re.compile(r"/preview/([^/?#]+)/")
+_PREVIEW_COOKIE_NAME = "orchestrator_preview_target"
+_PREVIEW_ASSET_PREFIXES = (
+    "/_nuxt/",
+    "/__nuxt",
+    "/_next/",
+    "/@vite/",
+    "/@fs/",
+    "/@id/",
+    "/assets/",
+    "/node_modules/",
+    "/static/",
+    "/favicon.ico",
+)
 
 
 def _is_mc_api_path(path: str) -> bool:
     return any(path == prefix or path.startswith(prefix + "/") for prefix in _MC_API_PREFIXES)
+
+
+def _is_preview_asset_path(path: str) -> bool:
+    if path.startswith("/api/") and not _is_mc_api_path(path):
+        return True
+    return any(path == prefix or path.startswith(prefix) for prefix in _PREVIEW_ASSET_PREFIXES)
+
+
+def _extract_preview_target(headers: Any) -> str | None:
+    referer = headers.get("Referer", "") if headers else ""
+    ref_match = _PREVIEW_REFERER_RE.search(referer)
+    if ref_match:
+        return unquote(ref_match.group(1))
+    raw_cookie = headers.get("Cookie", "") if headers else ""
+    if raw_cookie:
+        jar = SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except Exception:
+            return None
+        morsel = jar.get(_PREVIEW_COOKIE_NAME)
+        if morsel and morsel.value:
+            candidate = unquote(morsel.value).strip()
+            if candidate and "/" not in candidate:
+                return candidate
+    return None
 
 
 def _rewrite_location_header(location: str, target_id: str, port: int) -> str:
@@ -907,14 +947,12 @@ def make_handler(
                         return
                     raw_tid, subpath = rest.split("/", 1)
                     target_id = unquote(raw_tid)
-                    self._proxy_preview_request(method, target_id, "/" + subpath, raw_query)
+                    self._proxy_preview_request(method, target_id, "/" + subpath, raw_query, set_cookie=True)
                     return
 
-            if path.startswith("/static/") or (path.startswith("/api/") and not _is_mc_api_path(path)):
-                referer = self.headers.get("Referer", "")
-                ref_match = _PREVIEW_REFERER_RE.search(referer)
-                if ref_match:
-                    target_id = unquote(ref_match.group(1))
+            if _is_preview_asset_path(path):
+                target_id = _extract_preview_target(self.headers)
+                if target_id:
                     self._proxy_preview_request(method, target_id, path, raw_query)
                     return
 
@@ -972,6 +1010,8 @@ def make_handler(
             target_id: str,
             upstream_path: str,
             raw_query: str,
+            *,
+            set_cookie: bool = False,
         ) -> None:
             content_len = int(self.headers.get("Content-Length") or "0")
             req_body = self.rfile.read(content_len) if content_len > 0 else None
@@ -1023,6 +1063,11 @@ def make_handler(
                 if kl == "location":
                     v = _rewrite_location_header(v, target_id, port)
                 self.send_header(k, v)
+            if set_cookie:
+                self.send_header(
+                    "Set-Cookie",
+                    f"{_PREVIEW_COOKIE_NAME}={quote(target_id, safe='')}; Path=/; SameSite=Lax",
+                )
             self.send_header("Content-Length", str(len(resp_body)))
             self.end_headers()
             if resp_body:

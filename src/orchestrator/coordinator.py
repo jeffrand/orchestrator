@@ -33,7 +33,7 @@ from orchestrator.ic1 import (
     TaskEventEnvelope,
     generate_task_id,
 )
-from orchestrator.preview import PreviewManager, detect_preview_command, should_browser_verify
+from orchestrator.preview import PreviewManager, detect_preview_command, detect_preview_plan, should_browser_verify
 from orchestrator.worktree import WorktreeHandle, WorktreeManager
 
 FEEDBACK_CLARIFY_PROMPT_NOTE = (
@@ -87,7 +87,8 @@ class HostCoordinator:
         if not app_dir.is_dir():
             return None
         try:
-            if detect_preview_command(app_dir, 0) is None:
+            plan = detect_preview_plan(app_dir, 0)
+            if plan is None or plan.is_placeholder:
                 return None
             mgr = PreviewManager(self.config.redis_url, self.config)
             if restart:
@@ -98,6 +99,7 @@ class HostCoordinator:
                 app_dir,
                 project=project_name,
                 task_id=task_id,
+                allow_placeholder=False,
             )
             dash_base = (self.config.dashboard_url or "http://127.0.0.1:8765").rstrip("/")
             return str(meta.get("public_url") or f"{dash_base}/preview/{target_id}/")

@@ -12,6 +12,7 @@ from orchestrator.coordinator import HostCoordinator
 from orchestrator.discord_bridge import DiscordGatewayClient, DiscordRestClient
 from orchestrator.ic1 import RedisEventBus
 from orchestrator.mcp_app import serve_mcp_stdio
+from orchestrator.preview import ensure_preview_config
 from orchestrator.projects import ProjectConfig, ProjectRegistry
 from orchestrator.web_dashboard import serve_dashboard
 
@@ -124,8 +125,12 @@ async def _run_project_add(
         feedback_mode=feedback_mode or ("feedback" in name.lower()),
     )
     registry.register(proj)
+    cfg_path, preview_status = ensure_preview_config(repo_path.resolve(), project_name=name)
     mode_tag = " [feedback]" if proj.feedback_mode else ""
-    print(f"registered project={proj.name}{mode_tag} channel_id={proj.channel_id} type={proj.channel_type} repo={proj.repo_root}")
+    print(
+        f"registered project={proj.name}{mode_tag} channel_id={proj.channel_id} "
+        f"type={proj.channel_type} repo={proj.repo_root} preview={preview_status} ({cfg_path})"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -158,6 +163,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Enable clarify-first feedback mode (confirm understanding + solution via direct question before editing)",
     )
+    proj_previews = proj_sub.add_parser(
+        "ensure-previews",
+        help="Ensure .orchestrator/preview.json exists for registered projects",
+    )
+    proj_previews.add_argument("--project", default=None, help="Only update a single registered project by name")
+    proj_previews.add_argument("--force", action="store_true", help="Regenerate even if a non-placeholder config exists")
 
     smoke = sub.add_parser("smoke", help="Run a single isolated worktree/container smoke task")
     smoke.add_argument("--no-docker", action="store_true", help="Run directly in worktree without Docker")
@@ -192,6 +203,24 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.project_cmd == "add":
             asyncio.run(_run_project_add(config, args.name, args.repo, args.channel_id, args.create_forum, args.feedback_mode))
+            return 0
+        if args.project_cmd == "ensure-previews":
+            registry = ProjectRegistry()
+            targets = (
+                [p for p in registry.list_projects() if p.name == args.project]
+                if args.project
+                else registry.list_projects()
+            )
+            if args.project and not targets:
+                raise SystemExit(f"Unknown project: {args.project}")
+            seen_roots: set[Path] = set()
+            for p in targets:
+                rp = p.repo_path
+                if rp in seen_roots or not rp.is_dir():
+                    continue
+                seen_roots.add(rp)
+                cfg_path, status = ensure_preview_config(rp, project_name=p.name, force=args.force)
+                print(f"{p.name}: preview={status} ({cfg_path})")
             return 0
     if args.subcommand == "smoke":
         cmd = [c for c in args.cmd if c != "--"] or ["python3", "-c", "print('ok')"]
