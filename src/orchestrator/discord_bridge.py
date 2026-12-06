@@ -468,17 +468,23 @@ class DiscordGatewayClient:
                 return None
             user_id = str(author.get("id", "unknown"))
             wrapped = wrap_untrusted_input(str(data.get("content", "")), user_id=user_id)
+            proj, resolved_repo = self._resolve_task_project_and_repo(task_id, channel_id)
             env = TaskEventEnvelope(
                 task_id=task_id,
                 track="coordinator",
                 source="discord",
                 kind="directive",
                 actor=EventActor(type="human", id=user_id),
-                payload=EventPayload(summary=wrapped, raw_action="thread_reply"),
+                payload=EventPayload(
+                    summary=wrapped,
+                    raw_action="thread_reply",
+                    project=proj.name if proj else self.task_projects.get(task_id),
+                    repo_root=str(resolved_repo),
+                ),
             )
             await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
             if self.on_inbound is not None:
-                await self.on_inbound(env)
+                asyncio.create_task(self.on_inbound(env))
             return env
 
         return None
@@ -767,7 +773,7 @@ class DiscordGatewayClient:
             await self.rest.edit_original_interaction(interaction_token, summary)
             return None
 
-        project = self.projects.get_by_channel(channel_id)
+        project, resolved_repo = self._resolve_task_project_and_repo(task_id, channel_id)
         await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=(cmd_name == "task"))
 
         prompt_text = str(options.get("prompt") or options.get("message") or cmd_name)
@@ -823,8 +829,8 @@ class DiscordGatewayClient:
                 summary=wrapped,
                 command=cmd_name,
                 options=options,
-                project=project.name if project else None,
-                repo_root=str(project.repo_path) if project else str(self.config.repo_root),
+                project=project.name if project else self.task_projects.get(task_id),
+                repo_root=str(resolved_repo),
                 parent_task_id=parent_tid,
                 depends_on=depends_on,
             ),
@@ -910,6 +916,17 @@ class DiscordGatewayClient:
             "color": color_map.get(status_key, 0x58A6FF),
             "fields": fields,
         }
+
+    def _resolve_task_project_and_repo(self, task_id: str, channel_id: str) -> tuple[Any | None, Path]:
+        proj = self.projects.get_by_channel(channel_id)
+        if proj is not None:
+            return proj, proj.repo_path
+        pname = self.task_projects.get(task_id)
+        if pname:
+            for item in self.projects.list_projects():
+                if item.name == pname:
+                    return item, item.repo_path
+        return None, self._resolve_task_repo(task_id)
 
     def _resolve_task_repo(self, task_id: str) -> Path:
         if task_id in self.task_repos:

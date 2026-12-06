@@ -210,6 +210,27 @@ def test_infer_task_name_and_semantic_task_id() -> None:
     assert TASK_ID_RE.match(tid)
 
 
+def test_resolve_task_project_and_repo_from_thread_id(tmp_path: Path) -> None:
+    from orchestrator.config import OrchestratorConfig
+    from orchestrator.discord_bridge import DiscordGatewayClient, DiscordRestClient
+    from orchestrator.ic1 import RedisEventBus
+    from orchestrator.projects import ProjectConfig, ProjectRegistry
+
+    other_repo = tmp_path / "prompt-instead"
+    other_repo.mkdir()
+    reg = ProjectRegistry(tmp_path / "projects.json")
+    reg.register(ProjectConfig(name="prompt-instead", channel_id="chan-1", repo_root=str(other_repo)))
+
+    cfg = OrchestratorConfig(repo_root=tmp_path / "orchestrator")
+    gw = DiscordGatewayClient(cfg, RedisEventBus("redis://127.0.0.1:6379/0"), DiscordRestClient("t", "a", cfg.repo_root), projects=reg)
+    gw.task_projects["created-project-past-goal-93b0"] = "prompt-instead"
+
+    proj, repo = gw._resolve_task_project_and_repo("created-project-past-goal-93b0", "thread-999")
+    assert proj is not None
+    assert proj.name == "prompt-instead"
+    assert repo == other_repo.resolve()
+
+
 def test_setup_project_repo_connects_local_and_origin(tmp_path: Path) -> None:
     from orchestrator.discord_bridge import DiscordGatewayClient
 
