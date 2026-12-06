@@ -257,7 +257,10 @@ async def test_feedback_clarify_first_turn_then_inline_reply_implements(
             },
         )
         assert env1 is not None
-        await asyncio.sleep(0.7)
+        for _ in range(30):
+            if await bus.client.xlen(bus.discord_outbound_stream(env1.task_id)) >= 2:
+                break
+            await asyncio.sleep(0.1)
 
         assert len(calls) == 1
         assert calls[0]["resume_session_id"] is None
@@ -285,7 +288,10 @@ async def test_feedback_clarify_first_turn_then_inline_reply_implements(
             },
         )
         assert env2 is not None
-        await asyncio.sleep(0.7)
+        for _ in range(30):
+            if draft_pr_calls:
+                break
+            await asyncio.sleep(0.1)
 
         assert len(calls) == 2
         assert calls[1]["resume_session_id"] == "sess_fb_1"

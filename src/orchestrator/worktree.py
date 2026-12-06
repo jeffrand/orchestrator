@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import socket
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,12 +27,13 @@ class WorktreeManager:
         self.repo_root = repo_root.resolve()
         self.worktrees_root = self.repo_root / worktree_dir_name
 
-    def _run_git(self, args: list[str], cwd: Path | None = None) -> str:
+    def _run_git(self, args: list[str], cwd: Path | None = None, timeout: int = 120) -> str:
         proc = subprocess.run(
             ["git", *args],
             cwd=str(cwd or self.repo_root),
             capture_output=True,
             text=True,
+            timeout=timeout,
             check=False,
         )
         if proc.returncode != 0:
@@ -38,14 +41,32 @@ class WorktreeManager:
         return proc.stdout.strip()
 
     @staticmethod
+    def ensure_gitignore(repo_dir: Path) -> None:
+        """Ensure .artifacts/ and .worktrees/ are excluded before staging files."""
+        gi = repo_dir / ".gitignore"
+        existing = gi.read_text(encoding="utf-8") if gi.is_file() else ""
+        lines = existing.splitlines()
+        additions = [entry for entry in (".artifacts/", ".worktrees/") if entry not in lines]
+        if additions:
+            prefix = (existing.rstrip("\n") + "\n") if existing.strip() else ""
+            gi.write_text(prefix + "\n".join(additions) + "\n", encoding="utf-8")
+
+    @staticmethod
+    def allocate_free_port() -> int:
+        """Bind an OS-assigned ephemeral TCP port so parallel tracks never collide."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+
+    @staticmethod
     def branch_name(task_id: str, track: str) -> str:
         return f"swarm/{task_id}/{track}"
 
     @staticmethod
     def compute_port_slot(task_id: str, track: str) -> int:
-        # Deterministic slot in [0, 999] -> APP_PORT = 8000 + slot
-        key = f"{task_id}:{track}"
-        return sum(ord(ch) for ch in key) % 1000
+        # Collision-resistant blake2b slot in [0, 999] -> APP_PORT = 8000 + slot
+        digest = hashlib.blake2b(f"{task_id}:{track}".encode("utf-8"), digest_size=4).digest()
+        return int.from_bytes(digest, "big") % 1000
 
     def worktree_path(self, task_id: str, track: str) -> Path:
         if not TASK_ID_RE.match(task_id):
@@ -100,10 +121,16 @@ class WorktreeManager:
         wt_path = self.worktree_path(task_id, track)
         branch = self.branch_name(task_id, track)
         if wt_path.exists():
-            self._run_git(["worktree", "unlock", str(wt_path)])
+            try:
+                self._run_git(["worktree", "unlock", str(wt_path)])
+            except RuntimeError:
+                pass
             self._run_git(["worktree", "remove", "--force", str(wt_path)])
         if delete_branch:
-            self._run_git(["branch", "-D", branch])
+            try:
+                self._run_git(["branch", "-D", branch])
+            except RuntimeError:
+                pass
 
     def commit_and_push(self, task_id: str, track: str, message: str) -> tuple[str | None, bool]:
         """Stage code changes (excluding .artifacts/), commit if dirty, and push branch to origin."""
@@ -111,8 +138,13 @@ class WorktreeManager:
         if not wt_path.is_dir():
             raise FileNotFoundError(f"Worktree not found: {wt_path}")
 
-        # .gitignore already excludes .artifacts/ and .worktrees/
+        self.ensure_gitignore(wt_path)
         self._run_git(["add", "-A"], cwd=wt_path)
+        for excluded in (".artifacts", ".worktrees"):
+            try:
+                self._run_git(["reset", "-q", "--", excluded], cwd=wt_path)
+            except RuntimeError:
+                pass
         status = self._run_git(["status", "--porcelain"], cwd=wt_path)
         committed = False
         if status.strip():

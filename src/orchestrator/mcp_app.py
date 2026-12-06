@@ -6,15 +6,61 @@ import json
 import sys
 from typing import Any
 
-from orchestrator.web_dashboard import DASHBOARD_HTML, fetch_dashboard_state
+from orchestrator.web_dashboard import fetch_dashboard_state
 
 APP_URI = "ui://swarm-monitor/app.html"
 
+MCP_SIDECAR_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Swarm Progress Sidecar</title>
+<style>
+  :root { --bg:#090d14; --card:#141c2b; --border:#243248; --text:#eef2f8; --muted:#8899b2; --accent:#58a6ff; --green:#3fb950; --red:#f85149; --cyan:#39c5cf; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:12px; font-family:Inter,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); font-size:12px; }
+  .hdr { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px; margin-bottom:8px; }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:6px; font-weight:600; }
+  .pill { font-size:10px; padding:2px 6px; border-radius:999px; background:#1f6feb26; color:var(--accent); }
+  .sub { color:var(--muted); font-size:11px; margin-top:4px; line-height:1.4; }
+</style>
+</head>
+<body>
+<div class="hdr"><strong>Swarm Progress</strong><span class="pill" id="cnt">0 tasks</span></div>
+<div id="list">Waiting for MCP state...</div>
+<script>
+function esc(s){return String(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+function renderState(st){
+  const tasks=(st&&st.tasks)||[];
+  document.getElementById('cnt').textContent = `${tasks.length} tasks`;
+  document.getElementById('list').innerHTML = tasks.slice(0,15).map(t => `
+    <div class="card">
+      <div class="row"><span>${esc(t.title||t.task_id)}</span><span class="pill">${esc((t.stage||'').replace(/_/g,' '))}</span></div>
+      <div class="sub">${esc(t.project)} • ${esc(t.runner||'agy')}${t.eval&&t.eval.decision?' • '+esc(t.eval.decision):''}</div>
+    </div>`).join('') || '<div class="sub">No active tasks.</div>';
+}
+window.addEventListener('message', (ev) => {
+  const d = ev.data || {};
+  if (d.result && d.result.structuredContent) renderState(d.result.structuredContent);
+  else if (d.tasks) renderState(d);
+});
+function poll(){
+  try { window.parent.postMessage({jsonrpc:'2.0',id:Date.now(),method:'tools/call',params:{name:'app_get_swarm_state',arguments:{}}}, '*'); } catch {}
+  fetch('/api/tasks').then(r=>r.json()).then(renderState).catch(()=>{});
+}
+poll();
+setInterval(poll, 4000);
+</script>
+</body>
+</html>
+"""
+
 
 def build_mcp_app_html() -> str:
-    """Return single-file HTML for the Antigravity Sidecar MCP App."""
-    # Reuse the dashboard UI with a lightweight postMessage bridge fallback
-    return DASHBOARD_HTML
+    """Return bespoke single-column HTML for the 360px Antigravity Sidecar MCP App."""
+    return MCP_SIDECAR_HTML
 
 
 def handle_mcp_request(req: dict[str, Any], redis_url: str) -> dict[str, Any] | None:

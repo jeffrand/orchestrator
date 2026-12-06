@@ -271,6 +271,31 @@ class RedisEventBus:
             maxlen=self.maxlen,
             approximate=True,
         )
+        # Keep materialized index + Pub/Sub channel warm so dashboard/pumps avoid full SCAN+XRANGE.
+        extra = envelope.payload.model_extra or {}
+        wf_status = str(extra.get("workflow_status") or "")
+        tid = envelope.task_id
+        if stream_key.startswith("discord:"):
+            if wf_status in {"done", "killed"}:
+                await self.client.srem("discord:active_tasks", tid)
+            else:
+                await self.client.sadd("discord:active_tasks", tid)
+            meta_updates: dict[str, str] = {
+                "last_kind": envelope.kind,
+                "last_summary": envelope.payload.summary[:400],
+                "updated_at": envelope.timestamp_utc,
+            }
+            if wf_status:
+                meta_updates["stage"] = wf_status
+            if extra.get("project"):
+                meta_updates["project"] = str(extra["project"])
+            if extra.get("pr_url"):
+                meta_updates["pr_url"] = str(extra["pr_url"])
+            await self.client.hset(f"discord:task_meta:{tid}", mapping=meta_updates)
+            await self.client.publish(
+                "orchestrator:events",
+                f'{{"task_id":"{tid}","kind":"{envelope.kind}","stream":"{stream_key}"}}',
+            )
         return str(msg_id)
 
     async def ensure_group(self, stream_key: str, group: str, start_id: str = "0") -> None:
@@ -288,14 +313,23 @@ class RedisEventBus:
         count: int = 10,
         block_ms: int = 1000,
     ) -> list[tuple[str, TaskEventEnvelope]]:
-        await self.ensure_group(stream_key, group)
-        resp = await self.client.xreadgroup(
-            groupname=group,
-            consumername=consumer,
-            streams={stream_key: ">"},
-            count=count,
-            block=block_ms,
-        )
+        try:
+            resp = await self.client.xreadgroup(
+                groupname=group,
+                consumername=consumer,
+                streams={stream_key: ">"},
+                count=count,
+                block=block_ms if block_ms > 0 else None,
+            )
+        except aioredis.ResponseError:
+            await self.ensure_group(stream_key, group)
+            resp = await self.client.xreadgroup(
+                groupname=group,
+                consumername=consumer,
+                streams={stream_key: ">"},
+                count=count,
+                block=block_ms if block_ms > 0 else None,
+            )
         return self._decode_stream_entries(resp)
 
     async def autoclaim_pending(
@@ -306,15 +340,25 @@ class RedisEventBus:
         min_idle_ms: int = 30_000,
         count: int = 10,
     ) -> list[tuple[str, TaskEventEnvelope]]:
-        await self.ensure_group(stream_key, group)
-        res = await self.client.xautoclaim(
-            name=stream_key,
-            groupname=group,
-            consumername=consumer,
-            min_idle_time=min_idle_ms,
-            start_id="0-0",
-            count=count,
-        )
+        try:
+            res = await self.client.xautoclaim(
+                name=stream_key,
+                groupname=group,
+                consumername=consumer,
+                min_idle_time=min_idle_ms,
+                start_id="0-0",
+                count=count,
+            )
+        except aioredis.ResponseError:
+            await self.ensure_group(stream_key, group)
+            res = await self.client.xautoclaim(
+                name=stream_key,
+                groupname=group,
+                consumername=consumer,
+                min_idle_time=min_idle_ms,
+                start_id="0-0",
+                count=count,
+            )
         # redis-py returns (next_start_id, [(msg_id, fields), ...], deleted_ids)
         entries = res[1] if isinstance(res, (list, tuple)) and len(res) >= 2 else []
         out: list[tuple[str, TaskEventEnvelope]] = []

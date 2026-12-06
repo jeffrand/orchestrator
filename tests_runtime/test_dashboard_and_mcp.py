@@ -285,6 +285,24 @@ def test_question_outbound_posts_direct_question_text(redis_url: str, tmp_path: 
     assert any("reply directly in this thread" in msg.lower() for _, msg in posted)
 
 
+def test_mission_control_html_and_discord_action_components() -> None:
+    from orchestrator.discord_bridge import DiscordGatewayClient
+    from orchestrator.mcp_app import MCP_SIDECAR_HTML, build_mcp_app_html
+    from orchestrator.web_dashboard import DASHBOARD_HTML, TASK_TRANSCRIPT_HTML
+
+    assert "Mission Control" in DASHBOARD_HTML
+    assert "EventSource('/api/events')" in DASHBOARD_HTML
+    assert "Task Run Inspector" in TASK_TRANSCRIPT_HTML
+    assert build_mcp_app_html() == MCP_SIDECAR_HTML
+    assert "app_get_swarm_state" in MCP_SIDECAR_HTML
+
+    btns = DiscordGatewayClient._build_action_components("demo-1234", "in_review")
+    assert len(btns) == 1
+    labels = [c["label"] for c in btns[0]["components"]]
+    assert labels == ["Approve & Merge", "Steer / Revise", "Kill Hypothesis"]
+    assert DiscordGatewayClient._build_action_components("demo-1234", "done") == []
+
+
 def test_dead_thread_circuit_breaker_and_errors_channel(redis_url: str, tmp_path: Path) -> None:
     import asyncio
     import httpx
@@ -302,7 +320,9 @@ def test_dead_thread_circuit_breaker_and_errors_channel(redis_url: str, tmp_path
 
     async def _run() -> tuple[bool, bool, list[tuple[str, str]]]:
         bus = RedisEventBus(redis_url)
+        await bus.client.flushdb()
         await bus.client.hset("discord:threads", "dead-task-0001", "thread-dead")
+        await bus.client.sadd("discord:active_tasks", "dead-task-0001")
         rest = FakeRest()
         gw = DiscordGatewayClient(OrchestratorConfig(repo_root=tmp_path), bus, rest)  # type: ignore[arg-type]
         gw.errors_channel_id = "errors-chan-1"

@@ -46,6 +46,17 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
         "description": "Start a new orchestrated AI development task",
         "options": [
             {"name": "prompt", "description": "What should the team build or fix?", "type": 3, "required": True},
+            {
+                "name": "runner",
+                "description": "Execution harness (auto, claude, or agy)",
+                "type": 3,
+                "required": False,
+                "choices": [
+                    {"name": "Auto", "value": "auto"},
+                    {"name": "Claude Code (claude)", "value": "claude"},
+                    {"name": "Antigravity (agy)", "value": "agy"},
+                ],
+            },
             {"name": "parent_task_id", "description": "Optional parent task_id if this is a subtask", "type": 3, "required": False},
             {"name": "depends_on", "description": "Optional comma-separated task_ids this task depends on", "type": 3, "required": False},
         ],
@@ -76,6 +87,14 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
         "name": "abort",
         "description": "Abort a running task and park its worktrees",
         "options": [
+            {"name": "task_id", "description": "Canonical task ID (optional inside thread)", "type": 3, "required": False},
+        ],
+    },
+    {
+        "name": "kill",
+        "description": "Kill an unviable hypothesis, close its PR, remove worktree, and bank the lesson",
+        "options": [
+            {"name": "reason", "description": "Why this hypothesis is being killed and what we learned", "type": 3, "required": True},
             {"name": "task_id", "description": "Canonical task ID (optional inside thread)", "type": 3, "required": False},
         ],
     },
@@ -169,6 +188,7 @@ class RateLimitCoalescer:
     last_status_edit: dict[str, float] = field(default_factory=dict)
     _global_timestamps: deque[float] = field(default_factory=deque)
     _non_shared_4xx: deque[float] = field(default_factory=deque)
+    _acquire_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def should_debounce_status(self, task_id: str, now: float | None = None) -> bool:
         ts = now if now is not None else time.monotonic()
@@ -201,19 +221,20 @@ class RateLimitCoalescer:
         return retry_after
 
     async def acquire(self, bucket_key: str) -> None:
-        now = time.monotonic()
-        state = self.buckets.get(bucket_key)
-        if state and state.remaining <= 0 and state.reset_at > now:
-            await asyncio.sleep(state.reset_at - now)
+        async with self._acquire_lock:
+            now = time.monotonic()
+            state = self.buckets.get(bucket_key)
+            if state and state.remaining <= 0 and state.reset_at > now:
+                await asyncio.sleep(state.reset_at - now)
 
-        now = time.monotonic()
-        while self._global_timestamps and (now - self._global_timestamps[0]) >= 1.0:
-            self._global_timestamps.popleft()
-        if len(self._global_timestamps) >= self.global_max_per_sec:
-            sleep_for = 1.0 - (now - self._global_timestamps[0]) + 0.01
-            if sleep_for > 0:
-                await asyncio.sleep(sleep_for)
-        self._global_timestamps.append(time.monotonic())
+            now = time.monotonic()
+            while self._global_timestamps and (now - self._global_timestamps[0]) >= 1.0:
+                self._global_timestamps.popleft()
+            if len(self._global_timestamps) >= self.global_max_per_sec:
+                sleep_for = 1.0 - (now - self._global_timestamps[0]) + 0.01
+                if sleep_for > 0:
+                    await asyncio.sleep(sleep_for)
+            self._global_timestamps.append(time.monotonic())
 
 
 class DiscordRestClient:
@@ -254,6 +275,44 @@ class DiscordRestClient:
                 return {}
             return dict(resp.json())
         raise RuntimeError(f"Discord REST {method} {path} exhausted retries")
+
+    async def open_modal(
+        self,
+        interaction_id: str,
+        interaction_token: str,
+        custom_id: str,
+        title: str,
+        label: str,
+        placeholder: str = "",
+    ) -> None:
+        """Open a Discord Type 9 Modal with one text input field."""
+        await self._request(
+            "POST",
+            f"/interactions/{interaction_id}/{interaction_token}/callback",
+            bucket_key="interaction_callback",
+            json={
+                "type": 9,
+                "data": {
+                    "custom_id": custom_id,
+                    "title": title[:45],
+                    "components": [
+                        {
+                            "type": 1,
+                            "components": [
+                                {
+                                    "type": 4,
+                                    "custom_id": "input_text",
+                                    "style": 2,
+                                    "label": label[:45],
+                                    "required": True,
+                                    "placeholder": placeholder[:100],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            },
+        )
 
     async def ack_interaction(self, interaction_id: str, interaction_token: str, ephemeral: bool = True) -> None:
         payload: dict[str, Any] = {"type": 5}
@@ -375,12 +434,15 @@ class DiscordRestClient:
         message_id: str,
         content: str = "",
         embeds: list[dict[str, Any]] | None = None,
+        components: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"allowed_mentions": ALLOWED_MENTIONS_NONE}
         if content:
             payload["content"] = clamp_text(content)
         if embeds is not None:
             payload["embeds"] = embeds
+        if components is not None:
+            payload["components"] = components
         return await self._request(
             "PATCH",
             f"/channels/{channel_id}/messages/{message_id}",
@@ -396,6 +458,7 @@ class DiscordRestClient:
         embeds: list[dict[str, Any]] | None = None,
         repo_root: Path | None = None,
         allowed_mentions: dict[str, Any] | None = None,
+        components: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "content": clamp_text(content) if content else "",
@@ -403,6 +466,8 @@ class DiscordRestClient:
         }
         if embeds is not None:
             payload["embeds"] = embeds
+        if components is not None:
+            payload["components"] = components
         if not artifact_paths:
             return await self._request(
                 "POST",
@@ -459,10 +524,21 @@ class DiscordGatewayClient:
         self.errors_channel_id: str | None = os.getenv("DISCORD_ERRORS_CHANNEL_ID") or None
         self._thread_403_counts: dict[str, int] = {}
         self._recent_error_times: dict[str, float] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.status_message_ids: dict[str, str] = {}  # task_id -> live status embed message_id
         self.task_history: dict[str, list[str]] = {}  # task_id -> recent 1-line milestones
         self.channel_names: dict[str, str] = {}  # channel_id -> Discord channel name
         self.channel_types: dict[str, int] = {}  # channel_id -> Discord channel type
+
+    def _spawn_bg(self, coro: Awaitable[Any]) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)  # type: ignore[arg-type]
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    def _is_authorized_user(self, user_id: str) -> bool:
+        allowed = self.config.allowed_user_ids
+        return (not allowed) or (user_id in allowed)
 
     @staticmethod
     def _is_feedback_channel_name(name: str) -> bool:
@@ -647,16 +723,19 @@ class DiscordGatewayClient:
         if not (repo_path / ".git").exists():
             repo_path.mkdir(parents=True, exist_ok=True)
             subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_path), check=True, capture_output=True)
+            gitignore = repo_path / ".gitignore"
+            if not gitignore.exists():
+                gitignore.write_text(".artifacts/\n.worktrees/\n.venv/\n__pycache__/\n", encoding="utf-8")
             readme = repo_path / "README.md"
             if not readme.exists():
                 readme.write_text(f"# {raw_name}\n", encoding="utf-8")
-                subprocess.run(["git", "add", "README.md"], cwd=str(repo_path), check=True, capture_output=True)
-                subprocess.run(
-                    ["git", "commit", "-m", "Initial commit"],
-                    cwd=str(repo_path),
-                    check=True,
-                    capture_output=True,
-                )
+            subprocess.run(["git", "add", ".gitignore", "README.md"], cwd=str(repo_path), check=True, capture_output=True)
+            subprocess.run(
+                ["git", "commit", "-m", "Initial commit"],
+                cwd=str(repo_path),
+                check=True,
+                capture_output=True,
+            )
 
         origin_check = subprocess.run(
             ["git", "remote", "get-url", "origin"],
@@ -694,15 +773,67 @@ class DiscordGatewayClient:
     async def _handle_interaction(self, data: dict[str, Any]) -> TaskEventEnvelope | None:
         interaction_id = str(data["id"])
         interaction_token = str(data["token"])
+        itype = int(data.get("type") or 2)
         cmd_data = data.get("data", {})
-        cmd_name = str(cmd_data.get("name", ""))
-        options = {opt["name"]: opt.get("value") for opt in cmd_data.get("options", [])}
         member = data.get("member") or {}
         user = member.get("user") or data.get("user") or {}
         user_id = str(user.get("id", "unknown"))
+        if not self._is_authorized_user(user_id):
+            await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
+            await self.rest.edit_original_interaction(
+                interaction_token,
+                f"Unauthorized: Discord user `{user_id}` is not in `ORCHESTRATOR_ALLOWED_USER_IDS`.",
+            )
+            return None
 
-        task_id = str(options.get("task_id") or "")
         channel_id = str(data.get("channel_id", ""))
+        options: dict[str, Any] = {opt["name"]: opt.get("value") for opt in cmd_data.get("options", [])}
+        cmd_name = str(cmd_data.get("name", ""))
+        task_id = str(options.get("task_id") or "")
+
+        if itype == 3:  # Button click (MESSAGE_COMPONENT)
+            cid = str(cmd_data.get("custom_id") or "")
+            if cid.startswith("orch_approve:"):
+                task_id = cid.split(":", 1)[1]
+                cmd_name = "approve"
+            elif cid.startswith("orch_steer:"):
+                target_tid = cid.split(":", 1)[1]
+                await self.rest.open_modal(
+                    interaction_id,
+                    interaction_token,
+                    custom_id=f"orch_modal_steer:{target_tid}",
+                    title=f"Steer {target_tid[:30]}",
+                    label="Feedback / Direction",
+                    placeholder="Address PR comments, tweak UI, or answer question...",
+                )
+                return None
+            elif cid.startswith("orch_kill:"):
+                target_tid = cid.split(":", 1)[1]
+                await self.rest.open_modal(
+                    interaction_id,
+                    interaction_token,
+                    custom_id=f"orch_modal_kill:{target_tid}",
+                    title=f"Kill Hypothesis {target_tid[:24]}",
+                    label="Reason / Lesson Learned",
+                    placeholder="Why is this approach unviable?",
+                )
+                return None
+        elif itype == 5:  # Modal submit (MODAL_SUBMIT)
+            cid = str(cmd_data.get("custom_id") or "")
+            modal_val = ""
+            for row in cmd_data.get("components") or []:
+                for comp in row.get("components") or []:
+                    if comp.get("value"):
+                        modal_val = str(comp["value"]).strip()
+            if cid.startswith("orch_modal_steer:"):
+                task_id = cid.split(":", 1)[1]
+                cmd_name = "steer"
+                options = {"message": modal_val, "task_id": task_id}
+            elif cid.startswith("orch_modal_kill:"):
+                task_id = cid.split(":", 1)[1]
+                cmd_name = "kill"
+                options = {"reason": modal_val or "Killed via Discord button", "task_id": task_id}
+
         if not task_id:
             task_id = self.tracked_threads.get(channel_id, "")
 
@@ -820,12 +951,13 @@ class DiscordGatewayClient:
                 # Ensure clean commit on branch if worktree has uncommitted edits
                 wt_path = repo / self.config.worktree_dir_name / target_tid / "track-main"
                 if wt_path.is_dir():
-                    subprocess.run(["git", "add", "-A"], cwd=str(wt_path), check=False, capture_output=True)
-                    st = subprocess.run(["git", "status", "--porcelain"], cwd=str(wt_path), capture_output=True, text=True, check=False)
+                    await asyncio.to_thread(subprocess.run, ["git", "add", "-A"], cwd=str(wt_path), check=False, capture_output=True)
+                    st = await asyncio.to_thread(subprocess.run, ["git", "status", "--porcelain"], cwd=str(wt_path), capture_output=True, text=True, check=False)
                     if st.stdout.strip():
-                        subprocess.run(["git", "commit", "-m", f"feat({target_tid}): pre-reload commit"], cwd=str(wt_path), check=False, capture_output=True)
+                        await asyncio.to_thread(subprocess.run, ["git", "commit", "-m", f"feat({target_tid}): pre-reload commit"], cwd=str(wt_path), check=False, capture_output=True)
 
-                merge = subprocess.run(
+                merge = await asyncio.to_thread(
+                    subprocess.run,
                     ["git", "merge", "--no-ff", branch, "-m", f"chore: merge {target_tid} via /reload"],
                     cwd=str(repo),
                     capture_output=True,
@@ -833,7 +965,7 @@ class DiscordGatewayClient:
                     check=False,
                 )
                 if merge.returncode != 0:
-                    subprocess.run(["git", "merge", "--abort"], cwd=str(repo), check=False, capture_output=True)
+                    await asyncio.to_thread(subprocess.run, ["git", "merge", "--abort"], cwd=str(repo), check=False, capture_output=True)
                     await self.rest.edit_original_interaction(
                         interaction_token,
                         f"Reload aborted: `git merge {branch}` failed:\n```text\n{(merge.stderr or merge.stdout)[:800]}\n```",
@@ -954,6 +1086,8 @@ class DiscordGatewayClient:
                 repo_root=str(resolved_repo),
                 parent_task_id=parent_tid,
                 depends_on=depends_on,
+                runner=str(options.get("runner") or "auto"),
+                reason=str(options.get("reason") or ""),
             ),
         )
         await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
@@ -1005,6 +1139,7 @@ class DiscordGatewayClient:
             "waiting_for_input": 0xF0883E,
             "done": 0x3FB950,
             "blocked": 0xF85149,
+            "killed": 0x6E7681,
         }
         badge_map = {
             "pending": "⏳ Pending",
@@ -1015,6 +1150,7 @@ class DiscordGatewayClient:
             "waiting_for_input": "❓ Waiting for Input",
             "done": "🟢 Done",
             "blocked": "🔴 Blocked",
+            "killed": "🛑 Killed",
         }
         recent = "\n".join(f"• {line}" for line in history[-6:]) or "• Initializing..."
         pname = self.task_projects.get(task_id)
@@ -1030,13 +1166,31 @@ class DiscordGatewayClient:
         if pr_url:
             fields.append({"name": "Review PR", "value": pr_url, "inline": True})
         task_title = self.task_titles.get(task_id)
-        display_name = f"{task_title} (`{task_id}`)" if task_title else f"`{task_id}`"
+        display_name = task_title if task_title else f"`{task_id}`"
+        desc_text = self._clean_progress_line(cleaned_summary) if "\n" not in cleaned_summary else cleaned_summary
+        desc_text = re.sub(r"^Runner `[^`]+` exited `[^`]+` on `[^`]+`\.\n?", "", desc_text).strip() or cleaned_summary
         return {
-            "title": f"{badge_map.get(status_key, '🟡 In Progress')} — {display_name} ({track})",
-            "description": clamp_text(self._clean_progress_line(cleaned_summary) if "\n" not in cleaned_summary else cleaned_summary, 1800),
+            "title": f"{badge_map.get(status_key, '🟡 In Progress')} — {display_name}",
+            "description": clamp_text(desc_text, 1600),
             "color": color_map.get(status_key, 0x58A6FF),
             "fields": fields,
+            "footer": {"text": f"{task_id} • {track}"},
         }
+
+    @staticmethod
+    def _build_action_components(task_id: str, status_key: str) -> list[dict[str, Any]]:
+        if status_key not in {"in_review", "waiting_for_input", "blocked"}:
+            return []
+        return [
+            {
+                "type": 1,
+                "components": [
+                    {"type": 2, "style": 3, "label": "Approve & Merge", "custom_id": f"orch_approve:{task_id}"},
+                    {"type": 2, "style": 1, "label": "Steer / Revise", "custom_id": f"orch_steer:{task_id}"},
+                    {"type": 2, "style": 4, "label": "Kill Hypothesis", "custom_id": f"orch_kill:{task_id}"},
+                ],
+            }
+        ]
 
     def _resolve_task_project_and_repo(self, task_id: str, channel_id: str) -> tuple[Any | None, Path]:
         proj = self.projects.get_by_channel(channel_id)
@@ -1065,7 +1219,7 @@ class DiscordGatewayClient:
             return 0
         stream = self.bus.discord_outbound_stream(task_id)
         entries = await self.bus.autoclaim_pending(stream, group="discord-bridge", consumer="bot-1", min_idle_ms=3000, count=10)
-        entries.extend(await self.bus.read_group(stream, group="discord-bridge", consumer="bot-1", count=10, block_ms=50))
+        entries.extend(await self.bus.read_group(stream, group="discord-bridge", consumer="bot-1", count=10, block_ms=0))
         task_repo = self._resolve_task_repo(task_id)
         posted = 0
         for msg_id, env in entries:
@@ -1089,6 +1243,14 @@ class DiscordGatewayClient:
             )
             status_msg_id = self.status_message_ids.get(task_id)
 
+            status_key = wf_status or (
+                "waiting_for_input" if env.kind == "question"
+                else "in_review" if env.kind == "verdict"
+                else "blocked" if env.kind == "blocked"
+                else "in_progress"
+            )
+            action_rows = self._build_action_components(task_id, status_key)
+
             if env.kind == "status" and not env.payload.artifacts:
                 if status_msg_id:
                     if not self.rest.coalescer.should_debounce_status(task_id):
@@ -1097,13 +1259,15 @@ class DiscordGatewayClient:
                     msg = await self.rest.post_message(thread_id, "", embeds=[embed])
                     if msg.get("id"):
                         self.status_message_ids[task_id] = str(msg["id"])
+                        await self.bus.client.hset("discord:status_msgs", task_id, str(msg["id"]))
             else:
                 if status_msg_id:
-                    await self.rest.edit_message(thread_id, status_msg_id, embeds=[embed])
+                    await self.rest.edit_message(thread_id, status_msg_id, embeds=[embed], components=action_rows)
                 else:
-                    msg = await self.rest.post_message(thread_id, "", embeds=[embed])
+                    msg = await self.rest.post_message(thread_id, "", embeds=[embed], components=action_rows)
                     if msg.get("id"):
                         self.status_message_ids[task_id] = str(msg["id"])
+                        await self.bus.client.hset("discord:status_msgs", task_id, str(msg["id"]))
 
                 owner_id = self.task_owners.get(task_id)
                 should_ping = bool(owner_id and env.kind in {"verdict", "blocked", "question"})
@@ -1209,6 +1373,9 @@ class DiscordGatewayClient:
         titles = await self.bus.client.hgetall("discord:task_titles")
         for task_id, ttitle in titles.items():
             self.task_titles[str(task_id)] = str(ttitle)
+        status_msgs = await self.bus.client.hgetall("discord:status_msgs")
+        for task_id, mid in status_msgs.items():
+            self.status_message_ids[str(task_id)] = str(mid)
 
     async def ensure_errors_channel(self) -> str | None:
         """Locate or create the #errors text channel for runtime error reporting."""
@@ -1272,7 +1439,9 @@ class DiscordGatewayClient:
         await self.load_tracked_threads()
         await self.ensure_errors_channel()
         while not (stop_event and stop_event.is_set()):
-            for task_id in list(self.task_threads.keys()):
+            active_set = await self.bus.client.smembers("discord:active_tasks")
+            poll_ids = [tid for tid in self.task_threads if not active_set or tid in active_set]
+            for task_id in poll_ids:
                 try:
                     await self.pump_outbound_once(task_id)
                     self._thread_403_counts.pop(task_id, None)
@@ -1369,7 +1538,7 @@ class DiscordGatewayClient:
                                     self.seq = None
                                 break
                             if op == 0 and msg.get("t"):
-                                await self.handle_dispatch(msg["t"], msg.get("d") or {})
+                                self._spawn_bg(self.handle_dispatch(msg["t"], msg.get("d") or {}))
                     finally:
                         hb_task.cancel()
             except asyncio.CancelledError:

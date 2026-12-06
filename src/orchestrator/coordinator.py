@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import secrets
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
+from orchestrator.agent_mcp import append_repo_learning, read_repo_learnings
 from orchestrator.config import OrchestratorConfig
 from orchestrator.container import ContainerResult, ContainerRunner
 from orchestrator.ic1 import (
@@ -51,6 +56,58 @@ class HostCoordinator:
         self.bus = bus or RedisEventBus(config.redis_url)
         self.worktrees = WorktreeManager(config.repo_root, config.worktree_dir_name)
         self.containers = ContainerRunner(config)
+        self._task_locks: dict[str, asyncio.Lock] = {}
+
+    def _get_task_lock(self, task_id: str) -> asyncio.Lock:
+        lock = self._task_locks.get(task_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._task_locks[task_id] = lock
+        return lock
+
+    @staticmethod
+    def claude_available() -> str | None:
+        return shutil.which("claude") or (
+            str(Path.home() / ".local" / "bin" / "claude")
+            if (Path.home() / ".local" / "bin" / "claude").exists()
+            else None
+        )
+
+    def _choose_runner(self, requested: str | None = None) -> str:
+        req = (requested or os.getenv("ORCHESTRATOR_DEFAULT_RUNNER") or "auto").lower()
+        if req == "claude" and self.claude_available():
+            return "claude"
+        if req == "agy" and self.antigravity_available():
+            return "agy"
+        if self.antigravity_available():
+            return "agy"
+        if req != "agy" and requested == "claude" and self.claude_available():
+            return "claude"
+        return "none"
+
+    def _write_agent_mcp_config(self, worktree: WorktreeHandle, repo_root: Path, task_id: str, track: str) -> Path:
+        mcp_path = worktree.path / ".artifacts" / "mcp_config.json"
+        mcp_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg = {
+            "mcpServers": {
+                "orchestrator": {
+                    "command": sys.executable,
+                    "args": [
+                        "-m",
+                        "orchestrator.cli",
+                        "--repo-root",
+                        str(repo_root),
+                        "agent-mcp",
+                        "--task-id",
+                        task_id,
+                        "--track",
+                        track,
+                    ],
+                }
+            }
+        }
+        mcp_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        return mcp_path
 
     @staticmethod
     def antigravity_available() -> str | None:
@@ -149,6 +206,25 @@ class HostCoordinator:
             text=True,
             check=False,
         )
+        if not full_diff.stdout.strip():
+            base_branch = self.config.github_base_branch
+            has_origin = await asyncio.to_thread(
+                subprocess.run,
+                ["git", "rev-parse", "--verify", f"origin/{base_branch}"],
+                cwd=str(handle.path),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if has_origin.returncode == 0:
+                full_diff = await asyncio.to_thread(
+                    subprocess.run,
+                    ["git", "diff", f"origin/{base_branch}...HEAD"],
+                    cwd=str(handle.path),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
         if full_diff.stdout.strip():
             diff_rel = f".worktrees/{tid}/{track}/.artifacts/reports/{tid}.diff"
             diff_path = handle.path / ".artifacts" / "reports" / f"{tid}.diff"
@@ -360,11 +436,198 @@ class HostCoordinator:
 
         if not lines:
             return ""
+        nonce = secrets.token_hex(6)
+        safe_body = xml_escape("\n".join(lines)[:1800])
         return (
-            f"\n\n<github_review_input pr=\"#{pr_num}\">\n"
-            + "\n".join(lines)[:1800]
-            + "\n</github_review_input>"
+            f'\n\n<github_review_input trust="untrusted" pr="#{pr_num}" nonce="{nonce}">\n'
+            f"{safe_body}\n"
+            f'</github_review_input nonce="{nonce}">'
         )
+
+    async def run_claude_streaming(
+        self,
+        prompt: str,
+        worktree: WorktreeHandle,
+        repo_root: Path,
+        task_id: str,
+        track: str,
+        resume_session_id: str | None = None,
+        read_only_tools: bool = False,
+    ) -> tuple[int, str, str]:
+        """Stream `claude -p --output-format stream-json --verbose --mcp-config ...` onto IC-1."""
+        claude_bin = self.claude_available()
+        if not claude_bin:
+            raise FileNotFoundError("`claude` CLI not found")
+
+        mcp_cfg = self._write_agent_mcp_config(worktree, repo_root, task_id, track)
+        cmd = [
+            claude_bin,
+            "-p",
+            prompt,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--mcp-config",
+            str(mcp_cfg),
+            "--permission-mode",
+            "dontAsk" if read_only_tools else "acceptEdits",
+        ]
+        if read_only_tools:
+            cmd.extend(["--allowedTools", "Read,Grep,Glob,mcp__orchestrator__ask_human,mcp__orchestrator__declare_hypothesis"])
+        if resume_session_id:
+            cmd.extend(["--resume", resume_session_id])
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(worktree.path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        session_id = ""
+        final_response = ""
+        raw_lines: list[str] = []
+        step_counter = 0
+        transcript_steps: list[dict[str, Any]] = []
+
+        assert proc.stdout is not None
+        while True:
+            raw_line = await proc.stdout.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            raw_lines.append(line)
+            if not line.startswith("{"):
+                continue
+            try:
+                evt = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            etype = evt.get("type")
+            if evt.get("session_id") and not session_id:
+                session_id = str(evt["session_id"])
+                await self.bus.client.hset("discord:task_sessions", task_id, session_id)
+                await self.bus.client.hset(f"discord:task_meta:{task_id}", "runner", "claude")
+                await self.bus.publish(
+                    self.bus.discord_outbound_stream(task_id),
+                    TaskEventEnvelope(
+                        task_id=task_id,
+                        track=track,
+                        source="swarm",
+                        kind="status",
+                        actor=EventActor(type="agent", id="coordinator:claude"),
+                        payload=EventPayload(
+                            summary=f"Claude Code session `{session_id}` started on `{worktree.branch}`.",
+                            workflow_status="in_progress",
+                        ),
+                    ),
+                )
+            elif etype == "assistant":
+                msg = evt.get("message") if isinstance(evt.get("message"), dict) else {}
+                for block in msg.get("content") or []:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    step_counter += 1
+                    if btype == "tool_use":
+                        tname = str(block.get("name") or "tool")
+                        tinp = block.get("input") if isinstance(block.get("input"), dict) else {}
+                        target = str(tinp.get("command") or tinp.get("file_path") or tinp.get("pattern") or tinp.get("question") or "")
+                        step_rec = {
+                            "step_index": step_counter,
+                            "step_type": "tool",
+                            "tool_name": tname,
+                            "tool_target": target[:500],
+                            "text": "",
+                            "thinking": "",
+                        }
+                        transcript_steps.append(step_rec)
+                        await self.bus.client.rpush(f"discord:task_steps:{task_id}", json.dumps(step_rec))
+                        short_t = target.splitlines()[0][:80] if target else ""
+                        msg_txt = f"Step `{step_counter}` • `{tname}`" + (f": `{short_t}`" if short_t else "")
+                        is_test = any(k in msg_txt.lower() for k in ("pytest", "vitest", "npm test", "manage.py test"))
+                        await self.bus.publish(
+                            self.bus.discord_outbound_stream(task_id),
+                            TaskEventEnvelope(
+                                task_id=task_id,
+                                track=track,
+                                source="swarm",
+                                kind="status",
+                                actor=EventActor(type="agent", id="coordinator:claude"),
+                                payload=EventPayload(
+                                    summary=msg_txt,
+                                    workflow_status="in_testing" if is_test else "in_progress",
+                                ),
+                            ),
+                        )
+                    elif btype == "text" and str(block.get("text") or "").strip():
+                        txt = str(block["text"]).strip()
+                        final_response = txt
+                        step_rec = {
+                            "step_index": step_counter,
+                            "step_type": "agent_response",
+                            "tool_name": None,
+                            "tool_target": "",
+                            "text": txt,
+                            "thinking": "",
+                        }
+                        transcript_steps.append(step_rec)
+                        await self.bus.client.rpush(f"discord:task_steps:{task_id}", json.dumps(step_rec))
+                        await self.bus.publish(
+                            self.bus.discord_outbound_stream(task_id),
+                            TaskEventEnvelope(
+                                task_id=task_id,
+                                track=track,
+                                source="swarm",
+                                kind="status",
+                                actor=EventActor(type="agent", id="coordinator:claude"),
+                                payload=EventPayload(summary=f"Step `{step_counter}`: {txt[:350]}", workflow_status="in_progress"),
+                            ),
+                        )
+            elif etype == "result":
+                if evt.get("result"):
+                    final_response = str(evt["result"])
+                cost_usd = evt.get("total_cost_usd")
+                dur_ms = evt.get("duration_ms")
+                if cost_usd is not None or dur_ms is not None:
+                    await self.bus.client.hset(
+                        f"discord:task_meta:{task_id}",
+                        mapping={
+                            k: str(v)
+                            for k, v in (("cost_usd", cost_usd), ("duration_ms", dur_ms))
+                            if v is not None
+                        },
+                    )
+
+        rc = await proc.wait()
+        if not final_response and proc.stderr is not None:
+            err_bytes = await proc.stderr.read()
+            err_text = err_bytes.decode("utf-8", errors="replace").strip()
+            if err_text:
+                final_response = err_text
+
+        transcript_md_lines = [f"# Task Transcript (Claude Code): `{task_id}` (`{worktree.branch}`)", ""]
+        if session_id:
+            transcript_md_lines.append(f"- **Claude Session:** `{session_id}`")
+        transcript_md_lines.append(f"- **Exit Code:** `{rc}`")
+        transcript_md_lines.append("")
+        for st in transcript_steps:
+            if st.get("tool_name"):
+                transcript_md_lines.append(f"## Step {st['step_index']} — `{st['tool_name']}`")
+                if st.get("tool_target"):
+                    transcript_md_lines.append(f"```text\n{st['tool_target']}\n```")
+            elif st.get("text"):
+                transcript_md_lines.extend([f"## Step {st['step_index']} — Response", "", st["text"]])
+            transcript_md_lines.append("")
+        if final_response:
+            transcript_md_lines.extend(["## Final Output", "", final_response])
+        transcript_file = worktree.path / ".artifacts" / "reports" / f"{task_id}_transcript.md"
+        transcript_file.parent.mkdir(parents=True, exist_ok=True)
+        transcript_file.write_text("\n".join(transcript_md_lines), encoding="utf-8")
+
+        return rc, final_response or "\n".join(raw_lines), session_id
 
     @staticmethod
     def capture_chrome_screenshot(url: str, output_png: Path) -> bool:
@@ -546,8 +809,6 @@ class HostCoordinator:
         transcript_file.write_text("\n".join(transcript_md_lines), encoding="utf-8")
 
         return rc, final_response or "\n".join(raw_lines), conversation_id
-        """Extract final result.response from agy stream-json output, falling back to raw stdout."""
-        return last_response or stdout.strip()
 
     def run_repo_tests(self, repo_root: Path, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str] | None:
         """Run pytest inside the worktree using the repo's .venv if present."""
@@ -610,7 +871,12 @@ class HostCoordinator:
         )
 
     async def handle_inbound_event(self, env: TaskEventEnvelope) -> None:
-        """Process an IC-1 inbound event from Discord and publish updates to discord:outbound:<task_id>."""
+        """Process an IC-1 inbound event with per-task locking so worktree git/CLI ops never race."""
+        async with self._get_task_lock(env.task_id):
+            await self._handle_inbound_unlocked(env)
+
+    async def _handle_inbound_unlocked(self, env: TaskEventEnvelope) -> None:
+        """Inner handler executed under the per-task lock."""
         extra = env.payload.model_extra or {}
         cmd = str(extra.get("command") or extra.get("raw_action") or "task")
         repo_root = Path(str(extra.get("repo_root") or self.config.repo_root)).resolve()
@@ -639,9 +905,12 @@ class HostCoordinator:
 
             conversation_id = ""
             is_feedback = bool(extra.get("feedback_mode"))
-            if self.antigravity_available():
+            learnings = read_repo_learnings(repo_root)
+            learnings_block = f"\n\n<orchestrator_learnings>\n{learnings}\n</orchestrator_learnings>" if learnings else ""
+            runner_choice = self._choose_runner(str(extra.get("runner") or ""))
+            if runner_choice in {"claude", "agy"}:
                 augmented_prompt = (
-                    f"{env.payload.summary}\n\n"
+                    f"{env.payload.summary}{learnings_block}\n\n"
                     "[System Note: Never use `file://` URLs in your summary; refer to files by repo-relative path "
                     "(e.g. `SPEC.md`). If you build a web UI or HTML page, also start it briefly on an ephemeral port "
                     "and capture a screenshot into `.artifacts/screenshots/app_preview.png` using "
@@ -650,10 +919,21 @@ class HostCoordinator:
                 )
                 if is_feedback:
                     augmented_prompt = f"{augmented_prompt}{FEEDBACK_CLARIFY_PROMPT_NOTE}"
-                rc, output_text, conversation_id = await self.run_antigravity_streaming(
-                    augmented_prompt, handle, tid, track
-                )
-                runner_name = "agy"
+                if runner_choice == "claude":
+                    rc, output_text, conversation_id = await self.run_claude_streaming(
+                        augmented_prompt,
+                        handle,
+                        repo_root,
+                        tid,
+                        track,
+                        read_only_tools=is_feedback,
+                    )
+                    runner_name = "claude"
+                else:
+                    rc, output_text, conversation_id = await self.run_antigravity_streaming(
+                        augmented_prompt, handle, tid, track
+                    )
+                    runner_name = "agy"
             else:
                 proc = await asyncio.to_thread(
                     subprocess.run,
@@ -688,13 +968,22 @@ class HostCoordinator:
             if diff_stat.stdout.strip():
                 parts.append(f"Diff:\n```text\n{diff_stat.stdout.strip()[:400]}\n```")
 
+            mcp_q = await self.bus.client.hget("discord:task_questions", tid)
+            mcp_eval_raw = await self.bus.client.hget("discord:task_evals", tid)
             passed = rc == 0 and (test_proc is None or test_proc.returncode == 0)
-            asked_question = passed and (is_feedback or self._output_asks_question(output_text))
+            asked_question = bool(mcp_q) or (passed and (is_feedback or self._output_asks_question(output_text)))
             pr_info: dict[str, Any] | None = None
+            eval_decision = "SHIP" if passed else "ITERATE"
+            if mcp_eval_raw:
+                try:
+                    eval_data = json.loads(str(mcp_eval_raw))
+                    eval_decision = str(eval_data.get("decision") or eval_decision).upper()
+                except json.JSONDecodeError:
+                    pass
             if asked_question:
                 kind = "question"
                 wf_status = "waiting_for_input"
-                parts.append("❓ **Waiting for your input** — reply in this thread or use `/steer` to answer.")
+                parts.append("❓ **Waiting for your input** — reply directly in this thread to answer.")
             elif passed:
                 kind = "verdict"
                 wf_status = "in_review"
@@ -726,7 +1015,8 @@ class HostCoordinator:
                         workflow_status=wf_status,
                         conversation_id=conversation_id or None,
                         pr_url=pr_info.get("url") if pr_info else None,
-                        question_text=output_text[:3000] if asked_question else None,
+                        question_text=str(mcp_q or output_text)[:3000] if asked_question else None,
+                        eval_decision=eval_decision,
                     ),
                 ),
             )
@@ -759,6 +1049,43 @@ class HostCoordinator:
                     kind="blocked",
                     actor=EventActor(type="agent", id="coordinator"),
                     payload=EventPayload(summary=f"Aborted `{tid}`; parked {len(parked)} worktree(s) to detached HEAD."),
+                ),
+            )
+            return
+
+        if cmd == "kill":
+            reason = str(extra.get("reason") or extra.get("options", {}).get("reason") or env.payload.summary or "Killed by operator").strip()
+            branch = wt_mgr.branch_name(tid, track)
+            wt_path = wt_mgr.worktree_path(tid, track)
+            gh_bin = shutil.which("gh")
+            if gh_bin and wt_path.is_dir():
+                await asyncio.to_thread(
+                    subprocess.run,
+                    [gh_bin, "pr", "close", branch, "--comment", f"Hypothesis killed: {reason[:300]}"],
+                    cwd=str(wt_path),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            try:
+                await asyncio.to_thread(wt_mgr.remove_worktree, tid, track, True)
+            except Exception:
+                pass
+            hypothesis = str(await self.bus.client.hget(f"discord:task_meta:{tid}", "hypothesis") or "")
+            append_repo_learning(repo_root, tid, "KILL", reason, hypothesis=hypothesis)
+            await self.bus.publish(
+                self.bus.discord_outbound_stream(tid),
+                TaskEventEnvelope(
+                    task_id=tid,
+                    track=track,
+                    source="swarm",
+                    kind="verdict",
+                    actor=EventActor(type="agent", id="coordinator"),
+                    payload=EventPayload(
+                        summary=f"Killed hypothesis `{tid}` and banked lesson to `.orchestrator/learnings.md`.\nReason: {reason[:400]}",
+                        workflow_status="killed",
+                        eval_decision="KILL",
+                    ),
                 ),
             )
             return
@@ -900,22 +1227,24 @@ class HostCoordinator:
                 f.write(f"[{env.timestamp_utc}] ({cmd}) {env.payload.summary}\n")
 
         session_id = await self.bus.client.hget("discord:task_sessions", tid)
+        recorded_runner = str(await self.bus.client.hget(f"discord:task_meta:{tid}", "runner") or "")
+        steer_runner = self._choose_runner(recorded_runner or str(extra.get("runner") or ""))
         is_initial_feedback = bool(extra.get("feedback_mode")) and not session_id
-        if self.antigravity_available() and wt_path.is_dir():
+        if steer_runner in {"claude", "agy"} and wt_path.is_dir():
             handle = wt_mgr.create_worktree(tid, track)
             status_msg = (
                 "Reviewing your feedback to confirm understanding & propose a solution..."
                 if is_initial_feedback
-                else f"Resuming Antigravity with your feedback (`{cmd}`)..."
+                else f"Resuming `{steer_runner}` with your feedback (`{cmd}`)..."
             )
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
                 TaskEventEnvelope(
                     task_id=tid,
                     track=track,
-                    source="antigravity",
+                    source="antigravity" if steer_runner == "agy" else "swarm",
                     kind="status",
-                    actor=EventActor(type="agent", id="coordinator:agy"),
+                    actor=EventActor(type="agent", id=f"coordinator:{steer_runner}"),
                     payload=EventPayload(
                         summary=status_msg,
                         workflow_status="in_progress",
@@ -926,16 +1255,29 @@ class HostCoordinator:
             steer_prompt = f"{env.payload.summary}{pr_feedback}"
             if is_initial_feedback:
                 steer_prompt = f"{steer_prompt}{FEEDBACK_CLARIFY_PROMPT_NOTE}"
-            rc, output_text, new_sid = await self.run_antigravity_streaming(
-                steer_prompt,
-                handle,
-                tid,
-                track,
-                resume_session_id=str(session_id) if session_id else None,
-            )
+            await self.bus.client.hdel("discord:task_questions", tid)
+            if steer_runner == "claude":
+                rc, output_text, new_sid = await self.run_claude_streaming(
+                    steer_prompt,
+                    handle,
+                    repo_root,
+                    tid,
+                    track,
+                    resume_session_id=str(session_id) if session_id else None,
+                    read_only_tools=is_initial_feedback,
+                )
+            else:
+                rc, output_text, new_sid = await self.run_antigravity_streaming(
+                    steer_prompt,
+                    handle,
+                    tid,
+                    track,
+                    resume_session_id=str(session_id) if session_id else None,
+                )
+            mcp_q = await self.bus.client.hget("discord:task_questions", tid)
             test_proc = await asyncio.to_thread(self.run_repo_tests, repo_root, handle)
             passed = rc == 0 and (test_proc is None or test_proc.returncode == 0)
-            asked_q = passed and (is_initial_feedback or self._output_asks_question(output_text))
+            asked_q = bool(mcp_q) or (passed and (is_initial_feedback or self._output_asks_question(output_text)))
             kind = "question" if asked_q else ("verdict" if passed else "blocked")
             wf_status = "waiting_for_input" if asked_q else ("in_review" if passed else "blocked")
             summary_lines = [f"Follow-up (`{cmd}`) finished (exit `{rc}`)."]
@@ -969,7 +1311,7 @@ class HostCoordinator:
                         workflow_status=wf_status,
                         conversation_id=new_sid or session_id,
                         pr_url=pr_info.get("url") if pr_info else None,
-                        question_text=output_text[:3000] if asked_q else None,
+                        question_text=str(mcp_q or output_text)[:3000] if asked_q else None,
                     ),
                 ),
             )

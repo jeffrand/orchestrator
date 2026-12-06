@@ -6,6 +6,7 @@ import argparse
 import asyncio
 from pathlib import Path
 
+from orchestrator.agent_mcp import serve_agent_mcp_stdio
 from orchestrator.config import OrchestratorConfig
 from orchestrator.coordinator import HostCoordinator
 from orchestrator.discord_bridge import DiscordGatewayClient, DiscordRestClient
@@ -136,6 +137,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("ping-discord", help="Verify Discord bot auth and target channel access")
     sub.add_parser("register-commands", help="Register /task, /status, /steer, /approve, /abort, /projects in guild")
     sub.add_parser("mcp-app", help="Run the Antigravity Sidecar Widget MCP App over stdio")
+    amcp = sub.add_parser("agent-mcp", help="Run the Agent-to-Orchestrator stdio MCP server for workers")
+    amcp.add_argument("--task-id", required=True)
+    amcp.add_argument("--track", default="track-main")
 
     dash = sub.add_parser("dashboard", help="Start the Workflow DAG / Kanban / Timeline web UI")
     dash.add_argument("--host", default="127.0.0.1")
@@ -176,6 +180,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.subcommand == "mcp-app":
         serve_mcp_stdio(config.redis_url)
+        return 0
+    if args.subcommand == "agent-mcp":
+        serve_agent_mcp_stdio(config.redis_url, task_id=args.task_id, track=args.track, repo_root=config.repo_root)
         return 0
     if args.subcommand == "project":
         if args.project_cmd == "list":
