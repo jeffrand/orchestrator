@@ -180,6 +180,12 @@ def test_format_step_update_falls_back_to_thinking_when_text_empty() -> None:
         full_thinking="Analyzing backend/manage.py test failure in api/views.py.",
     )
     assert "Analyzing backend/manage.py test failure" in msg
+    empty_msg = HostCoordinator.format_step_update(
+        {"step_index": 62, "step_type": "agent_response", "duration_seconds": 34.1},
+        full_text="",
+        full_thinking="",
+    )
+    assert empty_msg == ""
 
 
 def test_fetch_task_transcript_reads_steps(redis_url: str) -> None:

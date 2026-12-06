@@ -117,7 +117,7 @@ class HostCoordinator:
             elif full_thinking:
                 lines.append(f"Step `{step_idx}`{dur_str} 💭: {full_thinking[:350]}")
             else:
-                lines.append(f"Step `{step_idx}` (`{step_type}`){dur_str}")
+                return ""
 
         return "\n".join(lines)
 
