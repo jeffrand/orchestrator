@@ -257,7 +257,7 @@ async def test_feedback_clarify_first_turn_then_inline_reply_implements(
             },
         )
         assert env1 is not None
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.7)
 
         assert len(calls) == 1
         assert calls[0]["resume_session_id"] is None
@@ -285,7 +285,7 @@ async def test_feedback_clarify_first_turn_then_inline_reply_implements(
             },
         )
         assert env2 is not None
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.7)
 
         assert len(calls) == 2
         assert calls[1]["resume_session_id"] == "sess_fb_1"

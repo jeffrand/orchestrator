@@ -285,6 +285,55 @@ def test_question_outbound_posts_direct_question_text(redis_url: str, tmp_path: 
     assert any("reply directly in this thread" in msg.lower() for _, msg in posted)
 
 
+def test_dead_thread_circuit_breaker_and_errors_channel(redis_url: str, tmp_path: Path) -> None:
+    import asyncio
+    import httpx
+    from orchestrator.config import OrchestratorConfig
+    from orchestrator.discord_bridge import DiscordGatewayClient
+    from orchestrator.ic1 import RedisEventBus
+
+    class FakeRest:
+        def __init__(self) -> None:
+            self.posted: list[tuple[str, str]] = []
+
+        async def post_message(self, channel_id: str, content: str, **_kwargs: object) -> dict[str, str]:
+            self.posted.append((channel_id, content))
+            return {"id": "err-1"}
+
+    async def _run() -> tuple[bool, bool, list[tuple[str, str]]]:
+        bus = RedisEventBus(redis_url)
+        await bus.client.hset("discord:threads", "dead-task-0001", "thread-dead")
+        rest = FakeRest()
+        gw = DiscordGatewayClient(OrchestratorConfig(repo_root=tmp_path), bus, rest)  # type: ignore[arg-type]
+        gw.errors_channel_id = "errors-chan-1"
+        gw.task_threads["dead-task-0001"] = "thread-dead"
+        gw.tracked_threads["thread-dead"] = "dead-task-0001"
+
+        req = httpx.Request("POST", "https://discord.com/api/v10/channels/thread-dead/messages")
+        resp = httpx.Response(403, request=req)
+
+        async def _always_403(_tid: str) -> int:
+            raise httpx.HTTPStatusError("403 Forbidden", request=req, response=resp)
+
+        gw.pump_outbound_once = _always_403  # type: ignore[method-assign]
+        stop = asyncio.Event()
+        task = asyncio.create_task(gw.run_outbound_pump(stop))
+        for _ in range(30):
+            if "dead-task-0001" not in gw.task_threads:
+                break
+            await asyncio.sleep(0.1)
+        stop.set()
+        await task
+        still_in_redis = await bus.client.hexists("discord:threads", "dead-task-0001")
+        await bus.close()
+        return ("dead-task-0001" in gw.task_threads), bool(still_in_redis), rest.posted
+
+    in_mem, in_redis, posted = asyncio.run(_run())
+    assert in_mem is False
+    assert in_redis is False
+    assert any(ch == "errors-chan-1" and "Stopped polling `dead-task-0001`" in msg for ch, msg in posted)
+
+
 def test_setup_project_repo_connects_local_and_origin(tmp_path: Path) -> None:
     from orchestrator.discord_bridge import DiscordGatewayClient
 

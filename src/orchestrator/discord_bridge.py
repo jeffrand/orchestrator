@@ -456,6 +456,9 @@ class DiscordGatewayClient:
         self.task_projects: dict[str, str] = {}  # task_id -> project name
         self.task_titles: dict[str, str] = {}  # task_id -> human-readable inferred title
         self.task_owners: dict[str, str] = {}  # task_id -> Discord user_id
+        self.errors_channel_id: str | None = os.getenv("DISCORD_ERRORS_CHANNEL_ID") or None
+        self._thread_403_counts: dict[str, int] = {}
+        self._recent_error_times: dict[str, float] = {}
         self.status_message_ids: dict[str, str] = {}  # task_id -> live status embed message_id
         self.task_history: dict[str, list[str]] = {}  # task_id -> recent 1-line milestones
         self.channel_names: dict[str, str] = {}  # channel_id -> Discord channel name
@@ -1180,6 +1183,13 @@ class DiscordGatewayClient:
                             allowed_mentions={"parse": [], "users": [owner_id]},
                         )
 
+            if env.kind == "blocked":
+                await self.report_error(
+                    f"task:{task_id}",
+                    f"Task `{task_id}` blocked: {first_line or env.payload.summary[:200]}\nThread: <#{thread_id}>",
+                    dedup_key=f"blocked:{task_id}:{first_line[:60]}",
+                )
+
             await self.bus.ack(stream, "discord-bridge", msg_id)
             posted += 1
         return posted
@@ -1200,14 +1210,105 @@ class DiscordGatewayClient:
         for task_id, ttitle in titles.items():
             self.task_titles[str(task_id)] = str(ttitle)
 
+    async def ensure_errors_channel(self) -> str | None:
+        """Locate or create the #errors text channel for runtime error reporting."""
+        if self.errors_channel_id:
+            return self.errors_channel_id
+        try:
+            cached = await self.bus.client.get("discord:errors_channel_id")
+            if cached:
+                self.errors_channel_id = str(cached)
+                return self.errors_channel_id
+        except Exception:
+            pass
+        if not self.config.discord_guild_id:
+            return None
+        try:
+            channels = await self.rest._request(
+                "GET",
+                f"/guilds/{self.config.discord_guild_id}/channels",
+                bucket_key=f"guild_channels:{self.config.discord_guild_id}",
+            )
+            if isinstance(channels, list):
+                for ch in channels:
+                    if str(ch.get("name") or "").lower() == "errors":
+                        self.errors_channel_id = str(ch["id"])
+                        await self.bus.client.set("discord:errors_channel_id", self.errors_channel_id)
+                        return self.errors_channel_id
+            created = await self.rest.create_text_channel(
+                guild_id=self.config.discord_guild_id,
+                name="errors",
+                topic="Orchestrator runtime errors, blocked tasks, and dead-thread alerts",
+            )
+            if created.get("id"):
+                self.errors_channel_id = str(created["id"])
+                await self.bus.client.set("discord:errors_channel_id", self.errors_channel_id)
+                return self.errors_channel_id
+        except Exception:
+            return None
+        return None
+
+    async def report_error(self, context: str, detail: str, dedup_key: str | None = None) -> None:
+        """Post an error alert to #errors with 60s deduplication per error key."""
+        key = dedup_key or f"{context}:{detail[:80]}"
+        now = time.monotonic()
+        last = self._recent_error_times.get(key)
+        if last is not None and (now - last) < 60.0:
+            return
+        self._recent_error_times[key] = now
+        ch_id = await self.ensure_errors_channel()
+        if not ch_id:
+            return
+        try:
+            await self.rest.post_message(
+                ch_id,
+                clamp_text(f"**[ERROR | `{context}`]**\n{detail}", 1800),
+                allowed_mentions=ALLOWED_MENTIONS_NONE,
+            )
+        except Exception:
+            pass
+
     async def run_outbound_pump(self, stop_event: asyncio.Event | None = None) -> None:
         await self.load_tracked_threads()
+        await self.ensure_errors_channel()
         while not (stop_event and stop_event.is_set()):
             for task_id in list(self.task_threads.keys()):
                 try:
                     await self.pump_outbound_once(task_id)
+                    self._thread_403_counts.pop(task_id, None)
+                except httpx.HTTPStatusError as exc:
+                    status = exc.response.status_code
+                    if status in {403, 404}:
+                        cnt = self._thread_403_counts.get(task_id, 0) + 1
+                        self._thread_403_counts[task_id] = cnt
+                        print(f"[outbound_pump] HTTP {status} ({cnt}/5) for {task_id}: {exc}")
+                        if cnt >= 5:
+                            dead_tid = self.task_threads.pop(task_id, None)
+                            if dead_tid:
+                                self.tracked_threads.pop(dead_tid, None)
+                            self._thread_403_counts.pop(task_id, None)
+                            await self.bus.client.hdel("discord:threads", task_id)
+                            await self.report_error(
+                                "outbound_pump",
+                                f"Stopped polling `{task_id}` after {cnt} consecutive HTTP {status} errors (thread deleted or inaccessible).",
+                                dedup_key=f"dead:{task_id}",
+                            )
+                        else:
+                            await self.report_error(
+                                "outbound_pump",
+                                f"`{task_id}` returned HTTP {status} ({cnt}/5): {exc}",
+                                dedup_key=f"pump:{task_id}:{status}",
+                            )
+                    else:
+                        print(f"[outbound_pump] error for {task_id}: {exc}")
+                        await self.report_error("outbound_pump", f"`{task_id}`: {exc}", dedup_key=f"pump:{task_id}:{status}")
                 except Exception as exc:
                     print(f"[outbound_pump] error for {task_id}: {exc}")
+                    await self.report_error(
+                        "outbound_pump",
+                        f"`{task_id}`: {exc}",
+                        dedup_key=f"pump:{task_id}:{type(exc).__name__}",
+                    )
             await asyncio.sleep(0.5)
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
