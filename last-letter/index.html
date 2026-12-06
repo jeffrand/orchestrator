@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Last Letter — Two-Player Word Duel</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-tiles" aria-hidden="true">
+          <span class="mini-tile mini-tile-p1">L</span>
+          <span class="mini-tile mini-tile-p2">L</span>
+        </div>
+        <div class="brand-text">
+          <h1>Last Letter</h1>
+          <p class="tagline">Finish the word or break it — you lose.</p>
+        </div>
+      </div>
+
+      <nav class="topbar-actions" aria-label="Game controls">
+        <div class="segmented" role="group" aria-label="Game mode">
+          <button type="button" class="seg-btn is-active" id="modePvpBtn" data-mode="pvp" aria-pressed="true">2 Players</button>
+          <button type="button" class="seg-btn" id="modeBotBtn" data-mode="bot" aria-pressed="false">vs AI</button>
+        </div>
+        <button type="button" class="icon-btn" id="rulesBtn" aria-haspopup="dialog">Rules</button>
+        <button type="button" class="icon-btn" id="settingsBtn" aria-haspopup="dialog">Settings</button>
+        <button type="button" class="icon-btn" id="themeBtn" aria-label="Toggle dark mode" title="Toggle theme">Theme</button>
+      </nav>
+    </header>
+
+    <main class="main-layout">
+      <!-- Scoreboard & Turn Strip -->
+      <section class="scoreboard" aria-label="Scoreboard">
+        <article class="player-card player-1 is-active" id="playerCard0">
+          <div class="player-meta">
+            <span class="player-dot" aria-hidden="true"></span>
+            <span class="player-name" id="playerName0">Player 1</span>
+            <span class="turn-pill" id="turnPill0">Your Turn</span>
+          </div>
+          <div class="player-score-wrap">
+            <div class="score-pips" id="scorePips0" aria-hidden="true"></div>
+            <span class="score-num" id="scoreNum0" aria-label="Player 1 score">0</span>
+          </div>
+        </article>
+
+        <div class="round-center">
+          <span class="round-label" id="roundLabel">Round 1</span>
+          <span class="match-goal" id="matchGoalLabel">First to 3</span>
+          <span class="timer-badge" id="timerBadge" hidden>15s</span>
+        </div>
+
+        <article class="player-card player-2" id="playerCard1">
+          <div class="player-meta">
+            <span class="player-dot" aria-hidden="true"></span>
+            <span class="player-name" id="playerName1">Player 2</span>
+            <span class="turn-pill" id="turnPill1">Your Turn</span>
+          </div>
+          <div class="player-score-wrap">
+            <div class="score-pips" id="scorePips1" aria-hidden="true"></div>
+            <span class="score-num" id="scoreNum1" aria-label="Player 2 score">0</span>
+          </div>
+        </article>
+      </section>
+
+      <!-- Active Word Stage -->
+      <section class="stage-card" aria-label="Word spelling board">
+        <div class="stage-header">
+          <div class="turn-callout" id="turnCallout">
+            <span class="callout-dot" id="calloutDot" aria-hidden="true"></span>
+            <span id="turnCalloutText">Loading dictionary…</span>
+          </div>
+          <div class="stage-controls">
+            <button type="button" class="ghost-btn" id="resignBtn" disabled>Give Up Round</button>
+            <button type="button" class="ghost-btn" id="restartBtn">New Match</button>
+          </div>
+        </div>
+
+        <div class="tile-stage" id="tileStage" aria-live="polite" aria-atomic="false">
+          <!-- Letter tiles injected here -->
+        </div>
+
+        <div class="status-strip" id="statusStrip">
+          <span class="status-pill" id="statusPill">Ready — add any letter A–Z to start</span>
+          <span class="dict-meta" id="dictMeta">Loading word list…</span>
+        </div>
+
+        <!-- Post-round outcome & breakdown -->
+        <div class="outcome-panel" id="outcomePanel" hidden>
+          <div class="outcome-top">
+            <div class="outcome-copy">
+              <span class="outcome-kicker" id="outcomeKicker">Word Finished</span>
+              <h2 class="outcome-title" id="outcomeTitle">Player 2 loses!</h2>
+              <p class="outcome-detail" id="outcomeDetail"></p>
+            </div>
+            <div class="outcome-cta">
+              <span class="winner-badge" id="winnerBadge">Player 1 wins Round 1</span>
+              <button type="button" class="primary-btn" id="nextRoundBtn">Next Round ↵</button>
+            </div>
+          </div>
+
+          <div class="analysis-box" id="analysisBox">
+            <div class="analysis-heading" id="analysisHeading">Valid continuations from previous letters:</div>
+            <div class="analysis-chips" id="analysisChips"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- On-screen Keyboard -->
+      <section class="keyboard-section" aria-label="Letter keyboard">
+        <div class="keyboard" id="keyboard" role="group" aria-label="Alphabet keys"></div>
+        <p class="keyboard-hint">
+          Type <strong>A–Z</strong> on your keyboard or tap a letter above · Press <strong>Enter</strong> for next round
+        </p>
+      </section>
+
+      <!-- Round History -->
+      <section class="history-card" id="historyCard" hidden aria-label="Round history">
+        <div class="history-header">
+          <h3>Match Log</h3>
+          <span class="history-count" id="historyCount">0 rounds</span>
+        </div>
+        <ol class="history-list" id="historyList"></ol>
+      </section>
+    </main>
+  </div>
+
+  <!-- Live region for screen readers -->
+  <div class="sr-only" id="srAnnouncer" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Rules Modal -->
+  <dialog class="modal" id="rulesDialog" aria-labelledby="rulesTitle">
+    <div class="modal-surface">
+      <div class="modal-header">
+        <h2 id="rulesTitle">How to Play Last Letter</h2>
+        <button type="button" class="close-btn" data-close-dialog aria-label="Close rules">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="lead">Two players take turns adding <strong>one letter at a time</strong> to the end of a growing word.</p>
+        <ul class="rule-list">
+          <li>
+            <strong>Don't finish the word:</strong> If your letter completes a real English word and <em>no more letters can possibly be added</em> to extend it, <strong>you lose</strong>.
+          </li>
+          <li>
+            <strong>Don't break the word:</strong> If your letter makes it <em>impossible</em> to spell any real English word from those letters, <strong>you lose</strong>.
+          </li>
+          <li>
+            <strong>Extendable words keep going:</strong> Spelling a real word like <code>STAR</code> does <em>not</em> lose because it can still continue (<code>STARS</code>, <code>START</code>, <code>STARFISH</code>…).
+          </li>
+        </ul>
+        <div class="example-grid">
+          <div class="example-card example-safe">
+            <span class="ex-tag">Keeps Going</span>
+            <div class="ex-word">S T A R</div>
+            <p>Real word, but still extendable to <em>start</em>, <em>stare</em>, <em>starry</em>.</p>
+          </div>
+          <div class="example-card example-loss">
+            <span class="ex-tag">Loss · Finished</span>
+            <div class="ex-word">H E L L <strong>O</strong></div>
+            <p><code>HELLO</code> is a real word with no longer English words after it.</p>
+          </div>
+          <div class="example-card example-loss">
+            <span class="ex-tag">Loss · Impossible</span>
+            <div class="ex-word">C A T <strong>Z</strong></div>
+            <p>No real English word starts with <code>CATZ</code>.</p>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="primary-btn" data-close-dialog>Got it — Let's Play</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Settings Modal -->
+  <dialog class="modal" id="settingsDialog" aria-labelledby="settingsTitle">
+    <form class="modal-surface" id="settingsForm" method="dialog">
+      <div class="modal-header">
+        <h2 id="settingsTitle">Match Settings</h2>
+        <button type="button" class="close-btn" data-close-dialog aria-label="Close settings">✕</button>
+      </div>
+      <div class="modal-body settings-grid">
+        <label class="field">
+          <span>Player 1 Name</span>
+          <input type="text" id="inputP1" maxlength="20" value="Player 1" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Player 2 Name</span>
+          <input type="text" id="inputP2" maxlength="20" value="Player 2" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Match Length</span>
+          <select id="selectTargetWins">
+            <option value="1">Single Round</option>
+            <option value="3" selected>First to 3 Wins</option>
+            <option value="5">First to 5 Wins</option>
+            <option value="0">Endless Play</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Turn Timer</span>
+          <select id="selectTimer">
+            <option value="0" selected>Off (Relaxed)</option>
+            <option value="15">15 Seconds</option>
+            <option value="30">30 Seconds</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>AI Difficulty (vs AI mode)</span>
+          <select id="selectBotDiff">
+            <option value="casual" selected>Casual</option>
+            <option value="sharp">Sharp (Strategic)</option>
+          </select>
+        </label>
+        <label class="field field-checkbox">
+          <input type="checkbox" id="checkSound" checked>
+          <span>Subtle tile sound effects</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="ghost-btn" data-close-dialog>Cancel</button>
+        <button type="submit" class="primary-btn">Save & Apply</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>
