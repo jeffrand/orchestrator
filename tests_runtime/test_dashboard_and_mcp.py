@@ -199,6 +199,17 @@ def test_fetch_task_transcript_reads_steps(redis_url: str) -> None:
     assert data["steps"][0]["text"] == "All 12 tests passed."
 
 
+def test_infer_task_name_and_semantic_task_id() -> None:
+    from orchestrator.ic1 import TASK_ID_RE, generate_task_id, infer_task_name
+
+    slug, title = infer_task_name("Please build a free PDF editor with WASM")
+    assert slug == "free-pdf-editor-wasm"
+    assert title == "Free PDF Editor WASM"
+    tid = generate_task_id(prompt="Please build a free PDF editor with WASM")
+    assert tid.startswith("free-pdf-editor-wasm-")
+    assert TASK_ID_RE.match(tid)
+
+
 def test_setup_project_repo_connects_local_and_origin(tmp_path: Path) -> None:
     from orchestrator.discord_bridge import DiscordGatewayClient
 

@@ -13,7 +13,7 @@ import jsonschema
 import redis.asyncio as aioredis
 from pydantic import BaseModel, Field, field_validator
 
-TASK_ID_RE = re.compile(r"^task_\d{8}_[a-f0-9]{6,12}$")
+TASK_ID_RE = re.compile(r"^(?:task_\d{8}_[a-f0-9]{6,12}|[a-z0-9][a-z0-9-]{1,36}-[a-f0-9]{4,8})$")
 TRACK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 
@@ -33,7 +33,7 @@ IC1_JSON_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "properties": {
         "event_id": {"type": "string", "minLength": 1},
-        "task_id": {"type": "string", "pattern": r"^task_\d{8}_[a-f0-9]{6,12}$"},
+        "task_id": {"type": "string", "pattern": TASK_ID_RE.pattern},
         "track": {"type": "string", "pattern": r"^[a-z0-9][a-z0-9_-]{0,63}$"},
         "source": {"type": "string", "enum": ["discord", "swarm", "container", "antigravity"]},
         "kind": {
@@ -66,7 +66,35 @@ IC1_JSON_SCHEMA: dict[str, Any] = {
 }
 
 
-def generate_task_id(now: datetime | None = None) -> str:
+_STOP_WORDS = {
+    "a", "an", "the", "to", "for", "of", "in", "on", "with", "and", "or",
+    "please", "can", "you", "i", "want", "need", "would", "like", "me",
+    "build", "create", "make", "implement", "write", "add", "update", "fix",
+    "this", "that", "new", "using", "into", "from", "by", "it", "my",
+}
+
+
+def infer_task_name(prompt: str) -> tuple[str, str]:
+    """Infer a concise (slug, title) pair from a natural-language task prompt."""
+    cleaned = re.sub(r"https?://\S+", " ", prompt or "")
+    words = re.findall(r"[A-Za-z0-9]+", cleaned)
+    meaningful = [w for w in words if w.lower() not in _STOP_WORDS]
+    chosen = (meaningful or words)[:4]
+    if not chosen:
+        return "task", "Task"
+    slug = "-".join(w.lower() for w in chosen)[:32].strip("-")
+    if len(slug) < 2:
+        slug = f"t-{slug or 'job'}"
+    title = " ".join(w.upper() if w.isupper() and len(w) <= 5 else w.capitalize() for w in chosen)[:60]
+    return slug, title
+
+
+def generate_task_id(now: datetime | None = None, prompt: str | None = None) -> str:
+    if prompt and prompt.strip():
+        slug, _ = infer_task_name(prompt)
+        candidate = f"{slug}-{uuid.uuid4().hex[:4]}"
+        if TASK_ID_RE.match(candidate):
+            return candidate
     dt = now or datetime.now(timezone.utc)
     return f"task_{dt.strftime('%Y%m%d')}_{uuid.uuid4().hex[:6]}"
 

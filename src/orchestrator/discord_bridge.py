@@ -27,6 +27,7 @@ from orchestrator.ic1 import (
     RedisEventBus,
     TaskEventEnvelope,
     generate_task_id,
+    infer_task_name,
     open_artifact_nofollow,
 )
 from orchestrator.projects import ProjectConfig, ProjectRegistry
@@ -444,6 +445,7 @@ class DiscordGatewayClient:
         self.task_threads: dict[str, str] = {}  # task_id -> thread_id
         self.task_repos: dict[str, Path] = {}  # task_id -> project repo_root
         self.task_projects: dict[str, str] = {}  # task_id -> project name
+        self.task_titles: dict[str, str] = {}  # task_id -> human-readable inferred title
         self.task_owners: dict[str, str] = {}  # task_id -> Discord user_id
         self.status_message_ids: dict[str, str] = {}  # task_id -> live status embed message_id
         self.task_history: dict[str, list[str]] = {}  # task_id -> recent 1-line milestones
@@ -583,7 +585,7 @@ class DiscordGatewayClient:
         task_id = str(options.get("task_id") or "")
         channel_id = str(data.get("channel_id", ""))
         if not task_id:
-            task_id = self.tracked_threads.get(channel_id) or generate_task_id()
+            task_id = self.tracked_threads.get(channel_id, "")
 
         if cmd_name == "help":
             await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
@@ -769,17 +771,27 @@ class DiscordGatewayClient:
         await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=(cmd_name == "task"))
 
         prompt_text = str(options.get("prompt") or options.get("message") or cmd_name)
+        if not task_id:
+            if channel_id in self.tracked_threads:
+                task_id = self.tracked_threads[channel_id]
+            elif cmd_name == "task":
+                task_id = generate_task_id(prompt=prompt_text)
+            else:
+                task_id = generate_task_id()
         wrapped = wrap_untrusted_input(prompt_text, user_id=user_id)
 
         thread_link = ""
         if cmd_name == "task" and task_id not in self.task_threads:
+            _, inferred_title = infer_task_name(prompt_text)
+            self.task_titles[task_id] = inferred_title
+            await self.bus.client.hset("discord:task_titles", task_id, inferred_title)
             target_channel = project.channel_id if project else channel_id
             is_forum = (project.channel_type == "forum") if project else False
             thread = await self.rest.create_task_thread(
                 channel_id=target_channel,
                 task_id=task_id,
-                title=prompt_text[:72],
-                initial_message=f"Starting `{task_id}` for <@{user_id}>:\n> {prompt_text[:300]}",
+                title=f"{inferred_title} — {prompt_text[:50]}",
+                initial_message=f"Starting **{inferred_title}** (`{task_id}`) for <@{user_id}>:\n> {prompt_text[:300]}",
                 is_forum=is_forum,
             )
             tid_str = str(thread.get("id", ""))
@@ -890,8 +902,10 @@ class DiscordGatewayClient:
         ]
         if pr_url:
             fields.append({"name": "Review PR", "value": pr_url, "inline": True})
+        task_title = self.task_titles.get(task_id)
+        display_name = f"{task_title} (`{task_id}`)" if task_title else f"`{task_id}`"
         return {
-            "title": f"{badge_map.get(status_key, '🟡 In Progress')} — `{task_id}` ({track})",
+            "title": f"{badge_map.get(status_key, '🟡 In Progress')} — {display_name} ({track})",
             "description": clamp_text(self._clean_progress_line(cleaned_summary) if "\n" not in cleaned_summary else cleaned_summary, 1800),
             "color": color_map.get(status_key, 0x58A6FF),
             "fields": fields,
@@ -1020,6 +1034,10 @@ class DiscordGatewayClient:
             self.task_owners[str(task_id)] = str(uid)
         projs = await self.bus.client.hgetall("discord:task_projects")
         for task_id, pname in projs.items():
+            self.task_projects[str(task_id)] = str(pname)
+        titles = await self.bus.client.hgetall("discord:task_titles")
+        for task_id, ttitle in titles.items():
+            self.task_titles[str(task_id)] = str(ttitle)
             self.task_projects[str(task_id)] = str(pname)
 
     async def run_outbound_pump(self, stop_event: asyncio.Event | None = None) -> None:

@@ -76,10 +76,11 @@ def fetch_dashboard_state(
     try:
         threads = client.hgetall("discord:threads")
         task_projects = client.hgetall("discord:task_projects")
+        task_titles = client.hgetall("discord:task_titles")
         tasks: list[dict[str, Any]] = []
         seen_ids = set(threads.keys())
 
-        for key in client.scan_iter("discord:outbound:task_*"):
+        for key in client.scan_iter("discord:outbound:*"):
             seen_ids.add(key.split("discord:outbound:", 1)[1])
 
         for tid in sorted(seen_ids, reverse=True):
@@ -126,6 +127,7 @@ def fetch_dashboard_state(
             tasks.append(
                 {
                     "task_id": tid,
+                    "title": task_titles.get(tid) or tid,
                     "project": resolved_project,
                     "thread_id": threads.get(tid),
                     "stage": stage,
@@ -281,7 +283,7 @@ function render() {
         const last = t.events[t.events.length - 1];
         const msg = last ? esc((last.payload || {}).summary || '').slice(0,140) : '';
         const deps = (t.depends_on && t.depends_on.length) ? `<div><small>Depends on: ${esc(t.depends_on.join(', '))}</small></div>` : '';
-        return `<div class="card"><div><a href="/tasks/${encodeURIComponent(t.task_id)}" style="text-decoration:none"><span class="badge">${esc(t.task_id)}</span></a><span class="badge proj-badge">${esc(t.project)}</span></div>${deps}<pre>${msg}</pre></div>`;
+        return `<div class="card"><div style="font-weight:600;margin-bottom:4px"><a href="/tasks/${encodeURIComponent(t.task_id)}" style="color:var(--text);text-decoration:none">${esc(t.title || t.task_id)}</a></div><div><a href="/tasks/${encodeURIComponent(t.task_id)}" style="text-decoration:none"><span class="badge">${esc(t.task_id)}</span></a><span class="badge proj-badge">${esc(t.project)}</span></div>${deps}<pre>${msg}</pre></div>`;
       }).join('');
       return `<div class="col"><h3>${s.replace(/_/g,' ')}</h3>${items || '<span style="color:var(--muted);font-size:12px">Empty</span>'}</div>`;
     }).join('') + '</div>';
