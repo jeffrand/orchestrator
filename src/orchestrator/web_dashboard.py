@@ -547,13 +547,18 @@ function renderInspector(task) {
   } else {
     const ev = task.eval || {};
     const dec = ev.decision || (task.stage === 'killed' ? 'KILL' : task.stage === 'done' ? 'SHIP' : 'PENDING');
+    const scRows = (ev.scorecard || []).map(r =>
+      `<tr><td style="padding:5px 8px">${esc(r.track)}</td><td style="padding:5px 8px">${esc(r.runner)}</td><td style="padding:5px 8px">${r.tests_passed?'PASS':'FAIL'}</td><td style="padding:5px 8px">${esc(r.diff_lines)}L</td><td style="padding:5px 8px">${esc(r.duration_sec)}s</td><td style="padding:5px 8px">${r.selected?'🏆 SHIP':'🛑 KILL'}</td></tr>`
+    ).join('');
+    const scTable = scRows ? `<table style="width:100%;border-collapse:collapse;margin-top:10px;font-size:11.5px;border-top:1px solid var(--border)"><thead><tr style="color:var(--muted);text-align:left"><th style="padding:6px 8px">Track</th><th style="padding:6px 8px">Runner</th><th style="padding:6px 8px">Tests</th><th style="padding:6px 8px">Diff</th><th style="padding:6px 8px">Time</th><th style="padding:6px 8px">Verdict</th></tr></thead><tbody>${scRows}</tbody></table>` : '';
     body = `
-      <div class="step-card" style="border-left-color:${dec==='KILL'?'var(--red)':'var(--green)'}">
-        <div><strong>Recommendation:</strong> <span class="tag ${dec==='KILL'?'tag-kill':'tag-ship'}">${esc(dec)}</span></div>
+      <div class="step-card" style="border-left-color:${dec.includes('KILL')?'var(--red)':'var(--green)'}">
+        <div><strong>Recommendation:</strong> <span class="tag ${dec.includes('KILL')?'tag-kill':'tag-ship'}">${esc(dec)}</span></div>
         ${task.hypothesis ? `<div style="margin-top:6px"><strong>Hypothesis:</strong> ${esc(task.hypothesis)}</div>` : ''}
         ${task.success_criteria ? `<div style="margin-top:4px"><strong>Criteria:</strong> ${esc(task.success_criteria)}</div>` : ''}
         ${ev.evidence ? `<div style="margin-top:4px"><strong>Evidence:</strong> ${esc(ev.evidence)}</div>` : ''}
         ${task.cost_usd ? `<div style="margin-top:4px;color:var(--muted)">Cost: $${esc(task.cost_usd)} • Duration: ${esc(task.duration_ms || '')}ms</div>` : ''}
+        ${scTable}
       </div>`;
   }
 

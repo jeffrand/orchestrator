@@ -57,6 +57,17 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
                     {"name": "Antigravity (agy)", "value": "agy"},
                 ],
             },
+            {
+                "name": "mode",
+                "description": "Single track or 2-track A/B experiment with Blind Verifier",
+                "type": 3,
+                "required": False,
+                "choices": [
+                    {"name": "Auto", "value": "auto"},
+                    {"name": "Single track", "value": "single"},
+                    {"name": "Competing experiment (2 tracks)", "value": "experiment"},
+                ],
+            },
             {"name": "parent_task_id", "description": "Optional parent task_id if this is a subtask", "type": 3, "required": False},
             {"name": "depends_on", "description": "Optional comma-separated task_ids this task depends on", "type": 3, "required": False},
         ],
@@ -1087,6 +1098,7 @@ class DiscordGatewayClient:
                 parent_task_id=parent_tid,
                 depends_on=depends_on,
                 runner=str(options.get("runner") or "auto"),
+                mode=str(options.get("mode") or "auto"),
                 reason=str(options.get("reason") or ""),
             ),
         )

@@ -18,6 +18,13 @@ from xml.sax.saxutils import escape as xml_escape
 from orchestrator.agent_mcp import append_repo_learning, read_repo_learnings
 from orchestrator.config import OrchestratorConfig
 from orchestrator.container import ContainerResult, ContainerRunner
+from orchestrator.experiment import (
+    TrackOutcome,
+    TrackSpec,
+    judge_competing_tracks,
+    plan_task_tracks,
+    run_container_verification,
+)
 from orchestrator.ic1 import (
     EventActor,
     EventPayload,
@@ -870,6 +877,174 @@ class HostCoordinator:
             outbound_msg_id=msg_id,
         )
 
+    async def _resolve_active_track(self, wt_mgr: WorktreeManager, tid: str) -> str:
+        winning = await self.bus.client.hget("discord:task_winning_track", tid)
+        if winning and wt_mgr.worktree_path(tid, str(winning)).is_dir():
+            return str(winning)
+        for candidate in ("track-main", "track-a", "track-b"):
+            if wt_mgr.worktree_path(tid, candidate).is_dir():
+                return candidate
+        return "track-main"
+
+    async def _run_experiment_tracks(
+        self,
+        tid: str,
+        prompt_summary: str,
+        specs: list[TrackSpec],
+        wt_mgr: WorktreeManager,
+        repo_root: Path,
+    ) -> None:
+        """Execute competing tracks in parallel, verify in sandbox/scrubbed host, and pick a winner blindly."""
+        await self.bus.publish(
+            self.bus.discord_outbound_stream(tid),
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="swarm",
+                kind="status",
+                actor=EventActor(type="agent", id="coordinator:planner"),
+                payload=EventPayload(
+                    summary=f"Experiment mode: running {len(specs)} competing tracks ({', '.join(s.track for s in specs)}) in parallel...",
+                    workflow_status="in_progress",
+                ),
+            ),
+        )
+
+        learnings = read_repo_learnings(repo_root)
+        learnings_block = f"\n\n<orchestrator_learnings>\n{learnings}\n</orchestrator_learnings>" if learnings else ""
+
+        async def _run_one(spec: TrackSpec) -> TrackOutcome:
+            started = time.monotonic()
+            handle = wt_mgr.create_worktree(tid, spec.track)
+            track_prompt = (
+                f"{prompt_summary}{learnings_block}\n\n"
+                f"[Experiment Track `{spec.track}` — {spec.hypothesis}]"
+            )
+            await self.bus.publish(
+                self.bus.discord_outbound_stream(tid),
+                TaskEventEnvelope(
+                    task_id=tid,
+                    track=spec.track,
+                    source="swarm",
+                    kind="status",
+                    actor=EventActor(type="agent", id=f"coordinator:{spec.track}"),
+                    payload=EventPayload(
+                        summary=f"Started `{spec.track}` (`{spec.runner}`, port `{spec.app_port}`): {spec.hypothesis}",
+                        workflow_status="in_progress",
+                    ),
+                ),
+            )
+            conv_id = ""
+            if spec.runner == "claude" and self.claude_available():
+                rc, output_text, conv_id = await self.run_claude_streaming(
+                    track_prompt, handle, repo_root, tid, spec.track
+                )
+            elif self.antigravity_available():
+                rc, output_text, conv_id = await self.run_antigravity_streaming(
+                    track_prompt, handle, tid, spec.track
+                )
+            else:
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    ["git", "status", "--short"],
+                    cwd=str(handle.path),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                rc, output_text = proc.returncode, proc.stdout.strip()
+
+            await self.bus.publish(
+                self.bus.discord_outbound_stream(tid),
+                TaskEventEnvelope(
+                    task_id=tid,
+                    track=spec.track,
+                    source="container",
+                    kind="status",
+                    actor=EventActor(type="agent", id=f"verifier:{spec.track}"),
+                    payload=EventPayload(
+                        summary=f"Verifying `{spec.track}` tests...",
+                        workflow_status="in_testing",
+                    ),
+                ),
+            )
+            t_rc, _t_out, sandboxed = await run_container_verification(self.containers, handle, repo_root)
+            stat_proc = await asyncio.to_thread(
+                subprocess.run,
+                ["git", "diff", "--shortstat"],
+                cwd=str(handle.path),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            diff_stat = stat_proc.stdout.strip()
+            diff_lines = sum(int(tok) for tok in diff_stat.split() if tok.isdigit())
+            arts = await self._collect_review_artifacts(handle, tid, spec.track)
+            return TrackOutcome(
+                track=spec.track,
+                runner=spec.runner,
+                exit_code=rc,
+                tests_passed=(t_rc is None or t_rc == 0),
+                test_returncode=t_rc,
+                duration_sec=time.monotonic() - started,
+                diff_lines=diff_lines,
+                diff_stat=diff_stat,
+                output_text=output_text,
+                artifacts=arts,
+                sandboxed=sandboxed,
+                conversation_id=conv_id,
+            )
+
+        outcomes = list(await asyncio.gather(*(_run_one(s) for s in specs)))
+        verdict = await asyncio.to_thread(judge_competing_tracks, tid, outcomes, self.claude_available())
+        await self.bus.client.hset("discord:task_evals", tid, json.dumps(verdict))
+        append_repo_learning(repo_root, tid, verdict["decision"], verdict["rule_learned"], hypothesis=prompt_summary[:200])
+
+        winner_track = verdict.get("winner_track")
+        for loser in verdict.get("loser_tracks") or []:
+            try:
+                await asyncio.to_thread(wt_mgr.remove_worktree, tid, loser, True)
+            except Exception:
+                pass
+
+        score_lines = [
+            f"- `{row['track']}` ({row['runner']}): tests={'PASS' if row['tests_passed'] else 'FAIL'}, "
+            f"diff={row['diff_lines']}L, {row['duration_sec']}s -> {'**WINNER**' if row['selected'] else 'KILLED'}"
+            for row in verdict["scorecard"]
+        ]
+        summary = f"**Blind Verifier: `{verdict['decision']}`**\n{verdict['evidence']}\n" + "\n".join(score_lines)
+        pr_info = None
+        artifacts: list[str] = []
+        wf_status = "killed"
+        kind = "blocked"
+        if winner_track:
+            await self.bus.client.hset("discord:task_winning_track", tid, winner_track)
+            winner_out = next(o for o in outcomes if o.track == winner_track)
+            artifacts = winner_out.artifacts
+            pr_info = await self._ensure_draft_pr(
+                wt_mgr, tid, winner_track, title=f"[{tid}] {verdict['decision']}", body=summary
+            )
+            wf_status = "in_review"
+            kind = "verdict"
+
+        await self.bus.publish(
+            self.bus.discord_outbound_stream(tid),
+            TaskEventEnvelope(
+                task_id=tid,
+                track=winner_track or "coordinator",
+                source="swarm",
+                kind=kind,
+                actor=EventActor(type="agent", id="coordinator:blind-verifier"),
+                payload=EventPayload(
+                    summary=summary + (f"\nPR (Draft): {pr_info['url']}" if pr_info and pr_info.get("url") else ""),
+                    artifacts=artifacts,
+                    workflow_status=wf_status,
+                    eval_decision=verdict["decision"],
+                    pr_url=pr_info.get("url") if pr_info else None,
+                ),
+            ),
+        )
+
     async def handle_inbound_event(self, env: TaskEventEnvelope) -> None:
         """Process an IC-1 inbound event with per-task locking so worktree git/CLI ops never race."""
         async with self._get_task_lock(env.task_id):
@@ -882,9 +1057,21 @@ class HostCoordinator:
         repo_root = Path(str(extra.get("repo_root") or self.config.repo_root)).resolve()
         wt_mgr = WorktreeManager(repo_root, self.config.worktree_dir_name)
         tid = env.task_id
-        track = "track-main"
+        track = await self._resolve_active_track(wt_mgr, tid)
 
         if cmd == "task":
+            is_feedback = bool(extra.get("feedback_mode"))
+            if not is_feedback:
+                planned = plan_task_tracks(
+                    env.payload.summary,
+                    explicit_mode=str(extra.get("mode") or "auto"),
+                    claude_bin=self.claude_available(),
+                    agy_bin=self.antigravity_available(),
+                )
+                if len(planned) > 1:
+                    await self._run_experiment_tracks(tid, env.payload.summary, planned, wt_mgr, repo_root)
+                    return
+
             handle = wt_mgr.create_worktree(tid, track)
             brief_path = handle.path / ".artifacts" / "reports" / "brief.md"
             brief_path.write_text(f"# Task {tid}\n\n{env.payload.summary}\n", encoding="utf-8")
