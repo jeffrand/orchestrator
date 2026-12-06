@@ -15,6 +15,7 @@ class ProjectConfig:
     channel_type: str = "forum"  # "forum" (type 15) or "text" (type 0)
     default_branch: str = "main"
     container_image: str = "python:3.13-slim"
+    feedback_mode: bool = False
 
     @property
     def repo_path(self) -> Path:

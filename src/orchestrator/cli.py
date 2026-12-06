@@ -87,6 +87,7 @@ async def _run_project_add(
     repo_path: Path,
     channel_id: str | None,
     create_forum: bool,
+    feedback_mode: bool = False,
 ) -> None:
     registry = ProjectRegistry()
     resolved_channel_id = channel_id or ""
@@ -119,9 +120,11 @@ async def _run_project_add(
         channel_id=resolved_channel_id,
         repo_root=str(repo_path.resolve()),
         channel_type=channel_type,
+        feedback_mode=feedback_mode or ("feedback" in name.lower()),
     )
     registry.register(proj)
-    print(f"registered project={proj.name} channel_id={proj.channel_id} type={proj.channel_type} repo={proj.repo_root}")
+    mode_tag = " [feedback]" if proj.feedback_mode else ""
+    print(f"registered project={proj.name}{mode_tag} channel_id={proj.channel_id} type={proj.channel_type} repo={proj.repo_root}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -146,6 +149,11 @@ def main(argv: list[str] | None = None) -> int:
     proj_add.add_argument("--repo", type=Path, required=True, help="Path to local git repository")
     proj_add.add_argument("--channel-id", default=None, help="Existing Discord channel ID")
     proj_add.add_argument("--create-forum", action="store_true", help="Create a new GUILD_FORUM channel in Discord")
+    proj_add.add_argument(
+        "--feedback-mode",
+        action="store_true",
+        help="Enable clarify-first feedback mode (confirm understanding + solution via direct question before editing)",
+    )
 
     smoke = sub.add_parser("smoke", help="Run a single isolated worktree/container smoke task")
     smoke.add_argument("--no-docker", action="store_true", help="Run directly in worktree without Docker")
@@ -172,10 +180,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "project":
         if args.project_cmd == "list":
             for p in ProjectRegistry().list_projects():
-                print(f"{p.name}: channel={p.channel_id} ({p.channel_type}) repo={p.repo_root}")
+                mode_tag = " [feedback]" if p.feedback_mode else ""
+                print(f"{p.name}{mode_tag}: channel={p.channel_id} ({p.channel_type}) repo={p.repo_root}")
             return 0
         if args.project_cmd == "add":
-            asyncio.run(_run_project_add(config, args.name, args.repo, args.channel_id, args.create_forum))
+            asyncio.run(_run_project_add(config, args.name, args.repo, args.channel_id, args.create_forum, args.feedback_mode))
             return 0
     if args.subcommand == "smoke":
         cmd = [c for c in args.cmd if c != "--"] or ["python3", "-c", "print('ok')"]

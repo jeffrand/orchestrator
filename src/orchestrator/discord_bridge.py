@@ -298,6 +298,7 @@ class DiscordRestClient:
         title: str,
         initial_message: str,
         is_forum: bool = True,
+        message_id: str | None = None,
     ) -> dict[str, Any]:
         thread_name = f"[{task_id}] {title}"[:100]
         if is_forum:
@@ -313,15 +314,23 @@ class DiscordRestClient:
                     },
                 },
             )
-        thread = await self._request(
-            "POST",
-            f"/channels/{channel_id}/threads",
-            bucket_key=f"channel:{channel_id}",
-            json={
-                "name": thread_name,
-                "type": 11,  # PUBLIC_THREAD
-            },
-        )
+        if message_id:
+            thread = await self._request(
+                "POST",
+                f"/channels/{channel_id}/messages/{message_id}/threads",
+                bucket_key=f"channel:{channel_id}",
+                json={"name": thread_name},
+            )
+        else:
+            thread = await self._request(
+                "POST",
+                f"/channels/{channel_id}/threads",
+                bucket_key=f"channel:{channel_id}",
+                json={
+                    "name": thread_name,
+                    "type": 11,  # PUBLIC_THREAD
+                },
+            )
         await self.post_message(str(thread["id"]), initial_message)
         return thread
 
@@ -449,10 +458,57 @@ class DiscordGatewayClient:
         self.task_owners: dict[str, str] = {}  # task_id -> Discord user_id
         self.status_message_ids: dict[str, str] = {}  # task_id -> live status embed message_id
         self.task_history: dict[str, list[str]] = {}  # task_id -> recent 1-line milestones
+        self.channel_names: dict[str, str] = {}  # channel_id -> Discord channel name
+        self.channel_types: dict[str, int] = {}  # channel_id -> Discord channel type
+
+    @staticmethod
+    def _is_feedback_channel_name(name: str) -> bool:
+        lowered = name.strip().lower()
+        return (
+            lowered == "feedback"
+            or lowered.startswith("feedback-")
+            or lowered.endswith("-feedback")
+            or lowered.endswith("_feedback")
+        )
+
+    async def _is_feedback_channel(self, channel_id: str, project: ProjectConfig | None = None) -> bool:
+        if self.config.feedback_channel_id and channel_id == self.config.feedback_channel_id:
+            return True
+        if project is not None and (project.feedback_mode or self._is_feedback_channel_name(project.name)):
+            return True
+        if channel_id in self.channel_names:
+            return self._is_feedback_channel_name(self.channel_names[channel_id])
+        if channel_id not in self.tracked_threads:
+            try:
+                ch = await self.rest.get_channel(channel_id)
+                self.channel_names[channel_id] = str(ch.get("name") or "")
+                if ch.get("type") is not None:
+                    self.channel_types[channel_id] = int(ch["type"])
+            except Exception:
+                self.channel_names[channel_id] = ""
+            return self._is_feedback_channel_name(self.channel_names.get(channel_id, ""))
+        return False
 
     async def handle_dispatch(self, event_type: str, data: dict[str, Any]) -> TaskEventEnvelope | None:
         if event_type == "READY":
             self.session_id = data.get("session_id")
+            return None
+
+        if event_type == "GUILD_CREATE":
+            for ch in data.get("channels") or []:
+                cid = str(ch.get("id") or "")
+                if cid:
+                    self.channel_names[cid] = str(ch.get("name") or "")
+                    if ch.get("type") is not None:
+                        self.channel_types[cid] = int(ch["type"])
+            return None
+
+        if event_type in {"CHANNEL_CREATE", "CHANNEL_UPDATE"}:
+            cid = str(data.get("id") or "")
+            if cid:
+                self.channel_names[cid] = str(data.get("name") or "")
+                if data.get("type") is not None:
+                    self.channel_types[cid] = int(data["type"])
             return None
 
         if event_type == "INTERACTION_CREATE":
@@ -465,7 +521,61 @@ class DiscordGatewayClient:
             channel_id = str(data.get("channel_id", ""))
             task_id = self.tracked_threads.get(channel_id)
             if not task_id:
-                return None
+                content = str(data.get("content") or "").strip()
+                if not content:
+                    return None
+                proj = self.projects.get_by_channel(channel_id)
+                if not await self._is_feedback_channel(channel_id, proj):
+                    return None
+                if self.channel_types.get(channel_id) in {10, 11, 12}:
+                    return None
+                user_id = str(author.get("id", "unknown"))
+                task_id = generate_task_id(prompt=content)
+                _, inferred_title = infer_task_name(content)
+                self.task_titles[task_id] = inferred_title
+                await self.bus.client.hset("discord:task_titles", task_id, inferred_title)
+                if user_id != "unknown":
+                    self.task_owners[task_id] = user_id
+                    await self.bus.client.hset("discord:task_owners", task_id, user_id)
+                if proj:
+                    self.task_projects[task_id] = proj.name
+                    await self.bus.client.hset("discord:task_projects", task_id, proj.name)
+                is_forum = (proj.channel_type == "forum") if proj else (self.channel_types.get(channel_id) == 15)
+                msg_id = str(data.get("id") or "") or None
+                thread = await self.rest.create_task_thread(
+                    channel_id=channel_id,
+                    task_id=task_id,
+                    title=f"{inferred_title} — {content[:50]}",
+                    initial_message=f"Reviewing feedback **{inferred_title}** (`{task_id}`) for <@{user_id}>:\n> {content[:300]}",
+                    is_forum=is_forum,
+                    message_id=msg_id,
+                )
+                tid_str = str(thread.get("id", ""))
+                if tid_str:
+                    self.tracked_threads[tid_str] = task_id
+                    self.task_threads[task_id] = tid_str
+                    await self.bus.client.hset("discord:threads", task_id, tid_str)
+                wrapped = wrap_untrusted_input(content, user_id=user_id)
+                resolved_repo = proj.repo_path if proj is not None else self.config.repo_root
+                env = TaskEventEnvelope(
+                    task_id=task_id,
+                    track="coordinator",
+                    source="discord",
+                    kind="directive",
+                    actor=EventActor(type="human", id=user_id),
+                    payload=EventPayload(
+                        summary=wrapped,
+                        command="feedback",
+                        raw_action="feedback_message",
+                        feedback_mode=True,
+                        project=proj.name if proj else None,
+                        repo_root=str(resolved_repo),
+                    ),
+                )
+                await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
+                if self.on_inbound is not None:
+                    asyncio.create_task(self.on_inbound(env))
+                return env
             user_id = str(author.get("id", "unknown"))
             wrapped = wrap_untrusted_input(str(data.get("content", "")), user_id=user_id)
             proj, resolved_repo = self._resolve_task_project_and_repo(task_id, channel_id)
@@ -666,6 +776,7 @@ class DiscordGatewayClient:
                 channel_id=new_ch_id,
                 repo_root=str(repo_path),
                 channel_type=ch_type,
+                feedback_mode=self._is_feedback_channel_name(raw_name),
             )
             self.projects.register(proj)
             await self.rest.edit_original_interaction(
@@ -791,7 +902,9 @@ class DiscordGatewayClient:
         wrapped = wrap_untrusted_input(prompt_text, user_id=user_id)
 
         thread_link = ""
+        is_feedback = False
         if cmd_name in {"task", "steer"} and task_id not in self.task_threads:
+            is_feedback = await self._is_feedback_channel(channel_id, project)
             _, inferred_title = infer_task_name(prompt_text)
             self.task_titles[task_id] = inferred_title
             await self.bus.client.hset("discord:task_titles", task_id, inferred_title)
@@ -833,6 +946,7 @@ class DiscordGatewayClient:
                 summary=wrapped,
                 command=cmd_name,
                 options=options,
+                feedback_mode=is_feedback,
                 project=project.name if project else self.task_projects.get(task_id),
                 repo_root=str(resolved_repo),
                 parent_task_id=parent_tid,
@@ -1075,7 +1189,6 @@ class DiscordGatewayClient:
         titles = await self.bus.client.hgetall("discord:task_titles")
         for task_id, ttitle in titles.items():
             self.task_titles[str(task_id)] = str(ttitle)
-            self.task_projects[str(task_id)] = str(pname)
 
     async def run_outbound_pump(self, stop_event: asyncio.Event | None = None) -> None:
         await self.load_tracked_threads()

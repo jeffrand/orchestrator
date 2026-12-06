@@ -22,6 +22,17 @@ from orchestrator.ic1 import (
 )
 from orchestrator.worktree import WorktreeHandle, WorktreeManager
 
+FEEDBACK_CLARIFY_PROMPT_NOTE = (
+    "\n\n[System Note — Feedback Channel Clarify-First Turn: "
+    "Do NOT edit files, create commits, or apply changes yet on this first turn. "
+    "Inspect the relevant code as needed, then respond concisely (under 1,350 characters total, "
+    "referring to files by repo-relative path rather than `file://` URLs) with: "
+    "(1) **Understanding:** your concise understanding of what the user wants, "
+    "(2) **Proposed Solution:** a concrete proposed solution (files & approach), and "
+    "(3) a direct confirmation question ending with `?` asking the user to confirm or adjust "
+    "before you implement it.]"
+)
+
 
 @dataclass(frozen=True)
 class TrackExecutionResult:
@@ -48,6 +59,11 @@ class HostCoordinator:
             if (Path.home() / ".local" / "bin" / "agy").exists()
             else None
         )
+
+    @staticmethod
+    def _output_asks_question(output_text: str) -> bool:
+        cleaned = output_text.rstrip().rstrip("*_`\"')]")
+        return cleaned.endswith("?")
 
     def run_antigravity_headless(self, prompt: str, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str]:
         """Invoke unmodified `agy -p --mode auto --output-format stream-json` inside the track worktree (IC-3)."""
@@ -622,6 +638,7 @@ class HostCoordinator:
             )
 
             conversation_id = ""
+            is_feedback = bool(extra.get("feedback_mode"))
             if self.antigravity_available():
                 augmented_prompt = (
                     f"{env.payload.summary}\n\n"
@@ -631,6 +648,8 @@ class HostCoordinator:
                     "`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new "
                     "--screenshot=.artifacts/screenshots/app_preview.png --window-size=1280,800 <url>`]"
                 )
+                if is_feedback:
+                    augmented_prompt = f"{augmented_prompt}{FEEDBACK_CLARIFY_PROMPT_NOTE}"
                 rc, output_text, conversation_id = await self.run_antigravity_streaming(
                     augmented_prompt, handle, tid, track
                 )
@@ -670,7 +689,7 @@ class HostCoordinator:
                 parts.append(f"Diff:\n```text\n{diff_stat.stdout.strip()[:400]}\n```")
 
             passed = rc == 0 and (test_proc is None or test_proc.returncode == 0)
-            asked_question = passed and output_text.rstrip().endswith("?")
+            asked_question = passed and (is_feedback or self._output_asks_question(output_text))
             pr_info: dict[str, Any] | None = None
             if asked_question:
                 kind = "question"
@@ -707,7 +726,7 @@ class HostCoordinator:
                         workflow_status=wf_status,
                         conversation_id=conversation_id or None,
                         pr_url=pr_info.get("url") if pr_info else None,
-                        question_text=output_text[:1500] if asked_question else None,
+                        question_text=output_text[:3000] if asked_question else None,
                     ),
                 ),
             )
@@ -863,9 +882,9 @@ class HostCoordinator:
             )
             return
 
-        # steer / thread_reply -> log and resume Antigravity session if available (or create worktree if started from #feedback)
+        # steer / feedback / thread_reply -> log and resume Antigravity session if available (or create worktree if started from #feedback)
         wt_path = wt_mgr.worktree_path(tid, track)
-        if not wt_path.is_dir() and cmd == "steer" and self.antigravity_available():
+        if not wt_path.is_dir() and cmd in {"steer", "feedback"} and self.antigravity_available():
             handle = wt_mgr.create_worktree(tid, track)
             wt_path = handle.path
         if wt_path.is_dir():
@@ -875,8 +894,14 @@ class HostCoordinator:
                 f.write(f"[{env.timestamp_utc}] ({cmd}) {env.payload.summary}\n")
 
         session_id = await self.bus.client.hget("discord:task_sessions", tid)
+        is_initial_feedback = bool(extra.get("feedback_mode")) and not session_id
         if self.antigravity_available() and wt_path.is_dir():
             handle = wt_mgr.create_worktree(tid, track)
+            status_msg = (
+                "Reviewing your feedback to confirm understanding & propose a solution..."
+                if is_initial_feedback
+                else f"Resuming Antigravity with your feedback (`{cmd}`)..."
+            )
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
                 TaskEventEnvelope(
@@ -886,13 +911,15 @@ class HostCoordinator:
                     kind="status",
                     actor=EventActor(type="agent", id="coordinator:agy"),
                     payload=EventPayload(
-                        summary=f"Resuming Antigravity with your feedback (`{cmd}`)...",
+                        summary=status_msg,
                         workflow_status="in_progress",
                     ),
                 ),
             )
             pr_feedback = await self._fetch_pr_review_feedback(wt_path, tid)
             steer_prompt = f"{env.payload.summary}{pr_feedback}"
+            if is_initial_feedback:
+                steer_prompt = f"{steer_prompt}{FEEDBACK_CLARIFY_PROMPT_NOTE}"
             rc, output_text, new_sid = await self.run_antigravity_streaming(
                 steer_prompt,
                 handle,
@@ -902,7 +929,7 @@ class HostCoordinator:
             )
             test_proc = await asyncio.to_thread(self.run_repo_tests, repo_root, handle)
             passed = rc == 0 and (test_proc is None or test_proc.returncode == 0)
-            asked_q = passed and output_text.rstrip().endswith("?")
+            asked_q = passed and (is_initial_feedback or self._output_asks_question(output_text))
             kind = "question" if asked_q else ("verdict" if passed else "blocked")
             wf_status = "waiting_for_input" if asked_q else ("in_review" if passed else "blocked")
             summary_lines = [f"Follow-up (`{cmd}`) finished (exit `{rc}`)."]
@@ -936,7 +963,7 @@ class HostCoordinator:
                         workflow_status=wf_status,
                         conversation_id=new_sid or session_id,
                         pr_url=pr_info.get("url") if pr_info else None,
-                        question_text=output_text[:1500] if asked_q else None,
+                        question_text=output_text[:3000] if asked_q else None,
                     ),
                 ),
             )
