@@ -330,6 +330,8 @@ Antigravity includes four complementary native multi-agent primitives ([Subagent
 
 ### 2.7 Model Context Protocol (MCP Config & Lazy Loading) (`R2-F7`)
 
+In the runtime implementation, `orchestrator agent-mcp` (`src/orchestrator/agent_mcp.py`) provides workers (`claude -p --mcp-config .artifacts/mcp_config.json` and `agy`) with direct stdio MCP tools (`declare_hypothesis`, `ask_human`, `publish_proof`, `propose_verdict`) and the `orchestrator://learnings` resource backed by `.orchestrator/learnings.md`, replacing brittle stdout heuristics. Simultaneously, `orchestrator experiment` (`src/orchestrator/experiment.py`) orchestrates competing tracks (`track-a` Claude Code vs. `track-b` Antigravity) verified in `--network=none` containers and judged by a Blind Verifier.
+
 Antigravity discovers MCP configs at `~/.gemini/config/mcp_config.json` (exists locally, 0 bytes), `<workspace>/.agents/mcp_config.json`, and `<plugin-root>/mcp_config.json`, managed via `/mcp` or `agy mcp add|remove|list|enable|disable` ([MCP Docs](https://antigravity.google/docs/mcp/)). Note that `./scripts/mcp-tools.js` below (and `./scripts/*.sh` in Section 3.1) are illustrative runtime script paths, not files committed in this planning repository:
 
 ```json

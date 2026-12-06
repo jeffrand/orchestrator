@@ -111,42 +111,31 @@ Each project maps 1:1 from a Discord `GUILD_FORUM` (recommended) or text channel
 
 ## End-to-End Discord Demo Walkthrough
 
-Once `discord-bridge` is running, you can drive the entire lifecycle from Discord (desktop or mobile):
+Once `discord-bridge` is running, drive the entire lifecycle from Discord (desktop or mobile):
 
-1. **Create a new project** (in `#general`):
+1. **Create or link a project** (in `#general`):
    ```text
-   /project-add name: demo-api
+   /project-add name: demo-api [repo: owner/name]
    ```
-   - Auto-creates `#proj-demo-api` (`GUILD_FORUM` with `IC-4` tags) and initializes `~/teamwork_projects/demo-api` as a git repo (or pass `repo: /path/to/existing/repo`).
-   - Verify anytime with `/projects`.
+   - Creates `#proj-demo-api`, initializes `~/teamwork_projects/demo-api` (with `.gitignore` excluding `.artifacts/` and `.worktrees/`), and either clones the specified GitHub repo or creates a new private GitHub repo via `gh repo create`.
 
-2. **Start a task** (inside `#proj-demo-api`):
+2. **Start a single task or a 2-track A/B experiment** (inside `#proj-demo-api`):
    ```text
-   /task prompt: Build a /healthz endpoint with pytest unit tests
+   /task prompt: Build a /healthz endpoint with pytest tests [runner: auto|claude|agy] [mode: auto|single|experiment]
    ```
-   - Creates a dedicated thread `[task_YYYYMMDD_xxxxxx] ...`, provisions `.worktrees/<task_id>/track-main` on branch `swarm/<task_id>/track-main`, and runs `agy -p --mode auto --output-format stream-json`.
+   - Infers a semantic task title and `<slug>-<4hex>` ID, injects prior `.orchestrator/learnings.md`, and injects the Agent-to-Orchestrator stdio MCP server (`orchestrator agent-mcp`).
+   - In **`experiment`** mode, `plan_task_tracks()` launches **2 competing tracks in parallel** (`track-a` via Claude Code and `track-b` via Antigravity on ephemeral ports), verifies both via `run_container_verification()` (`--network=none` Docker or secret-scrubbed host), and runs `judge_competing_tracks()` (Blind Verifier) to **Ship** the winner, **Kill** the loser worktree/branch, and bank the lesson into `.orchestrator/learnings.md`.
 
-3. **Monitor progress & output** (inside the task thread):
-   - Watch the **single live-edited Status Embed card** (`🟡 In Progress` → `🧪 In Testing` → `👀 In Review` / `❓ Waiting for Input` → `🟢 Done`) with clean 1-line milestones, `pytest -q` results, Antigravity `conversation_id`, `.diff` + PNG screenshot attachments, and `@mention` notifications on completion or questions.
-   - Run `/dashboard` inside any project channel (or click the embed's **Project Dashboard** link) to open that project's dedicated Kanban, SVG Dependency DAG (`parent_task_id` / `depends_on` / subtasks), and Timeline at `<dashboard_url>/projects/<name>`.
-   - To inspect or resume the full `agy` session locally: `agy --resume <conversation_id>`.
+3. **Monitor live in Mission Control & Discord** (inside the task thread):
+   - Watch the **single live-edited Status Embed card** (`pending` → `in_progress` → `in_testing` → `in_review` / `waiting_for_input` → `done` / `killed`) with clickable Action Buttons (**`Approve & Merge`**, **`Steer / Revise`**, **`Kill Hypothesis`**), inline screenshots, and Draft PR link.
+   - Open **Mission Control** (`<dashboard_url>/projects/<name>`) or **Run Inspector** (`<dashboard_url>/tasks/<task_id>`) — updated in real time over **Redis Pub/Sub + SSE (`/api/events`)** with a left-to-right topological DAG, phase-grouped tool traces, inline screenshot viewer (`/api/artifacts/`), and the **Eval & Ship/Kill Gate** scorecard.
 
-4. **Answer LLM questions, steer, or abort** (inside the task thread):
-   ```text
-   /steer message: Use SQLite with WAL mode and add a /readyz check
-   ```
-   *(Or reply directly in the thread — the coordinator automatically resumes the Antigravity session with `--resume <conversation_id>` and re-runs `pytest`; use `/abort` to park worktrees to detached `HEAD`.)*
+4. **Interactive Q&A, PR Review Steering, or `#feedback` Meta-Loop**:
+   - **Direct questions:** When an agent calls MCP `ask_human` (or asks a clarifying question, including clarify-first turn 1 in `#feedback` with read-only `--allowedTools`), the question is posted directly with `@mention` — reply inline in the thread (no `/steer` needed) to resume via `--resume <session_id>`.
+   - **GitHub PR review & steering:** Leave inline comments on the Draft PR, then click **`Steer / Revise`** (Type 9 Modal) or type `/steer` — the coordinator fetches untrusted-framed PR comments (`<github_review_input>`) under a per-task `asyncio.Lock` and pushes fixes to the same PR.
 
-5. **Approve & push to GitHub** (inside the task thread):
-   ```text
-   /approve
-   ```
-   - Stages and commits changes (excluding `.artifacts/`), pushes `swarm/<task_id>/track-main` to `origin`, and opens a GitHub PR if `gh` is authenticated.
-
-6. **Self-improve & hot-reload `orchestrator`** (inside `#general`):
-   ```text
-   /reload
-   ```
-   - Merges the approved task into `main`, runs `pytest -q` (rolling back on failure), pushes `main`, and hot-reloads the live bot.
-
-7. **Quick reference**: Run `/help` in any channel.
+5. **Approve, Kill, Self-Improve & Observability**:
+   - **`Approve & Merge` button or `/approve`:** Marks the Draft PR ready and squash-merges (`gh pr merge`), moving the task to `done`.
+   - **`Kill Hypothesis` button or `/kill reason:<text>`:** Closes the Draft PR, deletes the worktree/branch, emits `killed`, and appends the post-mortem rule to `.orchestrator/learnings.md`.
+   - **`#errors` & `#feedback`:** Dead-thread `403`/`404` polling trips a 5-strike circuit breaker and alerts `#errors`; `/steer` or messages in `#feedback` run self-improvement tasks against `orchestrator` (followed by `/reload`).
+   - **Quick reference:** Run `/help` in any channel.

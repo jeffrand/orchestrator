@@ -107,31 +107,42 @@ sequenceDiagram
     actor Dev as Developer (Discord)
     participant DiscordAPI as Discord API v10
     participant Bridge as Discord Gateway Bridge
-    participant RedisBus as Redis Streams Bus
-    participant Coord as Swarm Coordinator
-    participant AgyCli as Antigravity (agy -p)
-    participant Sandbox as Isolated Container
-    participant GitHubMQ as GitHub Merge Queue
+    participant RedisBus as Redis Streams + Pub/Sub
+    participant Coord as Host Coordinator & Experiment Engine
+    participant Workers as Parallel Tracks (Claude Code & Antigravity + agent-mcp)
+    participant Verifier as Container Verifier & Blind Judge
+    participant UI as Mission Control (SSE + Web)
+    participant GitHub as GitHub Draft PR / Merge
 
-    Dev->>DiscordAPI: /task start "OAuth login + UI proof"
+    Dev->>DiscordAPI: /task prompt:"..." mode:experiment (or /steer in #feedback)
     DiscordAPI->>Bridge: INTERACTION_CREATE (WSS v10)
-    Bridge-->>DiscordAPI: Type 5 Deferred Ephemeral ACK (< 3s)
-    Bridge->>DiscordAPI: POST /channels/{forum}/threads (GUILD_FORUM)
-    Bridge->>DiscordAPI: PATCH @original with <#thread_id> link
-    Bridge->>RedisBus: XADD discord:inbound:task_20261205_a1b2c3
-    Coord->>RedisBus: XREADGROUP discord:inbound:task_20261205_a1b2c3 (bridge-workers) + XREAD swarm:stream:task_20261205_a1b2c3
-    Coord->>Coord: OpenSpec proposal + OpenAPI 3.1 + contracts.sha256
-    Coord->>AgyCli: agy -p --output-format stream-json (writes track-api)
-    AgyCli-->>Coord: NDJSON result + code edits in .worktrees/task_20261205_a1b2c3/track-api/
-    Coord->>Sandbox: Phase A (--network=none: pytest Red->Green + mutmut) + Phase B (internal_net --shm-size=1gb: Playwright)
-    Sandbox-->>Coord: Verdict PASS + /workspace/.artifacts/screenshots/step1.png (<= 20 MiB)
-    Coord->>RedisBus: XADD discord:outbound:task_20261205_a1b2c3 (kind: artifact)
-    Bridge->>DiscordAPI: POST multipart/form-data (files[0], attachment://step1.png)
-    Dev->>DiscordAPI: /approve (or reaction checkmark in thread)
-    DiscordAPI->>Bridge: INTERACTION_CREATE / MESSAGE_REACTION_ADD
-    Bridge->>RedisBus: XADD discord:inbound:task_20261205_a1b2c3 (kind: directive)
-    Coord->>GitHubMQ: Park worktrees, git rebase --update-refs, enqueue PR stack
-    GitHubMQ-->>Coord: merge_group checks PASS + PR stack merged
+    Bridge-->>DiscordAPI: Type 5 Deferred ACK (< 3s) + Create Semantic Thread
+    Bridge->>RedisBus: XADD discord:inbound:<slug>-<hex> + PUBLISH orchestrator:events
+    UI-->>Dev: SSE pushes new task to Left Rail & Topological DAG
+    Coord->>RedisBus: Acquire per-task Lock + Inject .orchestrator/learnings.md
+    par Competing Tracks (track-a & track-b)
+        Coord->>Workers: claude -p --mcp-config (track-a) & agy -p (track-b)
+        Workers->>RedisBus: MCP declare_hypothesis / ask_human / publish_proof
+    end
+    alt Agent calls ask_human or #feedback Turn 1
+        RedisBus-->>Bridge: kind=question -> @mention user inline in thread
+        Dev->>DiscordAPI: Inline thread reply (no /steer needed)
+        DiscordAPI->>Bridge: MESSAGE_CREATE -> Coordinator --resume session_id
+    end
+    Coord->>Verifier: run_container_verification (--network=none or secret-scrubbed host)
+    Verifier->>Verifier: judge_competing_tracks() Blind Scorecard -> SHIP A / KILL B
+    Verifier->>Coord: Teardown loser worktree + append lesson to .orchestrator/learnings.md
+    Coord->>GitHub: Ensure .gitignore + Push winner + gh pr create --draft
+    Coord->>RedisBus: XADD verdict (Eval Scorecard + Screenshots + Draft PR URL)
+    RedisBus-->>UI: SSE live-updates Trace, Visual Proof & Eval Gate
+    RedisBus-->>Bridge: Edit Status Embed + Action Buttons [Approve] [Steer] [Kill]
+    alt Human clicks [Steer / Revise] after PR comments
+        Dev->>DiscordAPI: Click Steer -> Type 9 Modal -> Pull <github_review_input>
+    else Human clicks [Kill Hypothesis]
+        Dev->>DiscordAPI: Click Kill -> Close PR + Remove worktree + Bank lesson
+    else Human clicks [Approve & Merge]
+        Dev->>DiscordAPI: Click Approve -> gh pr ready + gh pr merge --squash -> done
+    end
 ```
 
 ### 2.4 End-to-End Delivery, Routing & Failover Decision Flow (`flowchart`, `R4-F15`)
@@ -388,18 +399,16 @@ The table below consolidates critical failure modes, security boundaries, and de
 
 The core 4-plane system already provides terminal visualization (`swarm board`), Discord `GUILD_FORUM` status cards + screenshots, and Langfuse OTel trace waterfalls. The following two visual extensions are scoped as the next backlog items, plugging directly into the existing **`IC-1`** Redis Streams event bus without modifying worker, container, or Discord contracts:
 
-### 7.1 Workflow DAG / Kanban / Timeline Web UI
-- **Architecture**: A lightweight host-side **Web Dashboard Service** (`orchestrator dashboard`, `src/orchestrator/web_dashboard.py`) acting as a read-only Redis Streams consumer on `swarm:stream:<room_id>`, `discord:inbound:<task_id>`, and `discord:outbound:<task_id>` ([Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/)), serving both a global overview (`/`) and **per-project dashboards (`/projects/<name>` & `/api/projects/<name>/tasks`)** exposed over HTTPS via `cloudflared` (`ORCHESTRATOR_DASHBOARD_URL`).
-- **Three Synchronized Views**:
-  1. **Dependency DAG (SVG)**: Live node-edge SVG graph showing parent tasks (`parent_task_id`), dependent tasks (`depends_on` dashed edges), and active Antigravity subtasks/steps with status-colored nodes.
-  2. **Workflow Status Kanban Board**: Columns covering the full task & subtask lifecycle (`pending` → `in_progress` → `in_testing` → `re_integrating` → `in_review` → `waiting_for_input` → `done`, plus `blocked`).
-  3. **Execution Timeline**: Chronological swimlane view of `IC-1` events (with `<discord_user_input>` wrappers stripped for readability) and deep-links to [Langfuse OTel traces](https://langfuse.com/integrations/native/opentelemetry).
-- **Discord Snapshot Integration**: Expose a `/tasks/<task_id>/snapshot` route captured by containerized [Playwright](https://playwright.dev/docs/screenshots) or headless Chrome so `/status` in Discord can attach an up-to-date visual DAG/timeline image.
+### 7.1 Mission Control Dashboard, Topological DAG & SSE Stream (`web_dashboard.py`)
+- **Architecture**: Host-side **Mission Control Service** (`orchestrator dashboard`, `src/orchestrator/web_dashboard.py`) backed by pooled Redis connections, materialized `discord:task_meta:<tid>` hashes, and **Redis Pub/Sub (`orchestrator:events`) → Server-Sent Events (`/api/events`)** ([Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/)) for sub-second updates without full-page flicker. Exposed per project at `/`, `/projects/<name>`, and `/tasks/<task_id>` via `cloudflared` (`ORCHESTRATOR_DASHBOARD_URL`).
+- **Master-Detail & Three Views**:
+  1. **Mission Control Split View**: Compact left task rail (`Active`, `Needs Decision`, `Shipped / Killed`) paired with a right-hand **Dependency DAG** and tabbed inspector (`Live Trace` with phase-grouped reads + XSS-safe Markdown, `Visual Proof` serving `O_NOFOLLOW` screenshots via `/api/artifacts/<tid>/<file>`, and `Eval & Ship/Kill Gate` displaying Track A vs. Track B comparative scorecards).
+  2. **Left-to-Right Topological Dependency DAG (`SVG`)**: Topological depth layout for `parent_task_id`, `depends_on` edges, and active tracks (`in_progress` animated flow dashed edges), covering lifecycle stages `pending` → `in_progress` → `in_testing` → `re_integrating` → `in_review` → `waiting_for_input` → `done` / `killed` / `blocked`.
+  3. **Chronological Timeline & Run Inspector**: Full `IC-1` event stream plus `/tasks/<task_id>` filtering (`All Steps` / `Responses` / `Tools`), outcome hero (PR link, runner, cost, duration, inline screenshots), and deep-links to [Langfuse OTel traces](https://langfuse.com/integrations/native/opentelemetry).
+- **Agent-to-Orchestrator MCP & Experiment Engine (`agent_mcp.py`, `experiment.py`)**: Workers run either `agy` or **Claude Code** (`claude -p --output-format stream-json --mcp-config ...`) with stdio MCP tools (`declare_hypothesis`, `ask_human`, `publish_proof`, `propose_verdict`, `orchestrator://learnings`). In `experiment` mode, `plan_task_tracks()` spawns competing tracks (`track-a` vs. `track-b`), `run_container_verification()` verifies tests in `--network=none` containers (or secret-scrubbed host fallback), and `judge_competing_tracks()` executes a Blind Verifier to ship the winner, tear down the loser, and append lessons to `.orchestrator/learnings.md`.
 
 ### 7.2 Antigravity Sidecar Widget (MCP App)
-- **Architecture**: Package the visualizer as an **Antigravity MCP App** ([Antigravity MCP](https://antigravity.google/docs/mcp/), [`mcp-app-development`](/Users/jeff/.gemini/antigravity/builtin/skills/mcp-app-development/SKILL.md)) served from a `ui://swarm-monitor/app.html` resource (`text/html;profile=mcp-app`, bundled as a single-file HTML document via Vite + `vite-plugin-singlefile` within the Antigravity MCP App resource size limit).
-- **Side Pane & Sidebar Entrypoints**: Register `_meta["com.google.antigravity/ui"].entrypoints` with both `{"type": "aux_pane", "title": "Swarm Progress"}` (auto-opening/updating in the Antigravity side pane) and `{"type": "global", "title": "Swarm Board"}` (full-page left sidebar view).
-- **App-Only State & Controls**: Use `visibility: ["app"]` tools to poll `IC-1` Redis Stream snapshots, display live track progress and quota headroom inside the IDE sidecar, and let the operator trigger `/steer` or `/approve` actions directly alongside their active Antigravity conversation.
+- **Architecture**: Packaged as an **Antigravity MCP App** (`src/orchestrator/mcp_app.py`, [Antigravity MCP](https://antigravity.google/docs/mcp/), [`mcp-app-development`](/Users/jeff/.gemini/antigravity/builtin/skills/mcp-app-development/SKILL.md)) serving a dedicated 360px single-column card layout (`MCP_SIDECAR_HTML`) from `ui://swarm-monitor/app.html` (`text/html;profile=mcp-app`) wired to `app_get_swarm_state` and `window.parent.postMessage`.
 
 ---
 
