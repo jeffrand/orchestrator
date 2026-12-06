@@ -1117,7 +1117,10 @@ class DiscordGatewayClient:
                     mention = f"<@{owner_id}> " if should_ping else ""
                     mentions_cfg = {"parse": [], "users": [owner_id]} if should_ping else ALLOWED_MENTIONS_NONE
                     attached_names = ", ".join(f"`{Path(a).name}`" for a in env.payload.artifacts[:10])
-                    if env.kind == "verdict":
+                    if env.kind == "verdict" and wf_status in {"done", "re_integrating"}:
+                        summary_clean = self._sanitize_discord_text(env.payload.summary)
+                        artifact_msg = f"{mention}{clamp_text(summary_clean, 1700)}\n• Attached: {attached_names}"
+                    elif env.kind == "verdict":
                         pr_line = f"\n• **Review PR:** {pr_url}" if pr_url else ""
                         artifact_msg = (
                             f"{mention}**Ready for review (`{task_id}`)** — attached: {attached_names}{pr_line}\n"
@@ -1156,6 +1159,13 @@ class DiscordGatewayClient:
                         await self.rest.post_message(
                             thread_id,
                             q_msg,
+                            allowed_mentions={"parse": [], "users": [owner_id]},
+                        )
+                    elif env.kind == "verdict" and wf_status in {"done", "re_integrating"}:
+                        summary_clean = self._sanitize_discord_text(env.payload.summary)
+                        await self.rest.post_message(
+                            thread_id,
+                            f"<@{owner_id}> {clamp_text(summary_clean, 1800)}",
                             allowed_mentions={"parse": [], "users": [owner_id]},
                         )
                     else:
