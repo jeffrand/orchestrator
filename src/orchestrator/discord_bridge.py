@@ -764,6 +764,7 @@ class DiscordGatewayClient:
         current_summary: str,
         history: list[str],
         workflow_status: str | None = None,
+        pr_url: str | None = None,
     ) -> dict[str, Any]:
         status_key = workflow_status or (
             "waiting_for_input" if kind == "question"
@@ -799,14 +800,17 @@ class DiscordGatewayClient:
             else self.config.dashboard_url
         )
         cleaned_summary = self._sanitize_discord_text(current_summary)
+        fields = [
+            {"name": "Recent Progress", "value": clamp_text(recent, 1000), "inline": False},
+            {"name": "Project Dashboard", "value": dash_url, "inline": True},
+        ]
+        if pr_url:
+            fields.append({"name": "Review PR", "value": pr_url, "inline": True})
         return {
             "title": f"{badge_map.get(status_key, '🟡 In Progress')} — `{task_id}` ({track})",
             "description": clamp_text(self._clean_progress_line(cleaned_summary) if "\n" not in cleaned_summary else cleaned_summary, 1800),
             "color": color_map.get(status_key, 0x58A6FF),
-            "fields": [
-                {"name": "Recent Progress", "value": clamp_text(recent, 1000), "inline": False},
-                {"name": "Project Dashboard", "value": dash_url, "inline": True},
-            ],
+            "fields": fields,
         }
 
     def _resolve_task_repo(self, task_id: str) -> Path:
@@ -837,7 +841,16 @@ class DiscordGatewayClient:
 
             extra = env.payload.model_extra or {}
             wf_status = str(extra.get("workflow_status")) if extra.get("workflow_status") else None
-            embed = self._build_status_embed(task_id, env.track, env.kind, env.payload.summary, hist, workflow_status=wf_status)
+            pr_url = str(extra.get("pr_url")) if extra.get("pr_url") else None
+            embed = self._build_status_embed(
+                task_id,
+                env.track,
+                env.kind,
+                env.payload.summary,
+                hist,
+                workflow_status=wf_status,
+                pr_url=pr_url,
+            )
             status_msg_id = self.status_message_ids.get(task_id)
 
             if env.kind == "status" and not env.payload.artifacts:
@@ -872,11 +885,12 @@ class DiscordGatewayClient:
                     mentions_cfg = {"parse": [], "users": [owner_id]} if should_ping else ALLOWED_MENTIONS_NONE
                     attached_names = ", ".join(f"`{Path(a).name}`" for a in env.payload.artifacts[:10])
                     if env.kind == "verdict":
+                        pr_line = f"\n• **Review PR:** {pr_url}" if pr_url else ""
                         artifact_msg = (
-                            f"{mention}**Ready for review (`{task_id}`)** — attached: {attached_names}\n"
-                            "• Open the attached file(s) above to review directly in Discord\n"
-                            "• Reply in this thread (or `/steer`) to request changes\n"
-                            "• Run `/approve` when ready to commit & push"
+                            f"{mention}**Ready for review (`{task_id}`)** — attached: {attached_names}{pr_line}\n"
+                            "• Leave inline comments on the PR or open the attached file(s) above\n"
+                            "• Reply in this thread (or `/steer`) to pull PR comments & revise\n"
+                            "• Run `/approve` when ready to mark ready & merge"
                         )
                     elif env.kind == "question":
                         artifact_msg = (

@@ -9,6 +9,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.container import ContainerResult, ContainerRunner
@@ -184,6 +185,165 @@ class HostCoordinator:
                 artifacts.append(rel_art)
 
         return artifacts[:10]
+
+    async def _ensure_draft_pr(
+        self,
+        wt_mgr: WorktreeManager,
+        tid: str,
+        track: str,
+        title: str,
+        body: str,
+    ) -> dict[str, Any] | None:
+        """Commit WIP, push branch if origin exists, and open or reuse a Draft GitHub PR."""
+        gh_bin = shutil.which("gh")
+        if not gh_bin:
+            return None
+        wt_path = wt_mgr.worktree_path(tid, track)
+        if not wt_path.is_dir():
+            return None
+        try:
+            _, pushed = await asyncio.to_thread(
+                wt_mgr.commit_and_push, tid, track, f"wip({tid}): ready for review"
+            )
+        except Exception:
+            return None
+        if not pushed:
+            return None
+
+        branch = wt_mgr.branch_name(tid, track)
+        view_proc = await asyncio.to_thread(
+            subprocess.run,
+            [gh_bin, "pr", "view", branch, "--json", "url,number,isDraft,state"],
+            cwd=str(wt_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if view_proc.returncode == 0 and view_proc.stdout.strip():
+            try:
+                info = json.loads(view_proc.stdout)
+                if info.get("url"):
+                    await self.bus.client.hset("discord:task_prs", tid, json.dumps(info))
+                    return info
+            except json.JSONDecodeError:
+                pass
+
+        create_proc = await asyncio.to_thread(
+            subprocess.run,
+            [
+                gh_bin,
+                "pr",
+                "create",
+                "--draft",
+                "--head",
+                branch,
+                "--base",
+                "main",
+                "--title",
+                title[:72],
+                "--body",
+                body[:4000],
+            ],
+            cwd=str(wt_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if create_proc.returncode != 0:
+            return None
+
+        view_after = await asyncio.to_thread(
+            subprocess.run,
+            [gh_bin, "pr", "view", branch, "--json", "url,number,isDraft,state"],
+            cwd=str(wt_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if view_after.returncode == 0 and view_after.stdout.strip():
+            try:
+                info = json.loads(view_after.stdout)
+                if info.get("url"):
+                    await self.bus.client.hset("discord:task_prs", tid, json.dumps(info))
+                    return info
+            except json.JSONDecodeError:
+                pass
+        url = create_proc.stdout.strip().splitlines()[-1] if create_proc.stdout.strip() else ""
+        if url:
+            info = {"url": url, "isDraft": True}
+            await self.bus.client.hset("discord:task_prs", tid, json.dumps(info))
+            return info
+        return None
+
+    async def _fetch_pr_review_feedback(self, wt_path: Path, tid: str) -> str:
+        """Fetch latest PR review bodies and inline diff comments on demand for /steer."""
+        gh_bin = shutil.which("gh")
+        if not gh_bin:
+            return ""
+        raw_pr = await self.bus.client.hget("discord:task_prs", tid)
+        if not raw_pr:
+            return ""
+        try:
+            pr_info = json.loads(str(raw_pr))
+        except json.JSONDecodeError:
+            return ""
+        pr_num = pr_info.get("number")
+        if not pr_num:
+            return ""
+
+        lines: list[str] = []
+        reviews_proc = await asyncio.to_thread(
+            subprocess.run,
+            [gh_bin, "pr", "view", str(pr_num), "--json", "reviews,comments"],
+            cwd=str(wt_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if reviews_proc.returncode == 0 and reviews_proc.stdout.strip():
+            try:
+                data = json.loads(reviews_proc.stdout)
+                for rev in (data.get("reviews") or [])[-5:]:
+                    body = str(rev.get("body") or "").strip()
+                    state = str(rev.get("state") or "")
+                    author = (rev.get("author") or {}).get("login") or "reviewer"
+                    if body:
+                        lines.append(f"- Review ({state}) by {author}: {body[:300]}")
+                for cmt in (data.get("comments") or [])[-5:]:
+                    body = str(cmt.get("body") or "").strip()
+                    author = (cmt.get("author") or {}).get("login") or "reviewer"
+                    if body:
+                        lines.append(f"- Comment by {author}: {body[:300]}")
+            except json.JSONDecodeError:
+                pass
+
+        inline_proc = await asyncio.to_thread(
+            subprocess.run,
+            [gh_bin, "api", f"repos/{{owner}}/{{repo}}/pulls/{pr_num}/comments"],
+            cwd=str(wt_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if inline_proc.returncode == 0 and inline_proc.stdout.strip():
+            try:
+                inline = json.loads(inline_proc.stdout)
+                for item in (inline if isinstance(inline, list) else [])[-10:]:
+                    path = item.get("path") or ""
+                    line_no = item.get("line") or item.get("original_line") or "?"
+                    body = str(item.get("body") or "").strip()
+                    if body:
+                        lines.append(f"- `{path}:{line_no}`: {body[:300]}")
+            except json.JSONDecodeError:
+                pass
+
+        if not lines:
+            return ""
+        return (
+            f"\n\n<github_review_input pr=\"#{pr_num}\">\n"
+            + "\n".join(lines)[:1800]
+            + "\n</github_review_input>"
+        )
 
     @staticmethod
     def capture_chrome_screenshot(url: str, output_png: Path) -> bool:
@@ -456,6 +616,7 @@ class HostCoordinator:
 
             passed = rc == 0 and (test_proc is None or test_proc.returncode == 0)
             asked_question = passed and output_text.rstrip().endswith("?")
+            pr_info: dict[str, Any] | None = None
             if asked_question:
                 kind = "question"
                 wf_status = "waiting_for_input"
@@ -463,6 +624,15 @@ class HostCoordinator:
             elif passed:
                 kind = "verdict"
                 wf_status = "in_review"
+                pr_info = await self._ensure_draft_pr(
+                    wt_mgr,
+                    tid,
+                    track,
+                    title=f"[{tid}] {str(env.payload.summary).splitlines()[0][:55]}",
+                    body=output_text[:3000] or f"Draft PR for `{tid}`.",
+                )
+                if pr_info and pr_info.get("url"):
+                    parts.append(f"PR (Draft): {pr_info['url']}")
             else:
                 kind = "blocked"
                 wf_status = "blocked"
@@ -481,6 +651,7 @@ class HostCoordinator:
                         artifacts=artifacts,
                         workflow_status=wf_status,
                         conversation_id=conversation_id or None,
+                        pr_url=pr_info.get("url") if pr_info else None,
                     ),
                 ),
             )
@@ -554,28 +725,68 @@ class HostCoordinator:
             pr_note = ""
             gh_bin = shutil.which("gh")
             if pushed and gh_bin:
-                pr_proc = await asyncio.to_thread(
+                view_proc = await asyncio.to_thread(
                     subprocess.run,
-                    [
-                        gh_bin,
-                        "pr",
-                        "create",
-                        "--head",
-                        branch,
-                        "--base",
-                        "main",
-                        "--title",
-                        f"[{tid}] Automated PR",
-                        "--body",
-                        f"Approved via Discord for `{tid}`.",
-                    ],
+                    [gh_bin, "pr", "view", branch, "--json", "url,isDraft,state"],
                     cwd=str(wt_path),
                     capture_output=True,
                     text=True,
                     check=False,
                 )
-                if pr_proc.returncode == 0 and pr_proc.stdout.strip():
-                    pr_note = f"\nPR: {pr_proc.stdout.strip()}"
+                pr_url = ""
+                is_draft = False
+                if view_proc.returncode == 0 and view_proc.stdout.strip():
+                    try:
+                        info = json.loads(view_proc.stdout)
+                        pr_url = str(info.get("url") or "")
+                        is_draft = bool(info.get("isDraft"))
+                    except json.JSONDecodeError:
+                        pass
+                if not pr_url:
+                    pr_proc = await asyncio.to_thread(
+                        subprocess.run,
+                        [
+                            gh_bin,
+                            "pr",
+                            "create",
+                            "--head",
+                            branch,
+                            "--base",
+                            "main",
+                            "--title",
+                            f"[{tid}] Automated PR",
+                            "--body",
+                            f"Approved via Discord for `{tid}`.",
+                        ],
+                        cwd=str(wt_path),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if pr_proc.returncode == 0 and pr_proc.stdout.strip():
+                        pr_url = pr_proc.stdout.strip().splitlines()[-1]
+                if pr_url:
+                    if is_draft:
+                        await asyncio.to_thread(
+                            subprocess.run,
+                            [gh_bin, "pr", "ready", branch],
+                            cwd=str(wt_path),
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                    merge_proc = await asyncio.to_thread(
+                        subprocess.run,
+                        [gh_bin, "pr", "merge", branch, "--squash", "--delete-branch"],
+                        cwd=str(wt_path),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if merge_proc.returncode == 0:
+                        pr_note = f"\nPR merged: {pr_url}"
+                    else:
+                        pr_note = f"\nPR ready: {pr_url} (auto-merge skipped: {(merge_proc.stderr or merge_proc.stdout).strip()[:160]})"
             elif pushed:
                 pr_note = f"\nBranch pushed: `{branch}` (install/auth `gh` for auto-PR creation)"
 
@@ -621,8 +832,10 @@ class HostCoordinator:
                     ),
                 ),
             )
+            pr_feedback = await self._fetch_pr_review_feedback(wt_path, tid)
+            steer_prompt = f"{env.payload.summary}{pr_feedback}"
             rc, output_text, new_sid = await self.run_antigravity_streaming(
-                env.payload.summary,
+                steer_prompt,
                 handle,
                 tid,
                 track,
@@ -638,6 +851,17 @@ class HostCoordinator:
                 summary_lines.append(f"Summary:\n```text\n{output_text[:900]}\n```")
             if test_proc is not None:
                 summary_lines.append(f"Tests (`pytest -q`): exit `{test_proc.returncode}`")
+            pr_info = None
+            if passed and not asked_q:
+                pr_info = await self._ensure_draft_pr(
+                    wt_mgr,
+                    tid,
+                    track,
+                    title=f"[{tid}] Follow-up updates",
+                    body=output_text[:3000] or f"Updated Draft PR for `{tid}`.",
+                )
+                if pr_info and pr_info.get("url"):
+                    summary_lines.append(f"PR (Draft): {pr_info['url']}")
             artifacts = await self._collect_review_artifacts(handle, tid, track)
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
@@ -652,6 +876,7 @@ class HostCoordinator:
                         artifacts=artifacts,
                         workflow_status=wf_status,
                         conversation_id=new_sid or session_id,
+                        pr_url=pr_info.get("url") if pr_info else None,
                     ),
                 ),
             )

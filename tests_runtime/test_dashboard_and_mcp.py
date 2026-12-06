@@ -148,3 +148,25 @@ def test_discord_sanitize_strips_tokens_and_file_urls() -> None:
     assert "file://" not in cleaned
     assert "`SPEC.md`" in cleaned
     assert "`notes.txt`" in cleaned
+
+
+def test_status_embed_includes_review_pr_field(tmp_path: Path) -> None:
+    from orchestrator.config import OrchestratorConfig
+    from orchestrator.discord_bridge import DiscordGatewayClient, DiscordRestClient
+    from orchestrator.ic1 import RedisEventBus
+
+    cfg = OrchestratorConfig(repo_root=tmp_path, dashboard_url="https://dash.example.test")
+    bus = RedisEventBus("redis://127.0.0.1:6379/0")
+    rest = DiscordRestClient("tok", "app", tmp_path)
+    gw = DiscordGatewayClient(cfg, bus, rest)
+    embed = gw._build_status_embed(
+        "task_20261206_aa11bb",
+        "track-main",
+        "verdict",
+        "Ready for review",
+        ["Draft PR opened"],
+        workflow_status="in_review",
+        pr_url="https://github.com/jeffrand/orchestrator/pull/42",
+    )
+    field_map = {f["name"]: f["value"] for f in embed["fields"]}
+    assert field_map["Review PR"] == "https://github.com/jeffrand/orchestrator/pull/42"
