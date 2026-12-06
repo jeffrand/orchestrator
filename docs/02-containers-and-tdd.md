@@ -1,6 +1,10 @@
 # Container Isolation, Reproducible Environments, TDD & Visual Verification (`M2`)
 
-This document specifies the **Isolation & Verification Plane** (`R1-F9`, `R1-F10`, `R1-F11`, `R1-F12`, `R4-F15`, `R4-F17`) for the Dev AI System Plan. It defines how host-side orchestration (`agent-swarm`, Google Antigravity, Git worktrees, and the Discord Gateway bridge) cleanly delegates untrusted code execution, builds, test-driven development, mutation testing, and headless visual proof generation into hardened, reproducible per-task containers and micro-VMs.
+**Bottom line:** Untrusted AI code, builds, mutation suites, and Playwright captures never run on the host—all execution is isolated inside `--network=none` / Squid-allowlisted containers and micro-VMs (`R1-F9`–`R1-F12`, `R4-F15`, `R4-F17`), while orchestration stays on the Seatbelt-free host.
+
+**Key tradeoffs & invariants:**
+- **Two-phase network isolation:** Dependencies resolve through a Squid egress allowlist, then tests and headless browsers run with `--network=none`—preventing data exfiltration at the cost of explicit allowlist maintenance.
+- **Zero host socket / zero Redis credentials in containers:** `/var/run/docker.sock` and `REDIS_URL` stay host-only; the Coordinator translates container exit codes and `/workspace/.artifacts/` into `IC-1` events.
 
 ---
 

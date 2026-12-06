@@ -1,6 +1,10 @@
 # Discord Control & Communication Plane (`M4`)
 
-This document specifies the **Discord Control & Communication Plane** (`R3-F1` through `R3-F14`, `R4-F16`, `R4-F17`) for the Dev AI System Plan. It defines an outbound **Discord Gateway v10** bridge that connects human operators in Discord to the local/host Coordinator, `agent-swarm` (`swarm`) Redis Streams (`discord:inbound:<task_id>` and `discord:outbound:<task_id>`), the **Google Antigravity** harness, and isolated task containers (`/workspace/.artifacts/screenshots/`) ([`PROJECT.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md), [`SCOPE.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/sub_orch_m4/SCOPE.md)).
+**Bottom line:** Remote human control runs over an outbound **Discord Gateway v10** WebSocket bridge (`R3-F1`–`R3-F14`, `R4-F16`, `R4-F17`), connecting per-project `GUILD_FORUM` / text channels to Redis Streams (`discord:inbound:<task_id>`, `discord:outbound:<task_id>`), Antigravity `--resume` Q&A, and `/workspace/.artifacts/screenshots/` (`<= 20 MiB`) ([`PROJECT.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md), [`SCOPE.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/sub_orch_m4/SCOPE.md)).
+
+**Key tradeoffs & invariants:**
+- **Outbound WSS Gateway v10 over HTTP webhooks:** Receives thread replies (`MESSAGE_CREATE`) and reactions (`MESSAGE_REACTION_ADD`) behind NAT without public ingress.
+- **Live-edited Status Embed + `>= 1500ms` coalescer:** Prevents Discord rate-limit bans while keeping each task thread scannable with workflow status, `.diff` / PNG attachments, and `@mention` pings on `question` / `verdict` / `blocked`.
 
 | Requirement ID | Feature Scope | Section |
 |---|---|---|

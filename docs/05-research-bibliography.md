@@ -1,8 +1,6 @@
 # 05 — Consolidated Research Bibliography & Claim Traceability (`R4`)
 
-This document consolidates every verified research source backing the Dev AI System Technical Plan across Requirements **R1** (Development Workflows, Containers, TDD & Visual Proof), **R2** (Google Antigravity Harness, Multi-Model Orchestration & Observability), **R3** (Discord Gateway v10 Control & Screenshot Plane), and **R4** (Mermaid v12 Execution Diagrams & E2E Rubric Verification), as well as Cross-Plane Interface Contracts **IC-1** through **IC-5**.
-
-All **163 external URLs** listed below were live-verified (`HTTP 200`), and all **24 local filesystem paths** were verified present on disk (`exists=True`).
+**Bottom line:** Every architectural claim across **R1–R4** and **IC-1–IC-5** maps to **163 live-verified (`HTTP 200`) external citations** and **24 on-disk local filesystem paths** (`exists=True`).
 
 ---
 

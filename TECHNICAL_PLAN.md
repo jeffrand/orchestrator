@@ -2,9 +2,14 @@
 
 ## 1. Executive Summary & Four-Plane Architecture
 
-This Master Technical Plan synthesizes the end-to-end engineering architecture for an AI-assisted software delivery system combining **Discord Gateway v10** ([Discord Gateway](https://discord.com/developers/docs/events/gateway)) for remote human direction and visual proof delivery, **Google Antigravity** ([Antigravity Models](https://antigravity.google/docs/models/)) + **`agent-swarm`** ([Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/)) + a **Sidecar LLM Gateway** ([LiteLLM Router](https://docs.litellm.ai/docs/router/api_reference/configuration)) for multi-model/multi-provider execution, **rapid inner-loop tooling + Spec-Driven Development (SDD) + Git worktree sharding + stacked PRs** ([`git-worktree(1)`](https://git-scm.com/docs/git-worktree)), and **isolated containers/micro-VMs + enforced Red-Green-Refactor TDD + mutation/visual gates** ([Docker Engine Security](https://docs.docker.com/engine/security/)).
+**Bottom line:** Untrusted AI execution, multi-model routing, spec-driven delivery, and Discord remote control are isolated into four decoupled planes bound by five strict contracts (**`IC-1`**–**`IC-5`**). Host orchestration runs outside macOS Seatbelt ([`git-worktree(1)`](https://git-scm.com/docs/git-worktree), [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/), [Discord Gateway](https://discord.com/developers/docs/events/gateway), [Antigravity Models](https://antigravity.google/docs/models/), [LiteLLM Router](https://docs.litellm.ai/docs/router/api_reference/configuration)), while all untrusted builds, TDD, and Playwright captures run inside hardened `--network=none` / Squid-proxied containers ([Docker Engine Security](https://docs.docker.com/engine/security/)).
 
-The system is partitioned into four decoupled planes that communicate exclusively through five explicit contracts (**`IC-1`** through **`IC-5`**):
+**Key architectural tradeoffs & risks:**
+- **Host-only control plane (`IC-2`, `IC-3`):** Required because `swarm spawn` aborts inside macOS Seatbelt (exit `4`). *Risk:* host bugs affect the coordinator; *mitigation:* zero untrusted code/tests run on the bare host.
+- **Outbound WSS Gateway v10 over HTTP Interactions (`IC-4`):** Enables thread-reply steering and reaction acks behind NAT without public ingress. *Risk:* single-process WSS drop; *mitigation:* `Resume` + `>= 1500ms` coalescer + Redis Streams durability (`IC-1`).
+- **Two-phase container network isolation (`IC-2`):** Dependency install runs via Squid allowlist, then tests/Playwright run with `--network=none`. *Risk:* slower cold builds; *mitigation:* cached base images and BuildKit secrets.
+
+The four planes communicate exclusively through **`IC-1`** through **`IC-5`**:
 
 | Plane | Core Responsibilities | Primary Module |
 |---|---|---|

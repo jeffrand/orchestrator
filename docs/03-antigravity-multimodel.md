@@ -1,6 +1,10 @@
 # Antigravity Harness, Multi-Model Orchestration & Observability (`M3`)
 
-This document specifies the **Harness & Multi-Model Orchestration Plane** (`R2-F1` through `R2-F14`, `R4-F15`, `R4-F16`) for the Dev AI System Plan. It defines how **Google Antigravity** serves as the developer-facing harness, interactive reviewer, and compliant native execution engine alongside **`agent-swarm` (`swarm`) + `swarm-headroom`** for multi-vendor CLI orchestration over Redis Streams, a **Sidecar LLM Gateway** (**LiteLLM Proxy** / **Bifrost** + **OpenRouter**) for OpenAI-compatible provider routing and fallback, and **OpenTelemetry + Langfuse** for unified 4-plane tracing.
+**Bottom line:** **Google Antigravity** (`agy -p` / `agy acp` / Python SDK) serves as the primary developer harness and interactive reviewer, paired with **`agent-swarm` + `swarm-headroom`** for multi-vendor CLI routing, a **Sidecar LLM Gateway** (**LiteLLM** / **Bifrost** + **OpenRouter**) for OpenAI-compatible fallback, and **OpenTelemetry + Langfuse** for 4-plane tracing (`R2-F1`–`R2-F14`, `R4-F15`, `R4-F16`).
+
+**Key tradeoffs & invariants:**
+- **Strict ToS Section 6 & Seatbelt separation (`IC-3`):** Native Antigravity runs unmodified via `agy -p` / `agy acp`; third-party seats (`claude`, `codex`, `omp`) route through `swarm-headroom` without spoofing native quotas.
+- **Zero-token headroom probing + cold-cache rotation:** `swarm-headroom` scores seat capacity before spawning, trading ~1s probe overhead to avoid mid-task rate-limit stalls.
 
 | Requirement ID | Feature Scope | Section |
 |---|---|---|

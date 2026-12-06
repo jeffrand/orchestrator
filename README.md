@@ -1,6 +1,11 @@
 # Dev AI System Technical Plan
 
-A complete, research-grounded architecture and execution blueprint for a multi-model AI software engineering platform powered by **Google Antigravity**, **`agent-swarm` (Redis Streams)**, **isolated containers and micro-VMs**, **Git worktree sharding + stacked PRs**, **enforced TDD + mutation/visual gates**, and **Discord Gateway v10** remote control and screenshot delivery.
+**Bottom line:** One Discord control plane drives multi-model **Google Antigravity** (`agy`) and **`agent-swarm` (Redis Streams)** workers across isolated containers, Git worktrees, and stacked PRs—with live per-project web dashboards (`/projects/<name>`), SVG task-dependency DAGs, and interactive `@mention` Q&A thread resume.
+
+**Core architectural bets & tradeoffs:**
+- **Outbound Discord Gateway v10 over HTTP webhooks:** Receives thread replies (`MESSAGE_CREATE`) and reactions natively behind NAT without exposing public webhook endpoints.
+- **Seatbelt-free host control plane + `--network=none` sandboxes:** Keeps Git/Redis/Discord credentials off untrusted containers while avoiding macOS Seatbelt `sandbox_check` exit `4`.
+- **Single live-edited Status Embed + Web Dashboard:** Replaces noisy log walls with an 8-stage workflow Kanban (`pending` → `in_progress` → `in_testing` → `re_integrating` → `in_review` / `waiting_for_input` → `done` / `blocked`), `.diff` + PNG artifacts, and direct `agy --resume` links.
 
 ---
 

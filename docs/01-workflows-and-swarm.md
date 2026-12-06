@@ -7,7 +7,13 @@
 
 ## 1. Executive Overview & Cross-Plane Alignment (`IC-1`..`IC-4`)
 
-The **Workflow, Spec & Delivery Plane** turns human directions from Discord into verified, multi-stage Pull Requests through four deterministic phases: **(1) sub-2-second prototype & inner-loop iteration (`R1-F1`, `R1-F2`)**, **(2) gated Spec-Driven Development & executable contracts (`R1-F3`, `R1-F4`)**, **(3) parallel file-disjoint Swarm execution over Redis Streams (`R1-F5`, `R1-F6`)**, and **(4) single-worktree stacked-PR restacking & stack-aware Merge Queue delivery (`R1-F7`, `R1-F8`)**. Every phase obeys the four cross-plane interface contracts defined in the system architecture specification `[L1]`:
+**Bottom line:** Discord directions become verified, stacked GitHub PRs through four deterministic gates—`<2s` prototype inner loops (`R1-F1`, `R1-F2`), executable OpenSpec/OpenAPI contracts (`R1-F3`, `R1-F4`), file-disjoint Redis Streams swarm tracks (`R1-F5`, `R1-F6`), and parked-worktree `--update-refs` restacking into Merge Queue (`R1-F7`, `R1-F8`).
+
+**Key tradeoffs & invariants (`[L1]`):**
+- **Contract-first before coding:** `swarm spawn` is blocked until OpenSpec + schema hashes (`contracts.sha256`) and human `/approve` land, trading upfront spec latency for zero cross-track merge drift.
+- **Park worktrees before restacking:** Linked worktrees lock `git rebase --update-refs`; detaching active worktrees before restacking prevents rebase failures on parallel tracks.
+
+Every phase enforces the four cross-plane contracts:
 
 | Contract | Scope | Hard Invariants Enforced by M1 |
 |---|---|---|
