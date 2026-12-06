@@ -773,21 +773,25 @@ class DiscordGatewayClient:
             await self.rest.edit_original_interaction(interaction_token, summary)
             return None
 
-        project, resolved_repo = self._resolve_task_project_and_repo(task_id, channel_id)
-        await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=(cmd_name == "task"))
-
         prompt_text = str(options.get("prompt") or options.get("message") or cmd_name)
         if not task_id:
             if channel_id in self.tracked_threads:
                 task_id = self.tracked_threads[channel_id]
-            elif cmd_name == "task":
+            elif cmd_name in {"task", "steer"}:
                 task_id = generate_task_id(prompt=prompt_text)
             else:
                 task_id = generate_task_id()
+
+        project, resolved_repo = self._resolve_task_project_and_repo(task_id, channel_id)
+        await self.rest.ack_interaction(
+            interaction_id,
+            interaction_token,
+            ephemeral=(cmd_name in {"task", "steer"} and task_id not in self.task_threads),
+        )
         wrapped = wrap_untrusted_input(prompt_text, user_id=user_id)
 
         thread_link = ""
-        if cmd_name == "task" and task_id not in self.task_threads:
+        if cmd_name in {"task", "steer"} and task_id not in self.task_threads:
             _, inferred_title = infer_task_name(prompt_text)
             self.task_titles[task_id] = inferred_title
             await self.bus.client.hset("discord:task_titles", task_id, inferred_title)
@@ -807,7 +811,7 @@ class DiscordGatewayClient:
                 await self.bus.client.hset("discord:threads", task_id, tid_str)
                 thread_link = f" -> <#{tid_str}>"
 
-        if cmd_name == "task" and user_id != "unknown":
+        if cmd_name in {"task", "steer"} and user_id != "unknown" and task_id not in self.task_owners:
             self.task_owners[task_id] = user_id
             await self.bus.client.hset("discord:task_owners", task_id, user_id)
 
@@ -1008,9 +1012,13 @@ class DiscordGatewayClient:
                             "• Run `/approve` when ready to mark ready & merge"
                         )
                     elif env.kind == "question":
+                        q_raw = str(extra.get("question_text") or "").strip()
+                        q_clean = self._sanitize_discord_text(q_raw) if q_raw else ""
+                        q_block = f"\n\n{clamp_text(q_clean, 1400)}\n" if q_clean else ""
                         artifact_msg = (
-                            f"{mention}**Waiting for your input (`{task_id}`)** — attached: {attached_names}\n"
-                            "• Reply in this thread or run `/steer` to answer"
+                            f"{mention}**Question for you (`{task_id}`):**{q_block}\n"
+                            f"• Attached: {attached_names}\n"
+                            "• **Just reply directly in this thread** to answer (no `/steer` needed)"
                         )
                     else:
                         artifact_msg = f"{mention}**Artifacts for `{task_id}`** ({attached_names})"
@@ -1023,18 +1031,30 @@ class DiscordGatewayClient:
                         allowed_mentions=mentions_cfg,
                     )
                 elif should_ping:
-                    label = (
-                        "is waiting for your answer (reply in thread or use `/steer`)"
-                        if env.kind == "question"
-                        else "completed — ready for review (`/approve`)"
-                        if env.kind == "verdict"
-                        else "needs attention"
-                    )
-                    await self.rest.post_message(
-                        thread_id,
-                        f"<@{owner_id}> Task `{task_id}` {label}.",
-                        allowed_mentions={"parse": [], "users": [owner_id]},
-                    )
+                    if env.kind == "question":
+                        q_raw = str(extra.get("question_text") or "").strip()
+                        q_clean = self._sanitize_discord_text(q_raw) if q_raw else ""
+                        q_block = f"\n\n{clamp_text(q_clean, 1500)}\n" if q_clean else " "
+                        q_msg = (
+                            f"<@{owner_id}> **Question for you (`{task_id}`):**{q_block}\n"
+                            "*(Just reply directly in this thread to answer — no `/steer` needed.)*"
+                        )
+                        await self.rest.post_message(
+                            thread_id,
+                            q_msg,
+                            allowed_mentions={"parse": [], "users": [owner_id]},
+                        )
+                    else:
+                        label = (
+                            "completed — ready for review (`/approve`)"
+                            if env.kind == "verdict"
+                            else "needs attention"
+                        )
+                        await self.rest.post_message(
+                            thread_id,
+                            f"<@{owner_id}> Task `{task_id}` {label}.",
+                            allowed_mentions={"parse": [], "users": [owner_id]},
+                        )
 
             await self.bus.ack(stream, "discord-bridge", msg_id)
             posted += 1

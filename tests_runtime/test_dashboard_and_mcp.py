@@ -237,6 +237,54 @@ def test_resolve_task_project_and_repo_from_thread_id(tmp_path: Path) -> None:
     assert repo == other_repo.resolve()
 
 
+def test_question_outbound_posts_direct_question_text(redis_url: str, tmp_path: Path) -> None:
+    import asyncio
+    from orchestrator.config import OrchestratorConfig
+    from orchestrator.discord_bridge import DiscordGatewayClient
+    from orchestrator.ic1 import EventActor, EventPayload, RedisEventBus, TaskEventEnvelope
+
+    class FakeRest:
+        def __init__(self) -> None:
+            self.posted: list[tuple[str, str]] = []
+
+        async def post_message(self, channel_id: str, content: str, **_kwargs: object) -> dict[str, str]:
+            self.posted.append((channel_id, content))
+            return {"id": "msg-1"}
+
+        async def edit_message(self, *_args: object, **_kwargs: object) -> dict[str, str]:
+            return {"id": "msg-1"}
+
+    async def _run() -> list[tuple[str, str]]:
+        bus = RedisEventBus(redis_url)
+        await bus.ensure_group(bus.discord_outbound_stream("q-test-1234"), "discord-bridge")
+        rest = FakeRest()
+        gw = DiscordGatewayClient(OrchestratorConfig(repo_root=tmp_path), bus, rest)  # type: ignore[arg-type]
+        gw.task_threads["q-test-1234"] = "thread-q"
+        gw.task_owners["q-test-1234"] = "12345"
+        await bus.publish(
+            bus.discord_outbound_stream("q-test-1234"),
+            TaskEventEnvelope(
+                task_id="q-test-1234",
+                track="track-main",
+                source="antigravity",
+                kind="question",
+                actor=EventActor(type="agent", id="coordinator:agy"),
+                payload=EventPayload(
+                    summary="Runner exited 0",
+                    question_text="Should we use SQLite or Postgres?",
+                    workflow_status="waiting_for_input",
+                ),
+            ),
+        )
+        await gw.pump_outbound_once("q-test-1234")
+        await bus.close()
+        return rest.posted
+
+    posted = asyncio.run(_run())
+    assert any("Should we use SQLite or Postgres?" in msg for _, msg in posted)
+    assert any("reply directly in this thread" in msg.lower() for _, msg in posted)
+
+
 def test_setup_project_repo_connects_local_and_origin(tmp_path: Path) -> None:
     from orchestrator.discord_bridge import DiscordGatewayClient
 

@@ -122,12 +122,8 @@ class HostCoordinator:
         return "\n".join(lines)
 
     async def _collect_review_artifacts(self, handle: Any, tid: str, track: str) -> list[str]:
-        """Collect screenshots, git diff, and created/modified deliverable files (e.g. SPEC.md) for Discord review."""
+        """Collect task screenshots, git diff, and created/modified deliverable files for Discord review."""
         artifacts = list(self.containers.collect_screenshots(handle))
-        if not artifacts:
-            fallback_png = handle.path / ".artifacts" / "screenshots" / "dashboard_status.png"
-            if await asyncio.to_thread(self.capture_chrome_screenshot, "http://127.0.0.1:8765", fallback_png):
-                artifacts = list(self.containers.collect_screenshots(handle))
 
         full_diff = await asyncio.to_thread(
             subprocess.run,
@@ -711,6 +707,7 @@ class HostCoordinator:
                         workflow_status=wf_status,
                         conversation_id=conversation_id or None,
                         pr_url=pr_info.get("url") if pr_info else None,
+                        question_text=output_text[:1500] if asked_question else None,
                     ),
                 ),
             )
@@ -866,8 +863,11 @@ class HostCoordinator:
             )
             return
 
-        # steer / thread_reply -> log and resume Antigravity session if available
+        # steer / thread_reply -> log and resume Antigravity session if available (or create worktree if started from #feedback)
         wt_path = wt_mgr.worktree_path(tid, track)
+        if not wt_path.is_dir() and cmd == "steer" and self.antigravity_available():
+            handle = wt_mgr.create_worktree(tid, track)
+            wt_path = handle.path
         if wt_path.is_dir():
             log_file = wt_path / ".artifacts" / "reports" / "directives.log"
             log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -936,6 +936,7 @@ class HostCoordinator:
                         workflow_status=wf_status,
                         conversation_id=new_sid or session_id,
                         pr_url=pr_info.get("url") if pr_info else None,
+                        question_text=output_text[:1500] if asked_q else None,
                     ),
                 ),
             )
