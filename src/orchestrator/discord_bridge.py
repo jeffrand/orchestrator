@@ -30,6 +30,7 @@ from orchestrator.ic1 import (
     infer_task_name,
     open_artifact_nofollow,
 )
+from orchestrator.preview import PREVIEWS_REDIS_KEY, PreviewManager
 from orchestrator.projects import ProjectConfig, ProjectRegistry
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
@@ -143,6 +144,29 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
     {
         "name": "dashboard",
         "description": "Get the live public Workflow Dashboard URL",
+    },
+    {
+        "name": "preview",
+        "description": "Start, check, or stop a live prototype preview URL",
+        "options": [
+            {
+                "name": "target",
+                "description": "Project name or task_id (defaults to current #proj-<name> or thread)",
+                "type": 3,
+                "required": False,
+            },
+            {
+                "name": "action",
+                "description": "Preview action (default: start)",
+                "type": 3,
+                "required": False,
+                "choices": [
+                    {"name": "Start", "value": "start"},
+                    {"name": "Status", "value": "status"},
+                    {"name": "Stop", "value": "stop"},
+                ],
+            },
+        ],
     },
     {
         "name": "reload",
@@ -336,12 +360,26 @@ class DiscordRestClient:
             json=payload,
         )
 
-    async def edit_original_interaction(self, interaction_token: str, content: str) -> dict[str, Any]:
+    async def edit_original_interaction(
+        self,
+        interaction_token: str,
+        content: str,
+        embeds: list[dict[str, Any]] | None = None,
+        components: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "content": clamp_text(content),
+            "allowed_mentions": ALLOWED_MENTIONS_NONE,
+        }
+        if embeds is not None:
+            payload["embeds"] = embeds
+        if components is not None:
+            payload["components"] = components
         return await self._request(
             "PATCH",
             f"/webhooks/{self.application_id}/{interaction_token}/messages/@original",
             bucket_key="interaction_followup",
-            json={"content": clamp_text(content), "allowed_mentions": ALLOWED_MENTIONS_NONE},
+            json=payload,
         )
 
     async def get_current_user(self) -> dict[str, Any]:
@@ -860,6 +898,7 @@ class DiscordGatewayClient:
                 "- `/approve [task_id]` — Commit & push the task branch (and open PR if `gh` is configured)\n"
                 "- `/abort [task_id]` — Park task worktrees to detached `HEAD`\n"
                 "- `/dashboard` — Get the live public Workflow Dashboard URL\n"
+                "- `/preview [target] [action]` — Start, check, or stop a live prototype preview URL\n"
                 "- `/reload [task_id]` — Merge task into `main`, run `pytest`, and hot-reload the bot\n\n"
                 "**Quick Demo Flow**\n"
                 "1. `#general`: `/project-add name: demo-api`\n"
@@ -948,6 +987,100 @@ class DiscordGatewayClient:
             await self.rest.edit_original_interaction(
                 interaction_token,
                 f"**Live Workflow Dashboard:** {url}",
+            )
+            return None
+
+        if cmd_name == "preview":
+            await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=False)
+            target_id = str(options.get("target") or "").strip()
+            action = str(options.get("action") or "start").strip().lower()
+            if not target_id:
+                if channel_id in self.tracked_threads:
+                    target_id = self.tracked_threads[channel_id]
+                else:
+                    proj = self.projects.get_by_channel(channel_id)
+                    if proj:
+                        target_id = proj.name
+            if not target_id:
+                await self.rest.edit_original_interaction(
+                    interaction_token,
+                    "Specify `target` (project name or `task_id`), or run `/preview` inside a `#proj-<name>` channel or task thread.",
+                )
+                return None
+
+            mgr = PreviewManager(self.config.redis_url, self.config)
+            dash_base = (self.config.dashboard_url or "http://127.0.0.1:8765").rstrip("/")
+            if action == "stop":
+                stopped = await asyncio.to_thread(mgr.stop_preview, target_id)
+                msg = (
+                    f"Stopped preview for `{target_id}`."
+                    if stopped
+                    else f"No active preview found for `{target_id}`."
+                )
+                await self.rest.edit_original_interaction(interaction_token, msg)
+                return None
+
+            if action == "status":
+                info = await asyncio.to_thread(mgr.get_preview, target_id)
+                if not info or info.get("status") != "running":
+                    await self.rest.edit_original_interaction(
+                        interaction_token,
+                        f"Preview for `{target_id}` is not running. Run `/preview target:{target_id}` to start it.",
+                    )
+                    return None
+                preview_url = f"{dash_base}/preview/{target_id}/"
+                components = [
+                    {
+                        "type": 1,
+                        "components": [
+                            {"type": 2, "style": 5, "label": "Open Live App ↗", "url": preview_url}
+                        ],
+                    }
+                ]
+                await self.rest.edit_original_interaction(
+                    interaction_token,
+                    f"**Live Preview (`{target_id}`):** {preview_url}",
+                    components=components,
+                )
+                return None
+
+            app_dir, proj_name, resolved_tid = await asyncio.to_thread(
+                mgr.resolve_target_dir, target_id, self.projects
+            )
+            if app_dir is None:
+                await self.rest.edit_original_interaction(
+                    interaction_token,
+                    f"Could not resolve a directory for `{target_id}`.",
+                )
+                return None
+            try:
+                info = await asyncio.to_thread(
+                    mgr.start_preview,
+                    target_id,
+                    app_dir,
+                    project=proj_name,
+                    task_id=resolved_tid,
+                )
+            except Exception as exc:
+                await self.rest.edit_original_interaction(
+                    interaction_token,
+                    f"Failed to start preview for `{target_id}`: `{exc}`",
+                )
+                return None
+
+            preview_url = f"{dash_base}/preview/{target_id}/"
+            components = [
+                {
+                    "type": 1,
+                    "components": [
+                        {"type": 2, "style": 5, "label": "Open Live App ↗", "url": preview_url}
+                    ],
+                }
+            ]
+            await self.rest.edit_original_interaction(
+                interaction_token,
+                f"**Live Preview (`{target_id}`):** {preview_url} (port `{info.get('port')}`)",
+                components=components,
             )
             return None
 
@@ -1135,6 +1268,7 @@ class DiscordGatewayClient:
         history: list[str],
         workflow_status: str | None = None,
         pr_url: str | None = None,
+        preview_url: str | None = None,
     ) -> dict[str, Any]:
         status_key = workflow_status or (
             "waiting_for_input" if kind == "question"
@@ -1177,6 +1311,8 @@ class DiscordGatewayClient:
         ]
         if pr_url:
             fields.append({"name": "Review PR", "value": pr_url, "inline": True})
+        if preview_url:
+            fields.append({"name": "Live Preview", "value": f"[Open Live App ↗]({preview_url})", "inline": True})
         task_title = self.task_titles.get(task_id)
         display_name = task_title if task_title else f"`{task_id}`"
         desc_text = self._clean_progress_line(cleaned_summary) if "\n" not in cleaned_summary else cleaned_summary
@@ -1190,19 +1326,25 @@ class DiscordGatewayClient:
         }
 
     @staticmethod
-    def _build_action_components(task_id: str, status_key: str) -> list[dict[str, Any]]:
-        if status_key not in {"in_review", "waiting_for_input", "blocked"}:
-            return []
-        return [
-            {
-                "type": 1,
-                "components": [
+    def _build_action_components(
+        task_id: str,
+        status_key: str,
+        preview_url: str | None = None,
+    ) -> list[dict[str, Any]]:
+        buttons: list[dict[str, Any]] = []
+        if status_key in {"in_review", "waiting_for_input", "blocked"}:
+            buttons.extend(
+                [
                     {"type": 2, "style": 3, "label": "Approve & Merge", "custom_id": f"orch_approve:{task_id}"},
                     {"type": 2, "style": 1, "label": "Steer / Revise", "custom_id": f"orch_steer:{task_id}"},
                     {"type": 2, "style": 4, "label": "Kill Hypothesis", "custom_id": f"orch_kill:{task_id}"},
-                ],
-            }
-        ]
+                ]
+            )
+        if preview_url:
+            buttons.append({"type": 2, "style": 5, "label": "Open Live App ↗", "url": preview_url})
+        if not buttons:
+            return []
+        return [{"type": 1, "components": buttons[:5]}]
 
     def _resolve_task_project_and_repo(self, task_id: str, channel_id: str) -> tuple[Any | None, Path]:
         proj = self.projects.get_by_channel(channel_id)
@@ -1244,6 +1386,21 @@ class DiscordGatewayClient:
             extra = env.payload.model_extra or {}
             wf_status = str(extra.get("workflow_status")) if extra.get("workflow_status") else None
             pr_url = str(extra.get("pr_url")) if extra.get("pr_url") else None
+            preview_url = env.payload.preview_url or (str(extra.get("preview_url")) if extra.get("preview_url") else None)
+            if not preview_url:
+                dash_base = (self.config.dashboard_url or "http://127.0.0.1:8765").rstrip("/")
+                for candidate_id in (task_id, self.task_projects.get(task_id)):
+                    if not candidate_id:
+                        continue
+                    raw_prev = await self.bus.client.hget(PREVIEWS_REDIS_KEY, candidate_id)
+                    if raw_prev:
+                        try:
+                            prev_meta = json.loads(str(raw_prev))
+                            if isinstance(prev_meta, dict) and prev_meta.get("status", "running") == "running":
+                                preview_url = str(prev_meta.get("public_url") or f"{dash_base}/preview/{candidate_id}/")
+                                break
+                        except json.JSONDecodeError:
+                            pass
             embed = self._build_status_embed(
                 task_id,
                 env.track,
@@ -1252,6 +1409,7 @@ class DiscordGatewayClient:
                 hist,
                 workflow_status=wf_status,
                 pr_url=pr_url,
+                preview_url=preview_url,
             )
             status_msg_id = self.status_message_ids.get(task_id)
 
@@ -1261,14 +1419,18 @@ class DiscordGatewayClient:
                 else "blocked" if env.kind == "blocked"
                 else "in_progress"
             )
-            action_rows = self._build_action_components(task_id, status_key)
+            action_rows = self._build_action_components(task_id, status_key, preview_url=preview_url)
 
             if env.kind == "status" and not env.payload.artifacts:
                 if status_msg_id:
                     if not self.rest.coalescer.should_debounce_status(task_id):
-                        await self.rest.edit_message(thread_id, status_msg_id, embeds=[embed])
+                        await self.rest.edit_message(
+                            thread_id, status_msg_id, embeds=[embed], components=action_rows or None
+                        )
                 else:
-                    msg = await self.rest.post_message(thread_id, "", embeds=[embed])
+                    msg = await self.rest.post_message(
+                        thread_id, "", embeds=[embed], components=action_rows or None
+                    )
                     if msg.get("id"):
                         self.status_message_ids[task_id] = str(msg["id"])
                         await self.bus.client.hset("discord:status_msgs", task_id, str(msg["id"]))

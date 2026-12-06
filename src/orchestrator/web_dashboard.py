@@ -12,9 +12,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+import httpx
 import redis as sync_redis
 
 from orchestrator.ic1 import TASK_ID_RE, open_artifact_nofollow
+from orchestrator.preview import PreviewManager, rewrite_html_for_preview
 from orchestrator.projects import ProjectRegistry
 
 WORKFLOW_STATUSES = [
@@ -373,6 +375,7 @@ DASHBOARD_HTML = """<!doctype html>
   <div class="nav" id="proj-nav"></div>
   <div class="controls">
     <input id="search" class="search" type="search" placeholder="Filter tasks..." oninput="render()" />
+    <div id="proj-preview-slot"></div>
     <div class="tabs">
       <button class="tab active" onclick="setView('mission', this)">Mission Control</button>
       <button class="tab" onclick="setView('dag', this)">Dependency DAG</button>
@@ -434,6 +437,12 @@ function renderNav() {
   let html = `<a class="pill ${!activeProject ? 'active' : ''}" href="/">All Projects</a>`;
   html += projs.map(p => `<a class="pill ${activeProject === p.name ? 'active' : ''}" href="/projects/${encodeURIComponent(p.name)}">${esc(p.name)}</a>`).join('');
   nav.innerHTML = html;
+  const previewSlot = document.getElementById('proj-preview-slot');
+  if (previewSlot) {
+    previewSlot.innerHTML = activeProject
+      ? `<a class="pill active" href="/preview/${encodeURIComponent(activeProject)}/" target="_blank" rel="noopener">Live Preview ↗</a>`
+      : '';
+  }
 }
 
 function renderDag(tasks) {
@@ -534,6 +543,7 @@ function renderInspector(task) {
   if (!task) return '<div class="panel"><p style="color:var(--muted)">Select a task to inspect its DAG, trace, visual proof, and eval scorecard.</p></div>';
   const sc = STATUS_COLORS[task.stage] || '#58a6ff';
   const prChip = task.pr_url ? `<a class="pill active" href="${esc(task.pr_url)}" target="_blank" rel="noopener">Review PR ↗</a>` : '';
+  const previewChip = `<a class="pill active" href="/preview/${encodeURIComponent(task.task_id)}/" target="_blank" rel="noopener">Live Preview ↗</a>`;
   const fullLink = `<a class="pill" href="/tasks/${encodeURIComponent(task.task_id)}">Full Page Transcript ↗</a>`;
 
   let body = '';
@@ -572,7 +582,7 @@ function renderInspector(task) {
           <span class="tag tag-proj">${esc(task.project)}</span>
           <span class="tag">${esc(task.runner || 'agy')}</span>
         </div>
-        <div style="display:flex;gap:8px;align-items:center">${prChip}${fullLink}</div>
+        <div style="display:flex;gap:8px;align-items:center">${prChip}${previewChip}${fullLink}</div>
       </div>
       <div class="inspector-tabs">
         <button class="itab ${inspectorTab==='trace'?'active':''}" onclick="setInspector('trace')">Live Trace (${(task.steps||[]).length})</button>
@@ -686,6 +696,7 @@ TASK_TRANSCRIPT_HTML = """<!doctype html>
     <button class="btn active" onclick="setFilter('all', this)">All Steps</button>
     <button class="btn" onclick="setFilter('response', this)">Responses</button>
     <button class="btn" onclick="setFilter('tool', this)">Tools</button>
+    <a id="preview-link" class="btn active" href="#" target="_blank" rel="noopener">Live Preview ↗</a>
     <a id="back-link" href="/" style="margin-left:8px">← Mission Control</a>
   </div>
 </header>
@@ -695,6 +706,7 @@ TASK_TRANSCRIPT_HTML = """<!doctype html>
 </main>
 <script>
 const tid = decodeURIComponent(window.location.pathname.replace(/^\\/tasks\\//, '').split('/')[0]);
+document.getElementById('preview-link').href = `/preview/${encodeURIComponent(tid)}/`;
 let stepFilter = 'all';
 let latest = null;
 function esc(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
@@ -764,10 +776,157 @@ setInterval(load, 8000);
 """
 
 
-def make_handler(redis_url: str) -> type[BaseHTTPRequestHandler]:
+_REQ_STRIP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+        "content-length",
+        "accept-encoding",
+    }
+)
+_RESP_STRIP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+        "content-encoding",
+    }
+)
+_MC_API_PREFIXES = (
+    "/api/tasks",
+    "/api/projects",
+    "/api/events",
+    "/api/artifacts",
+    "/api/healthz",
+    "/api/previews",
+)
+_PREVIEW_REFERER_RE = re.compile(r"/preview/([^/?#]+)/")
+
+
+def _is_mc_api_path(path: str) -> bool:
+    return any(path == prefix or path.startswith(prefix + "/") for prefix in _MC_API_PREFIXES)
+
+
+def _rewrite_location_header(location: str, target_id: str, port: int) -> str:
+    prefix = f"/preview/{target_id}"
+    if location.startswith("/") and not location.startswith("//"):
+        if location == prefix or location.startswith(prefix + "/"):
+            return location
+        return f"{prefix}{location}"
+    for origin in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+        if location.startswith(origin):
+            tail = location[len(origin) :] or "/"
+            if tail.startswith("/"):
+                return f"{prefix}{tail}"
+    return location
+
+
+def make_handler(
+    redis_url: str,
+    registry: ProjectRegistry | None = None,
+    preview_manager: PreviewManager | None = None,
+) -> type[BaseHTTPRequestHandler]:
+    reg = registry or ProjectRegistry()
+    mgr = preview_manager or PreviewManager(redis_url)
+
     class DashboardHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
-            path = self.path.split("?", 1)[0]
+            self._dispatch("GET")
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._dispatch("POST")
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._dispatch("PUT")
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._dispatch("PATCH")
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._dispatch("DELETE")
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self._dispatch("OPTIONS")
+
+        def _dispatch(self, method: str) -> None:
+            path, _, raw_query = self.path.partition("?")
+
+            if method == "GET" and path == "/api/previews":
+                self._send_json({"previews": mgr.list_previews()})
+                return
+
+            if method == "POST" and path.startswith("/api/previews/") and path.endswith("/start"):
+                target_id = unquote(path[len("/api/previews/") : -len("/start")].strip("/"))
+                if not target_id or "/" in target_id:
+                    self._send_json({"ok": False, "error": "Invalid target_id"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                app_dir, proj_name, tid = mgr.resolve_target_dir(target_id, reg)
+                if app_dir is None:
+                    self._send_json(
+                        {"ok": False, "error": f"Unknown preview target: {target_id}"},
+                        status=HTTPStatus.NOT_FOUND,
+                    )
+                    return
+                try:
+                    meta = mgr.start_preview(target_id, app_dir, project=proj_name, task_id=tid)
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_GATEWAY)
+                    return
+                self._send_json({"ok": True, "preview": meta})
+                return
+
+            if method == "POST" and path.startswith("/api/previews/") and path.endswith("/stop"):
+                target_id = unquote(path[len("/api/previews/") : -len("/stop")].strip("/"))
+                stopped = mgr.stop_preview(target_id)
+                self._send_json({"ok": True, "stopped": stopped})
+                return
+
+            if path.startswith("/preview/"):
+                rest = path[len("/preview/") :]
+                if rest:
+                    if "/" not in rest:
+                        target_id = unquote(rest)
+                        loc = f"/preview/{target_id}/" + (f"?{raw_query}" if raw_query else "")
+                        self.send_response(HTTPStatus.TEMPORARY_REDIRECT)
+                        self.send_header("Location", loc)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    raw_tid, subpath = rest.split("/", 1)
+                    target_id = unquote(raw_tid)
+                    self._proxy_preview_request(method, target_id, "/" + subpath, raw_query)
+                    return
+
+            if path.startswith("/static/") or (path.startswith("/api/") and not _is_mc_api_path(path)):
+                referer = self.headers.get("Referer", "")
+                ref_match = _PREVIEW_REFERER_RE.search(referer)
+                if ref_match:
+                    target_id = unquote(ref_match.group(1))
+                    self._proxy_preview_request(method, target_id, path, raw_query)
+                    return
+
+            if method != "GET":
+                if method == "OPTIONS":
+                    self.send_response(HTTPStatus.NO_CONTENT)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+
             if path == "/api/events":
                 self._serve_sse()
                 return
@@ -775,7 +934,7 @@ def make_handler(redis_url: str) -> type[BaseHTTPRequestHandler]:
                 parts = path[len("/api/artifacts/") :].split("/", 1)
                 if len(parts) == 2:
                     tid, fname = unquote(parts[0]), unquote(parts[1])
-                    found = _resolve_screenshot_bytes(tid, fname)
+                    found = _resolve_screenshot_bytes(tid, fname, registry=reg)
                     if found is not None:
                         raw_bytes, mime = found
                         self.send_response(HTTPStatus.OK)
@@ -788,15 +947,15 @@ def make_handler(redis_url: str) -> type[BaseHTTPRequestHandler]:
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
             if path == "/api/tasks":
-                self._send_json(fetch_dashboard_state(redis_url))
+                self._send_json(fetch_dashboard_state(redis_url, registry=reg))
                 return
             if path.startswith("/api/tasks/") and path.endswith("/transcript"):
                 tid = unquote(path[len("/api/tasks/") : -len("/transcript")].strip("/"))
-                self._send_json(fetch_task_transcript(redis_url, tid))
+                self._send_json(fetch_task_transcript(redis_url, tid, registry=reg))
                 return
             if path.startswith("/api/projects/") and path.endswith("/tasks"):
                 proj = unquote(path[len("/api/projects/") : -len("/tasks")].strip("/"))
-                self._send_json(fetch_dashboard_state(redis_url, project_name=proj))
+                self._send_json(fetch_dashboard_state(redis_url, project_name=proj, registry=reg))
                 return
 
             html_page = TASK_TRANSCRIPT_HTML if path.startswith("/tasks/") else DASHBOARD_HTML
@@ -806,6 +965,68 @@ def make_handler(redis_url: str) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def _proxy_preview_request(
+            self,
+            method: str,
+            target_id: str,
+            upstream_path: str,
+            raw_query: str,
+        ) -> None:
+            content_len = int(self.headers.get("Content-Length") or "0")
+            req_body = self.rfile.read(content_len) if content_len > 0 else None
+
+            meta = mgr.get_preview(target_id)
+            if meta is None or meta.get("status") != "running":
+                app_dir, proj_name, tid = mgr.resolve_target_dir(target_id, reg)
+                if app_dir is None:
+                    self.send_error(HTTPStatus.NOT_FOUND, f"Preview target not found: {target_id}")
+                    return
+                try:
+                    meta = mgr.start_preview(target_id, app_dir, project=proj_name, task_id=tid)
+                except Exception as exc:
+                    self.send_error(HTTPStatus.BAD_GATEWAY, f"Failed to start preview {target_id}: {exc}")
+                    return
+
+            port = int(meta["port"])
+            upstream_url = f"http://127.0.0.1:{port}{upstream_path}"
+            if raw_query:
+                upstream_url += f"?{raw_query}"
+
+            fwd_headers = {
+                k: v for k, v in self.headers.items() if k.lower() not in _REQ_STRIP_HEADERS
+            }
+            fwd_headers["Accept-Encoding"] = "identity"
+
+            try:
+                with httpx.Client(follow_redirects=False, timeout=30.0) as client:
+                    upstream_resp = client.request(
+                        method=method,
+                        url=upstream_url,
+                        headers=fwd_headers,
+                        content=req_body,
+                    )
+            except httpx.HTTPError as exc:
+                self.send_error(HTTPStatus.BAD_GATEWAY, f"Upstream preview error: {exc}")
+                return
+
+            resp_body = upstream_resp.content
+            content_type = upstream_resp.headers.get("content-type", "")
+            if "text/html" in content_type.lower():
+                resp_body = rewrite_html_for_preview(resp_body, f"/preview/{target_id}")
+
+            self.send_response(upstream_resp.status_code)
+            for k, v in upstream_resp.headers.multi_items():
+                kl = k.lower()
+                if kl in _RESP_STRIP_HEADERS:
+                    continue
+                if kl == "location":
+                    v = _rewrite_location_header(v, target_id, port)
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(resp_body)))
+            self.end_headers()
+            if resp_body:
+                self.wfile.write(resp_body)
 
         def _serve_sse(self) -> None:
             self.send_response(HTTPStatus.OK)
@@ -836,9 +1057,9 @@ def make_handler(redis_url: str) -> type[BaseHTTPRequestHandler]:
             finally:
                 pubsub.close()
 
-        def _send_json(self, data: dict[str, Any]) -> None:
+        def _send_json(self, data: dict[str, Any], status: int | HTTPStatus = HTTPStatus.OK) -> None:
             body = json.dumps(data).encode("utf-8")
-            self.send_response(HTTPStatus.OK)
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()

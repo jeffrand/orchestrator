@@ -365,3 +365,167 @@ def test_setup_project_repo_connects_local_and_origin(tmp_path: Path) -> None:
     path, note = DiscordGatewayClient._setup_project_repo("myproj", str(local))
     assert path == local.resolve()
     assert "origin" in note
+
+
+def test_dashboard_preview_proxy_api_html_rewrite_and_ui_buttons(redis_url: str, tmp_path: Path) -> None:
+    import json
+    import threading
+    import httpx
+    import redis as sync_redis
+    from orchestrator.preview import PreviewManager
+    from orchestrator.projects import ProjectConfig, ProjectRegistry
+    from orchestrator.web_dashboard import (
+        DASHBOARD_HTML,
+        TASK_TRANSCRIPT_HTML,
+        _QuietThreadingHTTPServer,
+        make_handler,
+    )
+
+    assert "Live Preview ↗" in DASHBOARD_HTML
+    assert "Live Preview ↗" in TASK_TRANSCRIPT_HTML
+
+    r = sync_redis.from_url(redis_url, decode_responses=True)
+    r.flushdb()
+
+    app_dir = tmp_path / "chirp-demo"
+    app_dir.mkdir()
+    (app_dir / "app.py").write_text(
+        '''import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        if path == "/":
+            body = b"<!doctype html><html><head><title>Chirp</title></head><body><h1>Chirp</h1></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/redirect-me":
+            self.send_response(302)
+            self.send_header("Location", "/after-login")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif path == "/static/app.js":
+            body = b"console.log('chirp-static');"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/api/echo":
+            body = json.dumps({"method": "GET", "query": query}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length) if length else b""
+        payload = json.loads(raw.decode() or "{}")
+        path, _, query = self.path.partition("?")
+        body = json.dumps({"method": "POST", "path": path, "query": query, "echo": payload}).encode()
+        self.send_response(201)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        return
+
+port = int(os.environ.get("PORT", "0"))
+ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+''',
+        encoding="utf-8",
+    )
+
+    reg = ProjectRegistry(tmp_path / "projects.json")
+    reg.register(ProjectConfig(name="chirp-demo", channel_id="chan-chirp", repo_root=str(app_dir)))
+    mgr = PreviewManager(redis_url)
+
+    server = _QuietThreadingHTTPServer(("127.0.0.1", 0), make_handler(redis_url, registry=reg, preview_manager=mgr))
+    dash_port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{dash_port}"
+
+    try:
+        with httpx.Client(follow_redirects=False, timeout=10.0) as client:
+            # 1. Redirect /preview/<target_id> -> /preview/<target_id>/
+            redir_slash = client.get(f"{base}/preview/chirp-demo")
+            assert redir_slash.status_code == 307
+            assert redir_slash.headers["location"] == "/preview/chirp-demo/"
+
+            # 2. Auto-start + HTML rewrite on GET /preview/<target_id>/
+            html_resp = client.get(f"{base}/preview/chirp-demo/")
+            assert html_resp.status_code == 200
+            assert '<base href="/preview/chirp-demo/">' in html_resp.text
+            assert 'data-preview-shim="1"' in html_resp.text
+            assert "window.fetch" in html_resp.text
+
+            # 3. GET /api/previews lists running preview
+            list_resp = client.get(f"{base}/api/previews")
+            assert list_resp.status_code == 200
+            previews = list_resp.json()["previews"]
+            assert any(p["target_id"] == "chirp-demo" and p["status"] == "running" for p in previews)
+
+            # 4. POST proxied through /preview/<target_id>/api/items with query string
+            post_resp = client.post(
+                f"{base}/preview/chirp-demo/api/items?tag=v1",
+                json={"text": "hello world"},
+            )
+            assert post_resp.status_code == 201
+            assert post_resp.json() == {
+                "method": "POST",
+                "path": "/api/items",
+                "query": "tag=v1",
+                "echo": {"text": "hello world"},
+            }
+
+            # 5. Location header rewrite on upstream redirect
+            loc_resp = client.get(f"{base}/preview/chirp-demo/redirect-me")
+            assert loc_resp.status_code == 302
+            assert loc_resp.headers["location"] == "/preview/chirp-demo/after-login"
+
+            # 6. Referer-based fallback for /static/... and non-MC /api/...
+            ref_headers = {"Referer": f"{base}/preview/chirp-demo/"}
+            static_resp = client.get(f"{base}/static/app.js", headers=ref_headers)
+            assert static_resp.status_code == 200
+            assert "chirp-static" in static_resp.text
+
+            api_ref_resp = client.post(
+                f"{base}/api/chirps",
+                json={"msg": "via-referer"},
+                headers=ref_headers,
+            )
+            assert api_ref_resp.status_code == 201
+            assert api_ref_resp.json()["echo"] == {"msg": "via-referer"}
+
+            # Mission Control's own /api/tasks is NOT hijacked by Referer
+            mc_resp = client.get(f"{base}/api/tasks", headers=ref_headers)
+            assert mc_resp.status_code == 200
+            assert "tasks" in mc_resp.json()
+
+            # 7. Explicit stop + start API endpoints
+            stop_resp = client.post(f"{base}/api/previews/chirp-demo/stop")
+            assert stop_resp.status_code == 200
+            assert stop_resp.json()["ok"] is True
+
+            start_resp = client.post(f"{base}/api/previews/chirp-demo/start")
+            assert start_resp.status_code == 200
+            start_data = start_resp.json()
+            assert start_data["ok"] is True
+            assert start_data["preview"]["target_id"] == "chirp-demo"
+            assert start_data["preview"]["status"] == "running"
+    finally:
+        mgr.stop_preview("chirp-demo")
+        server.shutdown()
+        server.server_close()

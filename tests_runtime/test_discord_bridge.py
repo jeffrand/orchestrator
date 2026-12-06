@@ -11,12 +11,15 @@ import pytest
 from orchestrator.config import OrchestratorConfig
 from orchestrator.discord_bridge import (
     ALLOWED_MENTIONS_NONE,
+    SLASH_COMMANDS,
     DiscordGatewayClient,
     DiscordRestClient,
     RateLimitCoalescer,
     wrap_untrusted_input,
 )
 from orchestrator.ic1 import EventActor, EventPayload, RedisEventBus, TaskEventEnvelope
+from orchestrator.preview import PREVIEWS_REDIS_KEY, PreviewManager
+from orchestrator.projects import ProjectConfig, ProjectRegistry
 
 
 def test_prompt_injection_wrapping_escapes_xml() -> None:
@@ -153,6 +156,180 @@ async def test_slash_dashboard_returns_public_url(redis_url: str, tmp_path: Path
 
 
 @pytest.mark.asyncio
+async def test_slash_preview_start_status_stop(redis_url: str, tmp_path: Path) -> None:
+    preview_cmd = next((c for c in SLASH_COMMANDS if c["name"] == "preview"), None)
+    assert preview_cmd is not None
+    opt_names = {o["name"] for o in preview_cmd["options"]}
+    assert opt_names == {"target", "action"}
+
+    app_dir = tmp_path / "chirp"
+    app_dir.mkdir()
+    (app_dir / "index.html").write_text("<h1>Chirp Live</h1>", encoding="utf-8")
+
+    projects = ProjectRegistry(tmp_path / "projects.json")
+    projects.register(
+        ProjectConfig(
+            name="chirp",
+            channel_id="chan_chirp",
+            repo_root=str(app_dir),
+        )
+    )
+
+    edits: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/callback"):
+            return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if "@original" in request.url.path:
+            edits.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"id": "ok"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="https://demo-dash.trycloudflare.com",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest, projects=projects)
+
+    try:
+        # 1. Start preview (defaults to current #proj-chirp channel)
+        env = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_p1",
+                "token": "tok_p1",
+                "channel_id": "chan_chirp",
+                "member": {"user": {"id": "owner_1"}},
+                "data": {"name": "preview", "options": []},
+            },
+        )
+        assert env is None
+        start_edit = edits[-1]
+        expected_url = "https://demo-dash.trycloudflare.com/preview/chirp/"
+        assert expected_url in str(start_edit["content"])
+        comps = start_edit["components"]  # type: ignore[index]
+        assert comps[0]["components"][0] == {
+            "type": 2,
+            "style": 5,
+            "label": "Open Live App ↗",
+            "url": expected_url,
+        }
+
+        # 2. Status check
+        await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_p2",
+                "token": "tok_p2",
+                "channel_id": "chan_chirp",
+                "member": {"user": {"id": "owner_1"}},
+                "data": {"name": "preview", "options": [{"name": "action", "value": "status"}]},
+            },
+        )
+        assert expected_url in str(edits[-1]["content"])
+        assert edits[-1]["components"][0]["components"][0]["style"] == 5  # type: ignore[index]
+
+        # 3. Stop preview
+        await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_p3",
+                "token": "tok_p3",
+                "channel_id": "chan_chirp",
+                "member": {"user": {"id": "owner_1"}},
+                "data": {"name": "preview", "options": [{"name": "action", "value": "stop"}]},
+            },
+        )
+        assert "Stopped preview for `chirp`" in str(edits[-1]["content"])
+    finally:
+        PreviewManager(redis_url, cfg).stop_preview("chirp")
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_outbound_status_embed_includes_preview_url_and_button(redis_url: str, tmp_path: Path) -> None:
+    posted_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/callback"):
+            return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.url.path.endswith("/threads"):
+            return httpx.Response(200, json={"id": "thread_prev1"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.url.path.endswith("/messages"):
+            posted_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"id": "msg_prev1"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="https://example.trycloudflare.com",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest)
+
+    try:
+        env = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_prev1",
+                "token": "tok_prev1",
+                "channel_id": "1578730904258347120",
+                "member": {"user": {"id": "owner_888"}},
+                "data": {"name": "task", "options": [{"name": "prompt", "value": "Build web app"}]},
+            },
+        )
+        assert env is not None
+        preview_url = f"https://example.trycloudflare.com/preview/{env.task_id}/"
+        await bus.publish(
+            bus.discord_outbound_stream(env.task_id),
+            TaskEventEnvelope(
+                task_id=env.task_id,
+                track="track-main",
+                source="antigravity",
+                kind="verdict",
+                actor=EventActor(type="agent", id="coordinator:agy"),
+                payload=EventPayload(summary="Ready for review", preview_url=preview_url),
+            ),
+        )
+        posted = await gw.pump_outbound_once(env.task_id)
+        assert posted == 1
+
+        embed_posts = [b for b in posted_bodies if b.get("embeds")]
+        assert embed_posts
+        embed = embed_posts[0]["embeds"][0]  # type: ignore[index]
+        field_names = [f["name"] for f in embed["fields"]]
+        assert "Live Preview" in field_names
+        assert preview_url in json.dumps(embed)
+
+        row_buttons = embed_posts[0]["components"][0]["components"]  # type: ignore[index]
+        assert len(row_buttons) <= 5
+        assert any(btn.get("style") == 5 and btn.get("url") == preview_url for btn in row_buttons)
+
+        # Verify fallback to discord:previews hash when payload.preview_url is omitted
+        redis_preview_url = f"https://example.trycloudflare.com/preview/{env.task_id}/"
+        await bus.client.hset(
+            PREVIEWS_REDIS_KEY,
+            env.task_id,
+            json.dumps({"target_id": env.task_id, "public_url": redis_preview_url, "status": "running"}),
+        )
+        embed_from_redis = gw._build_status_embed(
+            env.task_id, "track-main", "verdict", "Done", [], preview_url=redis_preview_url
+        )
+        assert any(f["name"] == "Live Preview" for f in embed_from_redis["fields"])
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
 async def test_outbound_mentions_task_owner_and_uses_dashboard_url(redis_url: str, tmp_path: Path) -> None:
     posted_bodies: list[dict[str, object]] = []
 
@@ -248,6 +425,180 @@ async def test_slash_dashboard_returns_public_url(redis_url: str, tmp_path: Path
         )
         assert env is None
         assert any("https://demo-dash.trycloudflare.com" in body for body in edits)
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_slash_preview_start_status_stop(redis_url: str, tmp_path: Path) -> None:
+    preview_cmd = next((c for c in SLASH_COMMANDS if c["name"] == "preview"), None)
+    assert preview_cmd is not None
+    opt_names = {o["name"] for o in preview_cmd["options"]}
+    assert opt_names == {"target", "action"}
+
+    app_dir = tmp_path / "chirp"
+    app_dir.mkdir()
+    (app_dir / "index.html").write_text("<h1>Chirp Live</h1>", encoding="utf-8")
+
+    projects = ProjectRegistry(tmp_path / "projects.json")
+    projects.register(
+        ProjectConfig(
+            name="chirp",
+            channel_id="chan_chirp",
+            repo_root=str(app_dir),
+        )
+    )
+
+    edits: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/callback"):
+            return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if "@original" in request.url.path:
+            edits.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"id": "ok"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="https://demo-dash.trycloudflare.com",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest, projects=projects)
+
+    try:
+        # 1. Start preview (defaults to current #proj-chirp channel)
+        env = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_p1",
+                "token": "tok_p1",
+                "channel_id": "chan_chirp",
+                "member": {"user": {"id": "owner_1"}},
+                "data": {"name": "preview", "options": []},
+            },
+        )
+        assert env is None
+        start_edit = edits[-1]
+        expected_url = "https://demo-dash.trycloudflare.com/preview/chirp/"
+        assert expected_url in str(start_edit["content"])
+        comps = start_edit["components"]  # type: ignore[index]
+        assert comps[0]["components"][0] == {
+            "type": 2,
+            "style": 5,
+            "label": "Open Live App ↗",
+            "url": expected_url,
+        }
+
+        # 2. Status check
+        await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_p2",
+                "token": "tok_p2",
+                "channel_id": "chan_chirp",
+                "member": {"user": {"id": "owner_1"}},
+                "data": {"name": "preview", "options": [{"name": "action", "value": "status"}]},
+            },
+        )
+        assert expected_url in str(edits[-1]["content"])
+        assert edits[-1]["components"][0]["components"][0]["style"] == 5  # type: ignore[index]
+
+        # 3. Stop preview
+        await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_p3",
+                "token": "tok_p3",
+                "channel_id": "chan_chirp",
+                "member": {"user": {"id": "owner_1"}},
+                "data": {"name": "preview", "options": [{"name": "action", "value": "stop"}]},
+            },
+        )
+        assert "Stopped preview for `chirp`" in str(edits[-1]["content"])
+    finally:
+        PreviewManager(redis_url, cfg).stop_preview("chirp")
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_outbound_status_embed_includes_preview_url_and_button(redis_url: str, tmp_path: Path) -> None:
+    posted_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/callback"):
+            return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.url.path.endswith("/threads"):
+            return httpx.Response(200, json={"id": "thread_prev1"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.url.path.endswith("/messages"):
+            posted_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"id": "msg_prev1"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="https://example.trycloudflare.com",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest)
+
+    try:
+        env = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_prev1",
+                "token": "tok_prev1",
+                "channel_id": "1578730904258347120",
+                "member": {"user": {"id": "owner_888"}},
+                "data": {"name": "task", "options": [{"name": "prompt", "value": "Build web app"}]},
+            },
+        )
+        assert env is not None
+        preview_url = f"https://example.trycloudflare.com/preview/{env.task_id}/"
+        await bus.publish(
+            bus.discord_outbound_stream(env.task_id),
+            TaskEventEnvelope(
+                task_id=env.task_id,
+                track="track-main",
+                source="antigravity",
+                kind="verdict",
+                actor=EventActor(type="agent", id="coordinator:agy"),
+                payload=EventPayload(summary="Ready for review", preview_url=preview_url),
+            ),
+        )
+        posted = await gw.pump_outbound_once(env.task_id)
+        assert posted == 1
+
+        embed_posts = [b for b in posted_bodies if b.get("embeds")]
+        assert embed_posts
+        embed = embed_posts[0]["embeds"][0]  # type: ignore[index]
+        field_names = [f["name"] for f in embed["fields"]]
+        assert "Live Preview" in field_names
+        assert preview_url in json.dumps(embed)
+
+        row_buttons = embed_posts[0]["components"][0]["components"]  # type: ignore[index]
+        assert len(row_buttons) <= 5
+        assert any(btn.get("style") == 5 and btn.get("url") == preview_url for btn in row_buttons)
+
+        # Verify fallback to discord:previews hash when payload.preview_url is omitted
+        redis_preview_url = f"https://example.trycloudflare.com/preview/{env.task_id}/"
+        await bus.client.hset(
+            PREVIEWS_REDIS_KEY,
+            env.task_id,
+            json.dumps({"target_id": env.task_id, "public_url": redis_preview_url, "status": "running"}),
+        )
+        embed_from_redis = gw._build_status_embed(
+            env.task_id, "track-main", "verdict", "Done", [], preview_url=redis_preview_url
+        )
+        assert any(f["name"] == "Live Preview" for f in embed_from_redis["fields"])
     finally:
         await rest.close()
         await bus.close()

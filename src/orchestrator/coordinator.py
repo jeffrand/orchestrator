@@ -33,6 +33,7 @@ from orchestrator.ic1 import (
     TaskEventEnvelope,
     generate_task_id,
 )
+from orchestrator.preview import PreviewManager, detect_preview_command
 from orchestrator.worktree import WorktreeHandle, WorktreeManager
 
 FEEDBACK_CLARIFY_PROMPT_NOTE = (
@@ -72,6 +73,36 @@ class HostCoordinator:
             lock = asyncio.Lock()
             self._task_locks[task_id] = lock
         return lock
+
+    async def _best_effort_start_preview(
+        self,
+        target_id: str,
+        app_dir: Path,
+        *,
+        project_name: str | None = None,
+        task_id: str | None = None,
+        restart: bool = False,
+    ) -> str | None:
+        """Best-effort start or refresh a live preview if `app_dir` contains a runnable app."""
+        if not app_dir.is_dir():
+            return None
+        try:
+            if detect_preview_command(app_dir, 0) is None:
+                return None
+            mgr = PreviewManager(self.config.redis_url, self.config)
+            if restart:
+                await asyncio.to_thread(mgr.stop_preview, target_id)
+            meta = await asyncio.to_thread(
+                mgr.start_preview,
+                target_id,
+                app_dir,
+                project=project_name,
+                task_id=task_id,
+            )
+            dash_base = (self.config.dashboard_url or "http://127.0.0.1:8765").rstrip("/")
+            return str(meta.get("public_url") or f"{dash_base}/preview/{target_id}/")
+        except Exception:
+            return None
 
     @staticmethod
     def claude_available() -> str | None:
@@ -1132,6 +1163,7 @@ class HostCoordinator:
         ]
         summary = f"**Blind Verifier: `{verdict['decision']}`**\n{verdict['evidence']}\n" + "\n".join(score_lines)
         pr_info = None
+        preview_url: str | None = None
         artifacts: list[str] = []
         wf_status = "killed"
         kind = "blocked"
@@ -1141,6 +1173,13 @@ class HostCoordinator:
             artifacts = winner_out.artifacts
             pr_info = await self._ensure_draft_pr(
                 wt_mgr, tid, winner_track, title=f"[{tid}] {verdict['decision']}", body=summary
+            )
+            project_name = str((await self.bus.client.hget("discord:task_projects", tid)) or repo_root.name)
+            preview_url = await self._best_effort_start_preview(
+                tid,
+                wt_mgr.worktree_path(tid, winner_track),
+                project_name=project_name,
+                task_id=tid,
             )
             wf_status = "in_review"
             kind = "verdict"
@@ -1159,6 +1198,7 @@ class HostCoordinator:
                     workflow_status=wf_status,
                     eval_decision=verdict["decision"],
                     pr_url=pr_info.get("url") if pr_info else None,
+                    preview_url=preview_url,
                 ),
             ),
         )
@@ -1280,6 +1320,7 @@ class HostCoordinator:
             passed = rc == 0 and (test_proc is None or test_proc.returncode == 0)
             asked_question = bool(mcp_q) or (passed and (is_feedback or self._output_asks_question(output_text)))
             pr_info: dict[str, Any] | None = None
+            preview_url: str | None = None
             eval_decision = "SHIP" if passed else "ITERATE"
             if mcp_eval_raw:
                 try:
@@ -1303,6 +1344,12 @@ class HostCoordinator:
                 )
                 if pr_info and pr_info.get("url"):
                     parts.append(f"PR (Draft): {pr_info['url']}")
+                project_name = str(
+                    extra.get("project") or (await self.bus.client.hget("discord:task_projects", tid)) or repo_root.name
+                )
+                preview_url = await self._best_effort_start_preview(
+                    tid, handle.path, project_name=project_name, task_id=tid
+                )
             else:
                 kind = "blocked"
                 wf_status = "blocked"
@@ -1322,6 +1369,7 @@ class HostCoordinator:
                         workflow_status=wf_status,
                         conversation_id=conversation_id or None,
                         pr_url=pr_info.get("url") if pr_info else None,
+                        preview_url=preview_url,
                         question_text=str(mcp_q or output_text)[:3000] if asked_question else None,
                         eval_decision=eval_decision,
                     ),
@@ -1433,6 +1481,7 @@ class HostCoordinator:
             branch = wt_mgr.branch_name(tid, track)
             pr_note = ""
             pr_url = ""
+            preview_url: str | None = None
             gh_bin = shutil.which("gh")
             if pushed and gh_bin:
                 view_proc = await asyncio.to_thread(
@@ -1499,6 +1548,14 @@ class HostCoordinator:
                         )
                         if merge_proc.returncode == 0:
                             await asyncio.to_thread(self._sync_and_resolve_base_ref, repo_root)
+                            project_name = str(
+                                extra.get("project")
+                                or (await self.bus.client.hget("discord:task_projects", tid))
+                                or repo_root.name
+                            )
+                            preview_url = await self._best_effort_start_preview(
+                                project_name, repo_root, project_name=project_name, restart=True
+                            )
                             pr_note = f"\nPR merged: {pr_url}"
                         else:
                             pr_note = f"\nPR ready: {pr_url} (auto-merge skipped: {(merge_proc.stderr or merge_proc.stdout).strip()[:160]})"
@@ -1517,6 +1574,7 @@ class HostCoordinator:
                         summary=f"Approved `{tid}` (commit `{sha}`, pushed=`{pushed}`).{pr_note}",
                         sha=sha,
                         pr_url=pr_url or None,
+                        preview_url=preview_url,
                         workflow_status="done" if pushed else "re_integrating",
                     ),
                 ),
@@ -1594,6 +1652,7 @@ class HostCoordinator:
             if test_proc is not None:
                 summary_lines.append(f"Tests (`pytest -q`): exit `{test_proc.returncode}`")
             pr_info = None
+            preview_url: str | None = None
             if passed and not asked_q:
                 pr_info = await self._ensure_draft_pr(
                     wt_mgr,
@@ -1604,6 +1663,12 @@ class HostCoordinator:
                 )
                 if pr_info and pr_info.get("url"):
                     summary_lines.append(f"PR (Draft): {pr_info['url']}")
+                project_name = str(
+                    extra.get("project") or (await self.bus.client.hget("discord:task_projects", tid)) or repo_root.name
+                )
+                preview_url = await self._best_effort_start_preview(
+                    tid, handle.path, project_name=project_name, task_id=tid
+                )
             artifacts = await self._collect_review_artifacts(handle, tid, track)
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
@@ -1619,6 +1684,7 @@ class HostCoordinator:
                         workflow_status=wf_status,
                         conversation_id=new_sid or session_id,
                         pr_url=pr_info.get("url") if pr_info else None,
+                        preview_url=preview_url,
                         question_text=str(mcp_q or output_text)[:3000] if asked_q else None,
                     ),
                 ),

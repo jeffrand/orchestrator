@@ -59,6 +59,7 @@ IC1_JSON_SCHEMA: dict[str, Any] = {
                 "details_path": {"type": ["string", "null"]},
                 "artifacts": {"type": "array", "items": {"type": "string"}},
                 "sha": {"type": ["string", "null"]},
+                "preview_url": {"type": ["string", "null"]},
             },
         },
         "timestamp_utc": {"type": "string", "minLength": 10},
@@ -178,6 +179,7 @@ class EventPayload(BaseModel):
     details_path: str | None = None
     artifacts: list[str] = Field(default_factory=list)
     sha: str | None = None
+    preview_url: str | None = None
 
     @field_validator("details_path")
     @classmethod
