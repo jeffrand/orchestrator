@@ -34,8 +34,39 @@ async def test_dashboard_state_and_mcp_app(redis_url: str) -> None:
         await bus.close()
 
     state = fetch_dashboard_state(redis_url)
-    assert any(t["task_id"] == tid and t["stage"] == "done" for t in state["tasks"])
-    assert "Workflow DAG" in DASHBOARD_HTML
+    assert any(t["task_id"] == tid and t["stage"] == "in_review" for t in state["tasks"])
+    assert "Dependency DAG" in DASHBOARD_HTML
+
+    # Per-project filtering + dependency tracking
+    tid_proj = "task_20261205_776655"
+    bus2 = RedisEventBus(redis_url)
+    try:
+        await bus2.publish(
+            bus2.discord_outbound_stream(tid_proj),
+            TaskEventEnvelope(
+                task_id=tid_proj,
+                track="track-main",
+                source="antigravity",
+                kind="status",
+                actor=EventActor(type="agent", id="coordinator:agy"),
+                payload=EventPayload(
+                    summary="Running pytest",
+                    project="link-shortener",
+                    parent_task_id=tid,
+                    depends_on=[tid],
+                    workflow_status="in_testing",
+                ),
+            ),
+        )
+    finally:
+        await bus2.close()
+
+    scoped = fetch_dashboard_state(redis_url, project_name="link-shortener")
+    assert len(scoped["tasks"]) == 1
+    assert scoped["tasks"][0]["task_id"] == tid_proj
+    assert scoped["tasks"][0]["stage"] == "in_testing"
+    assert scoped["tasks"][0]["parent_task_id"] == tid
+    assert scoped["tasks"][0]["depends_on"] == [tid]
 
     init_resp = handle_mcp_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, redis_url)
     assert init_resp is not None

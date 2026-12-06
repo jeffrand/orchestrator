@@ -122,15 +122,15 @@ Once `discord-bridge` is running, you can drive the entire lifecycle from Discor
    - Creates a dedicated thread `[task_YYYYMMDD_xxxxxx] ...`, provisions `.worktrees/<task_id>/track-main` on branch `swarm/<task_id>/track-main`, and runs `agy -p --mode auto --output-format stream-json`.
 
 3. **Monitor progress & output** (inside the task thread):
-   - Watch live `[STATUS | track-main]` step updates, followed by `[VERDICT | track-main]` with `pytest -q` results, Antigravity `conversation_id`, and the `.diff` attachment.
-   - Check status on demand with `/status`, or view all tasks in the **Workflow DAG / Kanban / Timeline Web UI** at `http://127.0.0.1:8765`.
+   - Watch the **single live-edited Status Embed card** (`🟡 In Progress` → `🧪 In Testing` → `👀 In Review` / `❓ Waiting for Input` → `🟢 Done`) with clean 1-line milestones, `pytest -q` results, Antigravity `conversation_id`, `.diff` + PNG screenshot attachments, and `@mention` notifications on completion or questions.
+   - Run `/dashboard` inside any project channel (or click the embed's **Project Dashboard** link) to open that project's dedicated Kanban, SVG Dependency DAG (`parent_task_id` / `depends_on` / subtasks), and Timeline at `<dashboard_url>/projects/<name>`.
    - To inspect or resume the full `agy` session locally: `agy --resume <conversation_id>`.
 
-4. **Steer or abort** (inside the task thread):
+4. **Answer LLM questions, steer, or abort** (inside the task thread):
    ```text
-   /steer message: Also add a /readyz check and test it
+   /steer message: Use SQLite with WAL mode and add a /readyz check
    ```
-   *(Or reply directly in the thread; use `/abort` to park worktrees to detached `HEAD`.)*
+   *(Or reply directly in the thread — the coordinator automatically resumes the Antigravity session with `--resume <conversation_id>` and re-runs `pytest`; use `/abort` to park worktrees to detached `HEAD`.)*
 
 5. **Approve & push to GitHub** (inside the task thread):
    ```text
@@ -138,4 +138,10 @@ Once `discord-bridge` is running, you can drive the entire lifecycle from Discor
    ```
    - Stages and commits changes (excluding `.artifacts/`), pushes `swarm/<task_id>/track-main` to `origin`, and opens a GitHub PR if `gh` is authenticated.
 
-6. **Quick reference**: Run `/help` in any channel.
+6. **Self-improve & hot-reload `orchestrator`** (inside `#general`):
+   ```text
+   /reload
+   ```
+   - Merges the approved task into `main`, runs `pytest -q` (rolling back on failure), pushes `main`, and hot-reloads the live bot.
+
+7. **Quick reference**: Run `/help` in any channel.

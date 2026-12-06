@@ -154,20 +154,19 @@ class HostCoordinator:
         worktree: WorktreeHandle,
         task_id: str,
         track: str,
+        resume_session_id: str | None = None,
     ) -> tuple[int, str, str]:
         """Stream `agy -p --mode auto --output-format stream-json` and emit live IC-1 status updates."""
         agy_bin = self.antigravity_available()
         if not agy_bin:
             raise FileNotFoundError("`agy` CLI not found")
 
+        cmd = [agy_bin, "-p", prompt, "--mode", "auto", "--output-format", "stream-json"]
+        if resume_session_id:
+            cmd.extend(["--resume", resume_session_id])
+
         proc = await asyncio.create_subprocess_exec(
-            agy_bin,
-            "-p",
-            prompt,
-            "--mode",
-            "auto",
-            "--output-format",
-            "stream-json",
+            *cmd,
             cwd=str(worktree.path),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -198,6 +197,7 @@ class HostCoordinator:
             if etype == "init":
                 conversation_id = str(evt.get("conversation_id") or "")
                 if conversation_id:
+                    await self.bus.client.hset("discord:task_sessions", task_id, conversation_id)
                     await self.bus.publish(
                         self.bus.discord_outbound_stream(task_id),
                         TaskEventEnvelope(
@@ -207,7 +207,8 @@ class HostCoordinator:
                             kind="status",
                             actor=EventActor(type="agent", id="coordinator:agy"),
                             payload=EventPayload(
-                                summary=f"Antigravity session `{conversation_id}` started on `{worktree.branch}`."
+                                summary=f"Antigravity session `{conversation_id}` started on `{worktree.branch}`.",
+                                workflow_status="in_progress",
                             ),
                         ),
                     )
@@ -226,6 +227,7 @@ class HostCoordinator:
                     full_thinking = "".join(thinking_buffers.pop(step_idx, [])).strip()
                     summary = self.format_step_update(su, full_text=full_text, full_thinking=full_thinking)
                     if summary:
+                        is_test_cmd = step_type == "tool" and "pytest" in summary.lower()
                         await self.bus.publish(
                             self.bus.discord_outbound_stream(task_id),
                             TaskEventEnvelope(
@@ -234,7 +236,10 @@ class HostCoordinator:
                                 source="antigravity",
                                 kind="status",
                                 actor=EventActor(type="agent", id="coordinator:agy"),
-                                payload=EventPayload(summary=summary),
+                                payload=EventPayload(
+                                    summary=summary,
+                                    workflow_status="in_testing" if is_test_cmd else "in_progress",
+                                ),
                             ),
                         )
             elif etype == "result":
@@ -399,14 +404,24 @@ class HostCoordinator:
             if conversation_id:
                 parts.append(f"Antigravity session: `{conversation_id}` (`agy --resume {conversation_id}`)")
             if output_text:
-                parts.append(f"Output:\n```text\n{output_text[:900]}\n```")
+                parts.append(f"Summary:\n```text\n{output_text[:900]}\n```")
             if test_proc is not None:
                 parts.append(f"Tests (`pytest -q`): exit `{test_proc.returncode}`\n```text\n{test_proc.stdout.strip()[:400]}\n```")
             if diff_stat.stdout.strip():
                 parts.append(f"Diff:\n```text\n{diff_stat.stdout.strip()[:400]}\n```")
 
             passed = rc == 0 and (test_proc is None or test_proc.returncode == 0)
-            kind = "verdict" if passed else "blocked"
+            asked_question = passed and output_text.rstrip().endswith("?")
+            if asked_question:
+                kind = "question"
+                wf_status = "waiting_for_input"
+                parts.append("❓ **Waiting for your input** — reply in this thread or use `/steer` to answer.")
+            elif passed:
+                kind = "verdict"
+                wf_status = "in_review"
+            else:
+                kind = "blocked"
+                wf_status = "blocked"
             summary = "\n".join(parts)
 
             await self.bus.publish(
@@ -420,6 +435,8 @@ class HostCoordinator:
                     payload=EventPayload(
                         summary=summary,
                         artifacts=artifacts,
+                        workflow_status=wf_status,
+                        conversation_id=conversation_id or None,
                     ),
                 ),
             )
@@ -529,18 +546,72 @@ class HostCoordinator:
                     payload=EventPayload(
                         summary=f"Approved `{tid}` (commit `{sha}`, pushed=`{pushed}`).{pr_note}",
                         sha=sha,
+                        workflow_status="done" if pushed else "re_integrating",
                     ),
                 ),
             )
             return
 
-        # steer / thread_reply
+        # steer / thread_reply -> log and resume Antigravity session if available
         wt_path = wt_mgr.worktree_path(tid, track)
         if wt_path.is_dir():
             log_file = wt_path / ".artifacts" / "reports" / "directives.log"
             log_file.parent.mkdir(parents=True, exist_ok=True)
             with log_file.open("a", encoding="utf-8") as f:
                 f.write(f"[{env.timestamp_utc}] ({cmd}) {env.payload.summary}\n")
+
+        session_id = await self.bus.client.hget("discord:task_sessions", tid)
+        if self.antigravity_available() and wt_path.is_dir():
+            handle = wt_mgr.create_worktree(tid, track)
+            await self.bus.publish(
+                self.bus.discord_outbound_stream(tid),
+                TaskEventEnvelope(
+                    task_id=tid,
+                    track=track,
+                    source="antigravity",
+                    kind="status",
+                    actor=EventActor(type="agent", id="coordinator:agy"),
+                    payload=EventPayload(
+                        summary=f"Resuming Antigravity with your feedback (`{cmd}`)...",
+                        workflow_status="in_progress",
+                    ),
+                ),
+            )
+            rc, output_text, new_sid = await self.run_antigravity_streaming(
+                env.payload.summary,
+                handle,
+                tid,
+                track,
+                resume_session_id=str(session_id) if session_id else None,
+            )
+            test_proc = await asyncio.to_thread(self.run_repo_tests, repo_root, handle)
+            passed = rc == 0 and (test_proc is None or test_proc.returncode == 0)
+            asked_q = passed and output_text.rstrip().endswith("?")
+            kind = "question" if asked_q else ("verdict" if passed else "blocked")
+            wf_status = "waiting_for_input" if asked_q else ("in_review" if passed else "blocked")
+            summary_lines = [f"Follow-up (`{cmd}`) finished (exit `{rc}`)."]
+            if output_text:
+                summary_lines.append(f"Summary:\n```text\n{output_text[:900]}\n```")
+            if test_proc is not None:
+                summary_lines.append(f"Tests (`pytest -q`): exit `{test_proc.returncode}`")
+            await self.bus.publish(
+                self.bus.discord_outbound_stream(tid),
+                TaskEventEnvelope(
+                    task_id=tid,
+                    track=track,
+                    source="antigravity",
+                    kind=kind,
+                    actor=EventActor(type="agent", id="coordinator:agy"),
+                    payload=EventPayload(
+                        summary="\n".join(summary_lines),
+                        artifacts=self.containers.collect_screenshots(handle),
+                        workflow_status=wf_status,
+                        conversation_id=new_sid or session_id,
+                    ),
+                ),
+            )
+            return
+
         await self.bus.publish(
             self.bus.discord_outbound_stream(tid),
             TaskEventEnvelope(
@@ -549,6 +620,9 @@ class HostCoordinator:
                 source="swarm",
                 kind="status",
                 actor=EventActor(type="agent", id="coordinator"),
-                payload=EventPayload(summary=f"Recorded `{cmd}` directive for `{tid}`."),
+                payload=EventPayload(
+                    summary=f"Recorded `{cmd}` feedback for `{tid}`.",
+                    workflow_status="in_progress",
+                ),
             ),
         )
