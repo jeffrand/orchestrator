@@ -317,7 +317,7 @@ setInterval(refresh, 3000);
 
 def fetch_task_transcript(redis_url: str, task_id: str) -> dict[str, Any]:
     """Read live step-by-step responses & thinking + IC-1 events for a single task."""
-    client = redis.Redis.from_url(redis_url, decode_responses=True)
+    client = sync_redis.from_url(redis_url, decode_responses=True)
     try:
         raw_steps = client.lrange(f"discord:task_steps:{task_id}", 0, -1)
         steps: list[dict[str, Any]] = []

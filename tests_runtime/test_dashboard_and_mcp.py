@@ -182,6 +182,23 @@ def test_format_step_update_falls_back_to_thinking_when_text_empty() -> None:
     assert "Analyzing backend/manage.py test failure" in msg
 
 
+def test_fetch_task_transcript_reads_steps(redis_url: str) -> None:
+    import json
+    import redis
+    from orchestrator.web_dashboard import fetch_task_transcript
+
+    r = redis.from_url(redis_url, decode_responses=True)
+    r.rpush(
+        "discord:task_steps:task_20261206_t1",
+        json.dumps({"step_index": 57, "step_type": "agent_response", "text": "All 12 tests passed."}),
+    )
+    r.hset("discord:task_projects", "task_20261206_t1", "demo")
+    data = fetch_task_transcript(redis_url, "task_20261206_t1")
+    assert data["project"] == "demo"
+    assert len(data["steps"]) == 1
+    assert data["steps"][0]["text"] == "All 12 tests passed."
+
+
 def test_setup_project_repo_connects_local_and_origin(tmp_path: Path) -> None:
     from orchestrator.discord_bridge import DiscordGatewayClient
 
