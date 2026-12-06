@@ -33,6 +33,53 @@ def test_plan_task_tracks_single_vs_experiment() -> None:
     assert exp[1].runner == "agy"
     assert exp[0].app_port != exp[1].app_port
 
+    exp_agy = plan_task_tracks(
+        "Build UI",
+        explicit_mode="experiment",
+        claude_bin="/bin/claude",
+        agy_bin="/bin/agy",
+        explicit_runner="agy",
+    )
+    assert [t.runner for t in exp_agy] == ["agy", "agy"]
+
+
+def test_judge_competing_tracks_kills_zero_diff_tracks() -> None:
+    empty = TrackOutcome(
+        track="track-b",
+        runner="agy",
+        exit_code=0,
+        tests_passed=True,
+        test_returncode=0,
+        duration_sec=2.0,
+        diff_lines=0,
+        diff_stat="",
+        output_text="no changes",
+    )
+    verdict = judge_competing_tracks("exp-empty-1234", [empty], claude_bin=None)
+    assert verdict["decision"] == "KILL ALL"
+    assert verdict["winner_track"] is None
+
+
+def test_measure_worktree_diff_and_tool_target_helpers(temp_git_repo: Path) -> None:
+    wt_mgr = WorktreeManager(temp_git_repo)
+    handle = wt_mgr.create_worktree("helper-diff-1234", "track-main")
+    (handle.path / ".artifacts" / "screenshots" / "ignored.png").write_bytes(b"png")
+    (handle.path / "new_module.py").write_text("line1\nline2\nline3\n", encoding="utf-8")
+
+    diff_lines, diff_stat = HostCoordinator._measure_worktree_diff(handle.path)
+    assert diff_lines == 3
+    assert "untracked" in diff_stat
+
+    cleaned = HostCoordinator._extract_tool_target(
+        {"TargetFile": f"{handle.path}/tests/test_db.py"}
+    )
+    assert cleaned == "tests/test_db.py"
+
+    # Without an origin remote, base_ref cleanly resolves to HEAD
+    cfg = OrchestratorConfig(repo_root=temp_git_repo)
+    coord = HostCoordinator(cfg)
+    assert coord._sync_and_resolve_base_ref(temp_git_repo) == "HEAD"
+
 
 def test_judge_competing_tracks_picks_passing_winner() -> None:
     o1 = TrackOutcome(

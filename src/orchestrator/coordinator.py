@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -162,6 +163,24 @@ class HostCoordinator:
         return last_response or stdout.strip()
 
     @staticmethod
+    def _extract_tool_target(params: dict[str, Any]) -> str:
+        """Extract and shorten a tool target by stripping any linked worktree path prefix."""
+        raw = str(
+            params.get("CommandLine")
+            or params.get("TargetFile")
+            or params.get("Path")
+            or params.get("Query")
+            or params.get("command")
+            or params.get("file_path")
+            or params.get("pattern")
+            or params.get("question")
+            or ""
+        ).strip()
+        if not raw:
+            return ""
+        return re.sub(r"(?:^|(?<=\s))\S*?\.worktrees/[^/]+/[^/]+/", "", raw)
+
+    @staticmethod
     def format_step_update(
         su: dict[str, object],
         full_text: str = "",
@@ -178,14 +197,8 @@ class HostCoordinator:
             tool_name = str(su.get("tool_name") or "tool")
             tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
             params = tool_info.get("parameters") if isinstance(tool_info.get("parameters"), dict) else {}
-            target = (
-                params.get("CommandLine")
-                or params.get("TargetFile")
-                or params.get("Path")
-                or params.get("Query")
-                or ""
-            )
-            short_target = str(target).strip().splitlines()[0][:80] if target else ""
+            target = HostCoordinator._extract_tool_target(params)
+            short_target = target.splitlines()[0][:80] if target else ""
             if short_target:
                 lines.append(f"Step `{step_idx}` • `{tool_name}`: `{short_target}`{dur_str}")
             else:
@@ -541,7 +554,7 @@ class HostCoordinator:
                     if btype == "tool_use":
                         tname = str(block.get("name") or "tool")
                         tinp = block.get("input") if isinstance(block.get("input"), dict) else {}
-                        target = str(tinp.get("command") or tinp.get("file_path") or tinp.get("pattern") or tinp.get("question") or "")
+                        target = self._extract_tool_target(tinp)
                         step_rec = {
                             "step_index": step_counter,
                             "step_type": "tool",
@@ -673,7 +686,16 @@ class HostCoordinator:
         if not agy_bin:
             raise FileNotFoundError("`agy` CLI not found")
 
-        cmd = [agy_bin, "-p", prompt, "--mode", "auto", "--output-format", "stream-json"]
+        cmd = [
+            agy_bin,
+            "-p",
+            prompt,
+            "--mode",
+            "auto",
+            "--dangerously-skip-permissions",
+            "--output-format",
+            "stream-json",
+        ]
         if resume_session_id:
             cmd.extend(["--resume", resume_session_id])
 
@@ -747,13 +769,7 @@ class HostCoordinator:
                         "step_type": step_type,
                         "duration_seconds": su.get("duration_seconds"),
                         "tool_name": su.get("tool_name") if step_type == "tool" else None,
-                        "tool_target": (
-                            params.get("CommandLine")
-                            or params.get("TargetFile")
-                            or params.get("Path")
-                            or params.get("Query")
-                            or ""
-                        ),
+                        "tool_target": self._extract_tool_target(params),
                         "text": full_text,
                         "thinking": full_thinking,
                     }
@@ -818,10 +834,18 @@ class HostCoordinator:
         return rc, final_response or "\n".join(raw_lines), conversation_id
 
     def run_repo_tests(self, repo_root: Path, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str] | None:
-        """Run pytest inside the worktree using the repo's .venv if present."""
+        """Run pytest inside the worktree using the repo's .venv (or orchestrator pytest fallback)."""
+        has_python_tests = (worktree.path / "pyproject.toml").exists() or (worktree.path / "tests").is_dir()
+        if not has_python_tests:
+            return None
         venv_pytest = repo_root / ".venv" / "bin" / "pytest"
-        pytest_bin = str(venv_pytest) if venv_pytest.exists() else shutil.which("pytest")
-        if not pytest_bin or not (worktree.path / "pyproject.toml").exists():
+        orch_pytest = Path(sys.executable).with_name("pytest")
+        pytest_bin = (
+            str(venv_pytest)
+            if venv_pytest.exists()
+            else (str(orch_pytest) if orch_pytest.exists() else shutil.which("pytest"))
+        )
+        if not pytest_bin:
             return None
         return subprocess.run(
             [pytest_bin, "-q"],
@@ -831,6 +855,102 @@ class HostCoordinator:
             timeout=180,
             check=False,
         )
+
+    def _sync_and_resolve_base_ref(self, repo_root: Path) -> str:
+        """Fetch origin/<base_branch>, fast-forward clean local base branch, and return best base_ref."""
+        base_branch = self.config.github_base_branch
+        remote_check = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if remote_check.returncode != 0:
+            return "HEAD"
+
+        subprocess.run(
+            ["git", "fetch", "origin", base_branch],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        verify = subprocess.run(
+            ["git", "rev-parse", "--verify", f"origin/{base_branch}"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if verify.returncode != 0:
+            return "HEAD"
+
+        cur_branch = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cur_branch.stdout.strip() == base_branch:
+            dirty = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            non_meta_dirty = [
+                ln
+                for ln in dirty.stdout.splitlines()
+                if ln.strip() and not ln[3:].strip().startswith((".orchestrator", ".worktrees"))
+            ]
+            if not non_meta_dirty:
+                subprocess.run(
+                    ["git", "merge", "--ff-only", f"origin/{base_branch}"],
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+        return f"origin/{base_branch}"
+
+    @staticmethod
+    def _measure_worktree_diff(worktree_path: Path) -> tuple[int, str]:
+        """Count changed + untracked non-artifact lines in a worktree."""
+        stat_proc = subprocess.run(
+            ["git", "diff", "--shortstat"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        diff_stat = stat_proc.stdout.strip()
+        diff_lines = sum(int(tok) for tok in diff_stat.split() if tok.isdigit())
+        untracked = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        untracked_count = 0
+        for rel in untracked.stdout.splitlines():
+            rel = rel.strip()
+            if not rel or rel.startswith((".artifacts/", ".git/", ".venv/", "__pycache__/")):
+                continue
+            fpath = worktree_path / rel
+            if fpath.is_file():
+                untracked_count += 1
+                try:
+                    diff_lines += max(1, len(fpath.read_text(encoding="utf-8", errors="ignore").splitlines()))
+                except OSError:
+                    diff_lines += 1
+        if untracked_count and not diff_stat:
+            diff_stat = f"{untracked_count} untracked file(s), {diff_lines} insertions(+)"
+        return diff_lines, diff_stat
 
     async def execute_container_track(
         self,
@@ -913,12 +1033,19 @@ class HostCoordinator:
         learnings = read_repo_learnings(repo_root)
         learnings_block = f"\n\n<orchestrator_learnings>\n{learnings}\n</orchestrator_learnings>" if learnings else ""
 
+        base_ref = await asyncio.to_thread(self._sync_and_resolve_base_ref, repo_root)
+
         async def _run_one(spec: TrackSpec) -> TrackOutcome:
             started = time.monotonic()
-            handle = wt_mgr.create_worktree(tid, spec.track)
+            handle = wt_mgr.create_worktree(tid, spec.track, base_ref=base_ref)
             track_prompt = (
                 f"{prompt_summary}{learnings_block}\n\n"
-                f"[Experiment Track `{spec.track}` — {spec.hypothesis}]"
+                f"[Experiment Track `{spec.track}` — {spec.hypothesis}]\n"
+                "[System Note: Never use `file://` URLs in your summary; refer to files by repo-relative path. "
+                f"If you build or update a web UI or HTML page, start the server briefly on port {spec.app_port} "
+                "(or an ephemeral port) and capture a screenshot into `.artifacts/screenshots/app_preview.png` using "
+                "`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new "
+                "--screenshot=.artifacts/screenshots/app_preview.png --window-size=1280,800 <url>`]"
             )
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
@@ -969,16 +1096,7 @@ class HostCoordinator:
                 ),
             )
             t_rc, _t_out, sandboxed = await run_container_verification(self.containers, handle, repo_root)
-            stat_proc = await asyncio.to_thread(
-                subprocess.run,
-                ["git", "diff", "--shortstat"],
-                cwd=str(handle.path),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            diff_stat = stat_proc.stdout.strip()
-            diff_lines = sum(int(tok) for tok in diff_stat.split() if tok.isdigit())
+            diff_lines, diff_stat = await asyncio.to_thread(self._measure_worktree_diff, handle.path)
             arts = await self._collect_review_artifacts(handle, tid, spec.track)
             return TrackOutcome(
                 track=spec.track,
@@ -1067,12 +1185,14 @@ class HostCoordinator:
                     explicit_mode=str(extra.get("mode") or "auto"),
                     claude_bin=self.claude_available(),
                     agy_bin=self.antigravity_available(),
+                    explicit_runner=str(extra.get("runner") or "auto"),
                 )
                 if len(planned) > 1:
                     await self._run_experiment_tracks(tid, env.payload.summary, planned, wt_mgr, repo_root)
                     return
 
-            handle = wt_mgr.create_worktree(tid, track)
+            base_ref = await asyncio.to_thread(self._sync_and_resolve_base_ref, repo_root)
+            handle = wt_mgr.create_worktree(tid, track, base_ref=base_ref)
             brief_path = handle.path / ".artifacts" / "reports" / "brief.md"
             brief_path.write_text(f"# Task {tid}\n\n{env.payload.summary}\n", encoding="utf-8")
 
@@ -1378,6 +1498,7 @@ class HostCoordinator:
                             check=False,
                         )
                         if merge_proc.returncode == 0:
+                            await asyncio.to_thread(self._sync_and_resolve_base_ref, repo_root)
                             pr_note = f"\nPR merged: {pr_url}"
                         else:
                             pr_note = f"\nPR ready: {pr_url} (auto-merge skipped: {(merge_proc.stderr or merge_proc.stdout).strip()[:160]})"

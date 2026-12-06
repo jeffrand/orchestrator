@@ -850,7 +850,19 @@ def make_handler(redis_url: str) -> type[BaseHTTPRequestHandler]:
     return DashboardHandler
 
 
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that suppresses expected client-disconnect socket errors."""
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        import sys
+
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def serve_dashboard(redis_url: str, host: str = "127.0.0.1", port: int = 8765) -> None:
-    server = ThreadingHTTPServer((host, port), make_handler(redis_url))
+    server = _QuietThreadingHTTPServer((host, port), make_handler(redis_url))
     print(f"Workflow Dashboard listening on http://{host}:{port}", flush=True)
     server.serve_forever()

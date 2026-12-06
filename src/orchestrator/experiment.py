@@ -58,9 +58,16 @@ def plan_task_tracks(
     explicit_mode: str = "auto",
     claude_bin: str | None = None,
     agy_bin: str | None = None,
+    explicit_runner: str = "auto",
 ) -> list[TrackSpec]:
     """Plan either a single execution track or 2 competing hypothesis tracks."""
-    default_runner = "claude" if claude_bin and not agy_bin else ("agy" if agy_bin else "none")
+    req_runner = (explicit_runner or "auto").strip().lower()
+    if req_runner == "agy" and agy_bin:
+        default_runner = "agy"
+    elif req_runner == "claude" and claude_bin:
+        default_runner = "claude"
+    else:
+        default_runner = "claude" if claude_bin and not agy_bin else ("agy" if agy_bin else "none")
     if not _should_experiment(prompt, explicit_mode):
         return [
             TrackSpec(
@@ -71,8 +78,15 @@ def plan_task_tracks(
             )
         ]
 
-    runner_a = "claude" if claude_bin else default_runner
-    runner_b = "agy" if agy_bin else default_runner
+    if req_runner == "agy" and agy_bin:
+        runner_a = "agy"
+        runner_b = "agy"
+    elif req_runner == "claude" and claude_bin:
+        runner_a = "claude"
+        runner_b = "claude"
+    else:
+        runner_a = "claude" if claude_bin else default_runner
+        runner_b = "agy" if agy_bin else default_runner
     return [
         TrackSpec(
             track="track-a",
@@ -102,7 +116,8 @@ async def run_container_verification(
     repo_root: Path,
 ) -> tuple[int | None, str, bool]:
     """Verify tests inside hardened --network=none Docker container when available, else secret-scrubbed host."""
-    if not (handle.path / "pyproject.toml").exists():
+    has_python_tests = (handle.path / "pyproject.toml").exists() or (handle.path / "tests").is_dir()
+    if not has_python_tests:
         return None, "", False
 
     if await asyncio.to_thread(_docker_daemon_ready):
@@ -115,8 +130,15 @@ async def run_container_verification(
         )
         return res.exit_code, (res.stdout + "\n" + res.stderr).strip(), True
 
+    import sys
+
     venv_pytest = repo_root / ".venv" / "bin" / "pytest"
-    pytest_bin = str(venv_pytest) if venv_pytest.exists() else shutil.which("pytest")
+    orch_pytest = Path(sys.executable).with_name("pytest")
+    pytest_bin = (
+        str(venv_pytest)
+        if venv_pytest.exists()
+        else (str(orch_pytest) if orch_pytest.exists() else shutil.which("pytest"))
+    )
     if not pytest_bin:
         return None, "", False
 
@@ -135,10 +157,11 @@ async def run_container_verification(
     return proc.returncode, (proc.stdout + "\n" + proc.stderr).strip(), False
 
 
-def _score_outcome(out: TrackOutcome) -> tuple[int, int, int, float]:
-    """Higher tuple wins: (tests_passed, zero_exit, has_screenshots, -diff_complexity)."""
+def _score_outcome(out: TrackOutcome) -> tuple[int, int, int, int, float]:
+    """Higher tuple wins: (has_changes, tests_passed, zero_exit, has_screenshots, -diff_complexity)."""
     has_shots = 1 if any(a.endswith((".png", ".webp", ".jpg")) for a in out.artifacts) else 0
     return (
+        1 if out.diff_lines > 0 else 0,
         1 if out.tests_passed else 0,
         1 if out.exit_code == 0 else 0,
         has_shots,
@@ -155,10 +178,10 @@ def judge_competing_tracks(
     ranked = sorted(outcomes, key=_score_outcome, reverse=True)
     winner = ranked[0]
     losers = ranked[1:]
-    any_passed = any(o.tests_passed and o.exit_code == 0 for o in outcomes)
+    any_passed = any(o.tests_passed and o.exit_code == 0 and o.diff_lines > 0 for o in outcomes)
 
     blind_reason = ""
-    passing_count = sum(1 for o in outcomes if o.tests_passed and o.exit_code == 0)
+    passing_count = sum(1 for o in outcomes if o.tests_passed and o.exit_code == 0 and o.diff_lines > 0)
     if claude_bin and Path(claude_bin).is_file() and passing_count >= 2:
         blind_prompt = (
             "You are a Blind Verifier comparing two anonymized implementation tracks for task "
@@ -209,8 +232,12 @@ def judge_competing_tracks(
         for o in outcomes
     ]
     evidence = blind_reason or (
-        f"Selected `{winner.track}` (tests_passed={winner.tests_passed}, "
-        f"diff={winner.diff_lines}L, {winner.duration_sec:.1f}s) over {', '.join(loser_tracks) or 'none'}."
+        (
+            f"Selected `{winner.track}` (tests_passed={winner.tests_passed}, "
+            f"diff={winner.diff_lines}L, {winner.duration_sec:.1f}s) over {', '.join(loser_tracks) or 'none'}."
+        )
+        if any_passed
+        else "No competing track passed checks with non-empty code changes (KILL ALL)."
     )
     return {
         "decision": decision,
