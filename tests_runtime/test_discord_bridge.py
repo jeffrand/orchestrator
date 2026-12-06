@@ -664,3 +664,222 @@ async def test_outbound_status_embed_includes_preview_url_and_button(redis_url: 
     finally:
         await rest.close()
         await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_bot_mention_in_project_channel_routes_to_task_with_browser_verify(
+    redis_url: str, tmp_path: Path
+) -> None:
+    app_dir = tmp_path / "chirp"
+    app_dir.mkdir()
+
+    projects = ProjectRegistry(tmp_path / "projects.json")
+    projects.register(ProjectConfig(name="chirp", channel_id="chan_chirp", repo_root=str(app_dir)))
+
+    posted_bodies: list[dict[str, object]] = []
+    thread_creations: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/threads"):
+            thread_creations.append(request.url.path)
+            return httpx.Response(
+                200,
+                json={"id": "thread_mention_1"},
+                headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"},
+            )
+        if request.url.path.endswith("/messages"):
+            posted_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"id": "msg_m_task"},
+            headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"},
+        )
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest, projects=projects, mention_use_llm=False)
+
+    try:
+        # READY populates bot_user_id
+        await gw.handle_dispatch("READY", {"session_id": "sess_1", "user": {"id": "bot_999"}})
+        assert gw.bot_user_id == "bot_999"
+
+        # Empty mention replies with usage hint
+        empty_env = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_empty",
+                "channel_id": "chan_chirp",
+                "author": {"id": "user_1", "bot": False},
+                "mentions": [{"id": "bot_999"}],
+                "content": "<@bot_999>",
+            },
+        )
+        assert empty_env is None
+        assert any("Mention me with a request" in str(b.get("content", "")) for b in posted_bodies)
+
+        # @mention in #proj-chirp with browser verification request -> /task
+        env = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_task_1",
+                "channel_id": "chan_chirp",
+                "author": {"id": "user_1", "bot": False},
+                "mentions": [{"id": "bot_999"}],
+                "content": "<@bot_999> build a dark mode toggle and verify in browser",
+            },
+        )
+        assert env is not None
+        assert env.payload.command == "task"
+        assert env.payload.project == "chirp"
+        assert env.payload.browser_verify is True
+        assert thread_creations == ["/api/v10/channels/chan_chirp/threads"]
+        assert gw.tracked_threads["thread_mention_1"] == env.task_id
+        assert gw.task_owners[env.task_id] == "user_1"
+        assert any("Routed @mention -> `/task`" in str(b.get("content", "")) for b in posted_bodies)
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_bot_mention_in_tracked_thread_routes_to_approve_not_steer(
+    redis_url: str, tmp_path: Path
+) -> None:
+    app_dir = tmp_path / "chirp"
+    app_dir.mkdir()
+
+    projects = ProjectRegistry(tmp_path / "projects.json")
+    projects.register(ProjectConfig(name="chirp", channel_id="chan_chirp", repo_root=str(app_dir)))
+
+    posted_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            posted_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"id": "msg_ok"},
+            headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"},
+        )
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest, projects=projects, mention_use_llm=False)
+    gw.bot_user_id = "bot_999"
+    gw.tracked_threads["thread_42"] = "task_20261206_abc123"
+    gw.task_threads["task_20261206_abc123"] = "thread_42"
+    gw.task_projects["task_20261206_abc123"] = "chirp"
+
+    try:
+        env = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_approve",
+                "channel_id": "thread_42",
+                "author": {"id": "user_2", "bot": False},
+                "mentions": [{"id": "bot_999"}],
+                "content": "<@!bot_999> looks good, merge it",
+            },
+        )
+        assert env is not None
+        assert env.task_id == "task_20261206_abc123"
+        assert env.payload.command == "approve"
+        assert env.payload.raw_action == "bot_mention"
+        assert any("Routed @mention -> `/approve`" in str(b.get("content", "")) for b in posted_bodies)
+
+        # Plain non-mention thread reply still behaves identically (thread_reply -> steer)
+        plain_env = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_plain",
+                "channel_id": "thread_42",
+                "author": {"id": "user_2", "bot": False},
+                "mentions": [],
+                "content": "please also add unit tests",
+            },
+        )
+        assert plain_env is not None
+        assert plain_env.task_id == "task_20261206_abc123"
+        assert plain_env.payload.raw_action == "thread_reply"
+        assert getattr(plain_env.payload, "command", None) is None
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_bot_mention_in_project_channel_preview_posts_embed_and_buttons(
+    redis_url: str, tmp_path: Path
+) -> None:
+    app_dir = tmp_path / "chirp"
+    app_dir.mkdir()
+    (app_dir / "index.html").write_text("<h1>Chirp Live</h1>", encoding="utf-8")
+
+    projects = ProjectRegistry(tmp_path / "projects.json")
+    projects.register(ProjectConfig(name="chirp", channel_id="chan_chirp", repo_root=str(app_dir)))
+
+    posted_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            posted_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"id": "msg_prev"},
+            headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"},
+        )
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="https://demo-dash.trycloudflare.com",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest, projects=projects, mention_use_llm=False)
+
+    try:
+        env = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_prev_1",
+                "channel_id": "chan_chirp",
+                "author": {"id": "user_3", "bot": False},
+                "mentions": [{"id": "app_1"}],
+                "content": "<@app_1> preview",
+            },
+        )
+        assert env is None
+        assert posted_bodies
+        last_post = posted_bodies[-1]
+        expected_url = "https://demo-dash.trycloudflare.com/preview/chirp/"
+        embed = last_post["embeds"][0]  # type: ignore[index]
+        assert expected_url in json.dumps(embed)
+        assert any(f["name"] == "Browser Verification" for f in embed["fields"])
+        comps = last_post["components"]  # type: ignore[index]
+        assert comps[0]["components"][0] == {
+            "type": 2,
+            "style": 5,
+            "label": "Open Live App ↗",
+            "url": expected_url,
+        }
+        assert comps[0]["components"][1]["custom_id"] == "orch_preview_verify:chirp"
+    finally:
+        PreviewManager(redis_url, cfg).stop_preview("chirp")
+        await rest.close()
+        await bus.close()

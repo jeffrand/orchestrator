@@ -30,6 +30,7 @@ from orchestrator.ic1 import (
     infer_task_name,
     open_artifact_nofollow,
 )
+from orchestrator.mention_router import RoutedIntent, route_mention_intent, strip_bot_mention
 from orchestrator.preview import PREVIEWS_REDIS_KEY, PreviewManager
 from orchestrator.projects import ProjectConfig, ProjectRegistry
 
@@ -562,6 +563,7 @@ class DiscordGatewayClient:
         gateway_url: str = DISCORD_GATEWAY_URL,
         projects: ProjectRegistry | None = None,
         on_inbound: Callable[[TaskEventEnvelope], Awaitable[None]] | None = None,
+        mention_use_llm: bool = True,
     ) -> None:
         self.config = config
         self.bus = bus
@@ -569,6 +571,8 @@ class DiscordGatewayClient:
         self.gateway_url = gateway_url
         self.projects = projects or ProjectRegistry()
         self.on_inbound = on_inbound
+        self.mention_use_llm = mention_use_llm
+        self.bot_user_id: str = ""
         self.seq: int | None = None
         self.session_id: str | None = None
         self.tracked_threads: dict[str, str] = {}  # thread_id -> task_id
@@ -624,9 +628,305 @@ class DiscordGatewayClient:
             return self._is_feedback_channel_name(self.channel_names.get(channel_id, ""))
         return False
 
+    def _bot_mention_ids(self) -> list[str]:
+        ids: list[str] = []
+        for candidate in (self.bot_user_id, self.config.discord_application_id):
+            val = str(candidate or "").strip()
+            if val and val not in ids:
+                ids.append(val)
+        return ids
+
+    def _is_bot_mention(self, data: dict[str, Any]) -> bool:
+        bot_ids = self._bot_mention_ids()
+        if not bot_ids:
+            return False
+        for mention in data.get("mentions") or []:
+            if isinstance(mention, dict) and str(mention.get("id") or "") in bot_ids:
+                return True
+        content = str(data.get("content") or "")
+        for bid in bot_ids:
+            if re.search(rf"<@!?{re.escape(bid)}>", content):
+                return True
+        return False
+
+    @staticmethod
+    def _format_help_text() -> str:
+        return (
+            "**Orchestrator Commands**\n"
+            "- `/project-add name:<name> [repo:<path>]` — Create `#proj-<name>` Forum channel & bind/init repo\n"
+            "- `/projects` — List registered project channels and repo paths\n"
+            "- `/task prompt:<text>` — Create a task thread, isolated worktree, and run Antigravity (`agy`)\n"
+            "- `/status [task_id]` — Check active worktree and task status\n"
+            "- `/steer message:<text> [task_id]` — Send new direction to a task (or reply in thread)\n"
+            "- `/approve [task_id]` — Commit & push the task branch (and open PR if `gh` is configured)\n"
+            "- `/abort [task_id]` — Park task worktrees to detached `HEAD`\n"
+            "- `/dashboard` — Get the live public Workflow Dashboard URL\n"
+            "- `/preview [target] [action]` — Start, check, or stop a live prototype preview URL\n"
+            "- `/reload [task_id]` — Merge task into `main`, run `pytest`, and hot-reload the bot\n"
+            "- `@orchestrator <natural language>` — Mention me in `#proj-<name>`, a task thread, or `#general` to run any command\n\n"
+            "**Quick Demo Flow**\n"
+            "1. `#general`: `/project-add name: demo-api`\n"
+            "2. `#proj-demo-api`: `/task prompt: Build a FastAPI /healthz endpoint with pytest tests`\n"
+            "3. Open the created thread to watch live `agy` steps + `pytest` verdict + `.diff`\n"
+            "4. Optional in thread: `/steer message: Also add /readyz` or `/status`\n"
+            "5. In thread: `/approve` (commits & pushes `swarm/<task_id>/track-main` to GitHub)"
+        )
+
+    def _format_projects_text(self) -> str:
+        projs = self.projects.list_projects()
+        lines = [f"- `{p.name}` (<#{p.channel_id}>, `{p.channel_type}`) -> `{p.repo_root}`" for p in projs]
+        return "**Registered Projects:**\n" + ("\n".join(lines) if lines else "_None registered yet._")
+
+    def _format_dashboard_text(self, channel_id: str) -> str:
+        proj = self.projects.get_by_channel(channel_id)
+        if not proj and channel_id in self.tracked_threads:
+            tid_lookup = self.tracked_threads[channel_id]
+            pname = self.task_projects.get(tid_lookup)
+            if pname:
+                url = f"{self.config.dashboard_url.rstrip('/')}/projects/{pname}"
+                return f"**Project Dashboard (`{pname}`):** {url}"
+        url = (
+            f"{self.config.dashboard_url.rstrip('/')}/projects/{proj.name}"
+            if proj
+            else self.config.dashboard_url
+        )
+        return f"**Live Workflow Dashboard:** {url}"
+
+    async def _execute_preview(
+        self,
+        channel_id: str,
+        target_id: str = "",
+        action: str = "start",
+    ) -> tuple[str, list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
+        resolved_target = target_id.strip()
+        resolved_action = (action or "start").strip().lower()
+        if not resolved_target:
+            if channel_id in self.tracked_threads:
+                resolved_target = self.tracked_threads[channel_id]
+            else:
+                proj = self.projects.get_by_channel(channel_id)
+                if proj:
+                    resolved_target = proj.name
+        if not resolved_target:
+            return (
+                "Specify `target` (project name or `task_id`), or run `/preview` inside a `#proj-<name>` channel or task thread.",
+                None,
+                None,
+            )
+
+        mgr = PreviewManager(self.config.redis_url, self.config)
+        dash_base = (self.config.dashboard_url or "http://127.0.0.1:8765").rstrip("/")
+        if resolved_action == "stop":
+            stopped = await asyncio.to_thread(mgr.stop_preview, resolved_target)
+            note = f"Stopped preview for `{resolved_target}`." if stopped else f"Preview `{resolved_target}` was already stopped."
+            embed, components = self._build_preview_embed(resolved_target, None, dash_base=dash_base, note=note)
+            return "", [embed], components
+
+        if resolved_action == "status":
+            info = await asyncio.to_thread(mgr.get_preview, resolved_target)
+            active = info if (info and info.get("status") == "running") else None
+            embed, components = self._build_preview_embed(resolved_target, active, dash_base=dash_base)
+            return "", [embed], components
+
+        if resolved_action == "verify":
+            info = await asyncio.to_thread(mgr.get_preview, resolved_target)
+            if not info or info.get("status") != "running":
+                app_dir, proj_name, resolved_tid = await asyncio.to_thread(
+                    mgr.resolve_target_dir, resolved_target, self.projects
+                )
+                if app_dir is None:
+                    return f"Could not resolve a runnable app for `{resolved_target}`.", None, None
+                try:
+                    info = await asyncio.to_thread(
+                        mgr.start_preview,
+                        resolved_target,
+                        app_dir,
+                        project=proj_name,
+                        task_id=resolved_tid,
+                    )
+                except Exception as exc:
+                    return f"Failed to start preview for `{resolved_target}`: `{exc}`", None, None
+            bv_res = await asyncio.to_thread(mgr.verify_preview, resolved_target)
+            info = await asyncio.to_thread(mgr.get_preview, resolved_target) or info
+            if isinstance(info, dict):
+                info["browser_verification"] = bv_res
+            embed, components = self._build_preview_embed(resolved_target, info, dash_base=dash_base)
+            return "", [embed], components
+
+        if resolved_action == "restart":
+            await asyncio.to_thread(mgr.stop_preview, resolved_target)
+
+        app_dir, proj_name, resolved_tid = await asyncio.to_thread(
+            mgr.resolve_target_dir, resolved_target, self.projects
+        )
+        if app_dir is None:
+            return f"Could not resolve a directory for `{resolved_target}`.", None, None
+        try:
+            info = await asyncio.to_thread(
+                mgr.start_preview,
+                resolved_target,
+                app_dir,
+                project=proj_name,
+                task_id=resolved_tid,
+            )
+        except Exception as exc:
+            return f"Failed to start preview for `{resolved_target}`: `{exc}`", None, None
+
+        embed, components = self._build_preview_embed(resolved_target, info, dash_base=dash_base)
+        return "", [embed], components
+
+    async def _handle_bot_mention(self, data: dict[str, Any]) -> TaskEventEnvelope | None:
+        author = data.get("author", {})
+        user_id = str(author.get("id", "unknown"))
+        channel_id = str(data.get("channel_id", ""))
+        if not self._is_authorized_user(user_id):
+            await self.rest.post_message(
+                channel_id,
+                f"Unauthorized: Discord user `{user_id}` is not in `ORCHESTRATOR_ALLOWED_USER_IDS`.",
+            )
+            return None
+
+        raw_content = str(data.get("content") or "")
+        cleaned_text = strip_bot_mention(raw_content, self._bot_mention_ids())
+        if not cleaned_text:
+            await self.rest.post_message(
+                channel_id,
+                'Mention me with a request like "build ...", "approve", "preview", or "status".',
+            )
+            return None
+
+        thread_task_id = self.tracked_threads.get(channel_id)
+        project = self.projects.get_by_channel(channel_id)
+        if project is None and thread_task_id:
+            pname = self.task_projects.get(thread_task_id)
+            if pname:
+                for item in self.projects.list_projects():
+                    if item.name == pname:
+                        project = item
+                        break
+
+        intent: RoutedIntent = await asyncio.to_thread(
+            route_mention_intent,
+            cleaned_text,
+            in_thread=bool(thread_task_id),
+            task_id=thread_task_id,
+            project_name=project.name if project else None,
+            use_llm=self.mention_use_llm,
+        )
+        cmd_name = intent.command
+        options: dict[str, Any] = dict(intent.options or {})
+
+        if cmd_name == "help":
+            await self.rest.post_message(channel_id, self._format_help_text())
+            return None
+        if cmd_name == "projects":
+            await self.rest.post_message(channel_id, self._format_projects_text())
+            return None
+        if cmd_name == "dashboard":
+            await self.rest.post_message(channel_id, self._format_dashboard_text(channel_id))
+            return None
+        if cmd_name == "preview":
+            target_id = str(options.get("target") or "").strip()
+            action = str(options.get("action") or "start").strip().lower()
+            text, embeds, components = await self._execute_preview(channel_id, target_id, action)
+            await self.rest.post_message(channel_id, text, embeds=embeds, components=components)
+            return None
+
+        prompt_text = str(options.get("prompt") or options.get("message") or cleaned_text or cmd_name)
+        task_id = str(options.get("task_id") or "").strip()
+        if not task_id:
+            if cmd_name == "task":
+                task_id = generate_task_id(prompt=prompt_text)
+            elif thread_task_id:
+                task_id = thread_task_id
+            elif cmd_name == "steer":
+                task_id = generate_task_id(prompt=prompt_text)
+            else:
+                task_id = generate_task_id()
+
+        resolved_proj, resolved_repo = self._resolve_task_project_and_repo(task_id, channel_id)
+        if resolved_proj is None and project is not None:
+            resolved_proj = project
+            resolved_repo = project.repo_path
+
+        wrapped = wrap_untrusted_input(prompt_text, user_id=user_id)
+        thread_link = ""
+        is_feedback = False
+        if cmd_name in {"task", "steer"} and task_id not in self.task_threads:
+            is_feedback = await self._is_feedback_channel(channel_id, resolved_proj)
+            _, inferred_title = infer_task_name(prompt_text)
+            self.task_titles[task_id] = inferred_title
+            await self.bus.client.hset("discord:task_titles", task_id, inferred_title)
+            target_channel = resolved_proj.channel_id if resolved_proj else channel_id
+            is_forum = (resolved_proj.channel_type == "forum") if resolved_proj else False
+            thread = await self.rest.create_task_thread(
+                channel_id=target_channel,
+                task_id=task_id,
+                title=f"{inferred_title} — {prompt_text[:50]}",
+                initial_message=f"Starting **{inferred_title}** (`{task_id}`) for <@{user_id}>:\n> {prompt_text[:300]}",
+                is_forum=is_forum,
+            )
+            tid_str = str(thread.get("id", ""))
+            if tid_str:
+                self.tracked_threads[tid_str] = task_id
+                self.task_threads[task_id] = tid_str
+                await self.bus.client.hset("discord:threads", task_id, tid_str)
+                thread_link = f" -> <#{tid_str}>"
+
+        if cmd_name in {"task", "steer"} and user_id != "unknown" and task_id not in self.task_owners:
+            self.task_owners[task_id] = user_id
+            await self.bus.client.hset("discord:task_owners", task_id, user_id)
+
+        if resolved_proj:
+            self.task_projects[task_id] = resolved_proj.name
+            await self.bus.client.hset("discord:task_projects", task_id, resolved_proj.name)
+
+        deps_raw = options.get("depends_on")
+        if isinstance(deps_raw, list):
+            depends_on = [str(d).strip() for d in deps_raw if str(d).strip()]
+        else:
+            deps_str = str(deps_raw or "").strip()
+            depends_on = [d.strip() for d in deps_str.split(",") if d.strip()] if deps_str else []
+        parent_tid = str(options.get("parent_task_id") or "").strip() or None
+
+        env = TaskEventEnvelope(
+            task_id=task_id,
+            track="coordinator",
+            source="discord",
+            kind="directive",
+            actor=EventActor(type="human", id=user_id),
+            payload=EventPayload(
+                summary=wrapped,
+                command=cmd_name,
+                options=options,
+                raw_action="bot_mention",
+                feedback_mode=is_feedback,
+                project=resolved_proj.name if resolved_proj else self.task_projects.get(task_id),
+                repo_root=str(resolved_repo),
+                parent_task_id=parent_tid,
+                depends_on=depends_on,
+                runner=str(options.get("runner") or "auto"),
+                mode=str(options.get("mode") or "auto"),
+                reason=str(options.get("reason") or ""),
+                browser_verify=options.get("browser_verify"),
+            ),
+        )
+        await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
+        if self.on_inbound is not None:
+            asyncio.create_task(self.on_inbound(env))
+        proj_label = f" (project `{resolved_proj.name}`)" if resolved_proj else ""
+        await self.rest.post_message(
+            channel_id,
+            f"🤖 Routed @mention -> `/{cmd_name}` (`{task_id}`){proj_label}{thread_link}",
+        )
+        return env
+
     async def handle_dispatch(self, event_type: str, data: dict[str, Any]) -> TaskEventEnvelope | None:
         if event_type == "READY":
             self.session_id = data.get("session_id")
+            bot_user = data.get("user") or {}
+            if isinstance(bot_user, dict) and bot_user.get("id"):
+                self.bot_user_id = str(bot_user["id"])
             return None
 
         if event_type == "GUILD_CREATE":
@@ -651,8 +951,10 @@ class DiscordGatewayClient:
 
         if event_type == "MESSAGE_CREATE":
             author = data.get("author", {})
-            if author.get("bot"):
+            if author.get("bot") or data.get("webhook_id"):
                 return None
+            if self._is_bot_mention(data):
+                return await self._handle_bot_mention(data)
             channel_id = str(data.get("channel_id", ""))
             task_id = self.tracked_threads.get(channel_id)
             if not task_id:
@@ -906,26 +1208,7 @@ class DiscordGatewayClient:
 
         if cmd_name == "help":
             await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
-            help_text = (
-                "**Orchestrator Commands**\n"
-                "- `/project-add name:<name> [repo:<path>]` — Create `#proj-<name>` Forum channel & bind/init repo\n"
-                "- `/projects` — List registered project channels and repo paths\n"
-                "- `/task prompt:<text>` — Create a task thread, isolated worktree, and run Antigravity (`agy`)\n"
-                "- `/status [task_id]` — Check active worktree and task status\n"
-                "- `/steer message:<text> [task_id]` — Send new direction to a task (or reply in thread)\n"
-                "- `/approve [task_id]` — Commit & push the task branch (and open PR if `gh` is configured)\n"
-                "- `/abort [task_id]` — Park task worktrees to detached `HEAD`\n"
-                "- `/dashboard` — Get the live public Workflow Dashboard URL\n"
-                "- `/preview [target] [action]` — Start, check, or stop a live prototype preview URL\n"
-                "- `/reload [task_id]` — Merge task into `main`, run `pytest`, and hot-reload the bot\n\n"
-                "**Quick Demo Flow**\n"
-                "1. `#general`: `/project-add name: demo-api`\n"
-                "2. `#proj-demo-api`: `/task prompt: Build a FastAPI /healthz endpoint with pytest tests`\n"
-                "3. Open the created thread to watch live `agy` steps + `pytest` verdict + `.diff`\n"
-                "4. Optional in thread: `/steer message: Also add /readyz` or `/status`\n"
-                "5. In thread: `/approve` (commits & pushes `swarm/<task_id>/track-main` to GitHub)"
-            )
-            await self.rest.edit_original_interaction(interaction_token, help_text)
+            await self.rest.edit_original_interaction(interaction_token, self._format_help_text())
             return None
 
         if cmd_name == "project-add":
@@ -989,22 +1272,9 @@ class DiscordGatewayClient:
 
         if cmd_name == "dashboard":
             await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
-            proj = self.projects.get_by_channel(channel_id)
-            if not proj and channel_id in self.tracked_threads:
-                tid_lookup = self.tracked_threads[channel_id]
-                pname = self.task_projects.get(tid_lookup)
-                if pname:
-                    url = f"{self.config.dashboard_url.rstrip('/')}/projects/{pname}"
-                    await self.rest.edit_original_interaction(interaction_token, f"**Project Dashboard (`{pname}`):** {url}")
-                    return None
-            url = (
-                f"{self.config.dashboard_url.rstrip('/')}/projects/{proj.name}"
-                if proj
-                else self.config.dashboard_url
-            )
             await self.rest.edit_original_interaction(
                 interaction_token,
-                f"**Live Workflow Dashboard:** {url}",
+                self._format_dashboard_text(channel_id),
             )
             return None
 
@@ -1012,104 +1282,9 @@ class DiscordGatewayClient:
             await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=False)
             target_id = str(options.get("target") or "").strip()
             action = str(options.get("action") or "start").strip().lower()
-            if not target_id:
-                if channel_id in self.tracked_threads:
-                    target_id = self.tracked_threads[channel_id]
-                else:
-                    proj = self.projects.get_by_channel(channel_id)
-                    if proj:
-                        target_id = proj.name
-            if not target_id:
-                await self.rest.edit_original_interaction(
-                    interaction_token,
-                    "Specify `target` (project name or `task_id`), or run `/preview` inside a `#proj-<name>` channel or task thread.",
-                )
-                return None
-
-            mgr = PreviewManager(self.config.redis_url, self.config)
-            dash_base = (self.config.dashboard_url or "http://127.0.0.1:8765").rstrip("/")
-            if action == "stop":
-                stopped = await asyncio.to_thread(mgr.stop_preview, target_id)
-                note = f"Stopped preview for `{target_id}`." if stopped else f"Preview `{target_id}` was already stopped."
-                embed, components = self._build_preview_embed(target_id, None, dash_base=dash_base, note=note)
-                await self.rest.edit_original_interaction(
-                    interaction_token, "", embeds=[embed], components=components
-                )
-                return None
-
-            if action == "status":
-                info = await asyncio.to_thread(mgr.get_preview, target_id)
-                active = info if (info and info.get("status") == "running") else None
-                embed, components = self._build_preview_embed(target_id, active, dash_base=dash_base)
-                await self.rest.edit_original_interaction(
-                    interaction_token, "", embeds=[embed], components=components
-                )
-                return None
-
-            if action == "verify":
-                info = await asyncio.to_thread(mgr.get_preview, target_id)
-                if not info or info.get("status") != "running":
-                    app_dir, proj_name, resolved_tid = await asyncio.to_thread(
-                        mgr.resolve_target_dir, target_id, self.projects
-                    )
-                    if app_dir is None:
-                        await self.rest.edit_original_interaction(
-                            interaction_token, f"Could not resolve a runnable app for `{target_id}`."
-                        )
-                        return None
-                    try:
-                        info = await asyncio.to_thread(
-                            mgr.start_preview,
-                            target_id,
-                            app_dir,
-                            project=proj_name,
-                            task_id=resolved_tid,
-                        )
-                    except Exception as exc:
-                        await self.rest.edit_original_interaction(
-                            interaction_token, f"Failed to start preview for `{target_id}`: `{exc}`"
-                        )
-                        return None
-                bv_res = await asyncio.to_thread(mgr.verify_preview, target_id)
-                info = await asyncio.to_thread(mgr.get_preview, target_id) or info
-                if isinstance(info, dict):
-                    info["browser_verification"] = bv_res
-                embed, components = self._build_preview_embed(target_id, info, dash_base=dash_base)
-                await self.rest.edit_original_interaction(
-                    interaction_token, "", embeds=[embed], components=components
-                )
-                return None
-
-            if action == "restart":
-                await asyncio.to_thread(mgr.stop_preview, target_id)
-
-            app_dir, proj_name, resolved_tid = await asyncio.to_thread(
-                mgr.resolve_target_dir, target_id, self.projects
-            )
-            if app_dir is None:
-                await self.rest.edit_original_interaction(
-                    interaction_token,
-                    f"Could not resolve a directory for `{target_id}`.",
-                )
-                return None
-            try:
-                info = await asyncio.to_thread(
-                    mgr.start_preview,
-                    target_id,
-                    app_dir,
-                    project=proj_name,
-                    task_id=resolved_tid,
-                )
-            except Exception as exc:
-                await self.rest.edit_original_interaction(
-                    interaction_token,
-                    f"Failed to start preview for `{target_id}`: `{exc}`",
-                )
-                return None
-
-            embed, components = self._build_preview_embed(target_id, info, dash_base=dash_base)
+            text, embeds, components = await self._execute_preview(channel_id, target_id, action)
             await self.rest.edit_original_interaction(
-                interaction_token, "", embeds=[embed], components=components
+                interaction_token, text, embeds=embeds, components=components
             )
             return None
 
@@ -1186,10 +1361,7 @@ class DiscordGatewayClient:
 
         if cmd_name == "projects":
             await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
-            projs = self.projects.list_projects()
-            lines = [f"- `{p.name}` (<#{p.channel_id}>, `{p.channel_type}`) -> `{p.repo_root}`" for p in projs]
-            summary = "**Registered Projects:**\n" + ("\n".join(lines) if lines else "_None registered yet._")
-            await self.rest.edit_original_interaction(interaction_token, summary)
+            await self.rest.edit_original_interaction(interaction_token, self._format_projects_text())
             return None
 
         prompt_text = str(options.get("prompt") or options.get("message") or cmd_name)

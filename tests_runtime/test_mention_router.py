@@ -1,0 +1,345 @@
+from __future__ import annotations
+
+import json
+import subprocess
+from unittest.mock import MagicMock
+
+import pytest
+
+from orchestrator.mention_router import (
+    SUPPORTED_COMMANDS,
+    RoutedIntent,
+    extract_task_id,
+    route_mention_intent,
+    should_browser_verify,
+    should_use_experiment_mode,
+    strip_bot_mention,
+)
+
+
+def test_strip_bot_mention_variants():
+    assert strip_bot_mention("<@12345> build a login page", ["12345"]) == "build a login page"
+    assert strip_bot_mention("<@!12345>   status  ", ["12345"]) == "status"
+    assert strip_bot_mention("<@12345>, approve", ["12345"]) == "approve"
+    assert strip_bot_mention("<@!99999>:   check   preview", ["12345", "99999"]) == "check preview"
+    assert strip_bot_mention("hey <@12345>   what's the status?", ["12345"]) == "hey what's the status?"
+    # Unrelated user mention is preserved
+    assert strip_bot_mention("<@12345> ask <@77777> about auth", ["12345"]) == "ask <@77777> about auth"
+    assert strip_bot_mention("<@12345>   ", ["12345"]) == ""
+    assert strip_bot_mention("", ["12345"]) == ""
+
+
+def test_extract_task_id():
+    assert extract_task_id("approve task_20261206_a1b2c3") == "task_20261206_a1b2c3"
+    assert extract_task_id("check login-page-a1b2 status") == "login-page-a1b2"
+    # Plain English hyphenated words without digits in suffix are not treated as task IDs
+    assert extract_task_id("build a real-time-cafe app") is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "approve",
+        "merge",
+        "ship it",
+        "lgtm merge",
+        "looks good merge",
+        "looks good, merge it",
+        "LGTM, ship it!",
+    ],
+)
+def test_heuristic_approve_in_thread(text: str):
+    intent = route_mention_intent(text, in_thread=True, task_id="login-a1b2", use_llm=False)
+    assert isinstance(intent, RoutedIntent)
+    assert intent.command == "approve"
+    assert intent.options == {"task_id": "login-a1b2"}
+    assert intent.method == "heuristic"
+    assert intent.confidence >= 0.9
+
+
+def test_heuristic_approve_requires_thread_or_task_id():
+    # Outside thread with no task_id -> should NOT trigger approve
+    intent = route_mention_intent("looks good merge", in_thread=False, task_id=None, use_llm=False)
+    assert intent.command == "task"
+    assert intent.method == "fallback"
+
+    # Outside thread WITH explicit inline task_id -> approves that task
+    intent2 = route_mention_intent("approve login-a1b2", in_thread=False, task_id=None, use_llm=False)
+    assert intent2.command == "approve"
+    assert intent2.options == {"task_id": "login-a1b2"}
+    assert intent2.method == "heuristic"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "don't merge yet",
+        "do not approve this",
+        "looks good, but change the button color",
+        "before we merge fix the header",
+    ],
+)
+def test_heuristic_approve_blocks_negation_and_caveats(text: str):
+    intent = route_mention_intent(text, in_thread=True, task_id="login-a1b2", use_llm=False)
+    assert intent.command == "steer"
+    assert intent.method == "fallback"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_action"),
+    [
+        ("preview", "start"),
+        ("open live app", "start"),
+        ("run this externally", "start"),
+        ("start preview", "start"),
+        ("verify in browser", "verify"),
+        ("check preview", "verify"),
+        ("test preview", "verify"),
+        ("stop preview", "stop"),
+        ("kill preview", "stop"),
+        ("restart preview", "restart"),
+        ("refresh preview", "restart"),
+        ("preview status", "status"),
+        ("is preview running?", "status"),
+    ],
+)
+def test_heuristic_preview_actions(text: str, expected_action: str):
+    intent = route_mention_intent(
+        text,
+        in_thread=False,
+        task_id=None,
+        project_name="chirp",
+        use_llm=False,
+    )
+    assert intent.command == "preview"
+    assert intent.options == {"action": expected_action, "target": "chirp"}
+    assert intent.method == "heuristic"
+    assert intent.confidence >= 0.9
+
+    # Inside thread, task_id takes precedence over project_name
+    thread_intent = route_mention_intent(
+        text,
+        in_thread=True,
+        task_id="chirp-ui-1a2b",
+        project_name="chirp",
+        use_llm=False,
+    )
+    assert thread_intent.command == "preview"
+    assert thread_intent.options == {"action": expected_action, "target": "chirp-ui-1a2b"}
+
+
+def test_heuristic_kill_extracts_reason():
+    intent = route_mention_intent(
+        "kill this, upstream API is deprecated",
+        in_thread=True,
+        task_id="api-sync-12ab",
+        use_llm=False,
+    )
+    assert intent.command == "kill"
+    assert intent.options == {"reason": "upstream API is deprecated", "task_id": "api-sync-12ab"}
+    assert intent.method == "heuristic"
+    assert intent.confidence >= 0.9
+
+    intent2 = route_mention_intent("drop this because we switched to SQLite", in_thread=True, task_id="db-9f01", use_llm=False)
+    assert intent2.command == "kill"
+    assert intent2.options["reason"] == "we switched to SQLite"
+
+    intent3 = route_mention_intent("abandon spike", in_thread=True, task_id="sp-0011", use_llm=False)
+    assert intent3.command == "kill"
+    assert intent3.options["reason"] == "spike"
+
+
+@pytest.mark.parametrize("text", ["abort", "cancel", "stop task", "cancel this"])
+def test_heuristic_abort_in_thread(text: str):
+    intent = route_mention_intent(text, in_thread=True, task_id="task_20261206_abcdef", use_llm=False)
+    assert intent.command == "abort"
+    assert intent.options == {"task_id": "task_20261206_abcdef"}
+    assert intent.method == "heuristic"
+    assert intent.confidence >= 0.9
+
+    # Outside thread with no task_id -> should not trigger abort
+    outside = route_mention_intent(text, in_thread=False, task_id=None, use_llm=False)
+    assert outside.command == "task"
+    assert outside.method == "fallback"
+
+
+@pytest.mark.parametrize("text", ["status", "what's the status", "how is it going?", "progress?"])
+def test_heuristic_status(text: str):
+    intent = route_mention_intent(text, in_thread=True, task_id="t-1234", use_llm=False)
+    assert intent.command == "status"
+    assert intent.options == {"task_id": "t-1234"}
+    assert intent.method == "heuristic"
+    assert intent.confidence >= 0.9
+
+
+@pytest.mark.parametrize("text", ["dashboard", "mission control", "open ui"])
+def test_heuristic_dashboard(text: str):
+    intent = route_mention_intent(text, in_thread=False, use_llm=False)
+    assert intent.command == "dashboard"
+    assert intent.options == {}
+    assert intent.method == "heuristic"
+    assert intent.confidence >= 0.9
+
+
+@pytest.mark.parametrize("text", ["list projects", "show projects", "what projects"])
+def test_heuristic_projects(text: str):
+    intent = route_mention_intent(text, in_thread=False, use_llm=False)
+    assert intent.command == "projects"
+    assert intent.options == {}
+    assert intent.method == "heuristic"
+    assert intent.confidence >= 0.9
+
+
+@pytest.mark.parametrize("text", ["help", "commands", "what can you do?", ""])
+def test_heuristic_help(text: str):
+    intent = route_mention_intent(text, in_thread=False, use_llm=False)
+    assert intent.command == "help"
+    assert intent.options == {}
+    assert intent.method == "heuristic"
+    assert intent.confidence >= 0.9
+
+
+def test_contextual_fallback_thread_and_channel():
+    steer = route_mention_intent(
+        "make the navbar sticky and use slate-900",
+        in_thread=True,
+        task_id="ui-4f2a",
+        use_llm=False,
+    )
+    assert steer.command == "steer"
+    assert steer.options == {"message": "make the navbar sticky and use slate-900", "task_id": "ui-4f2a"}
+    assert steer.method == "fallback"
+
+    task_plain = route_mention_intent(
+        "build a markdown notes editor",
+        in_thread=False,
+        project_name="notes",
+        use_llm=False,
+    )
+    assert task_plain.command == "task"
+    assert task_plain.options == {
+        "prompt": "build a markdown notes editor",
+        "browser_verify": False,
+        "mode": "auto",
+    }
+    assert task_plain.method == "fallback"
+
+    task_browser = route_mention_intent(
+        "build a dark mode toggle and verify in browser",
+        in_thread=False,
+        project_name="chirp",
+        use_llm=False,
+    )
+    assert task_browser.command == "task"
+    assert task_browser.options["browser_verify"] is True
+    assert task_browser.options["mode"] == "auto"
+
+    task_exp = route_mention_intent(
+        "try two competing approaches for the feed ranking algorithm",
+        in_thread=False,
+        project_name="chirp",
+        use_llm=False,
+    )
+    assert task_exp.command == "task"
+    assert task_exp.options["mode"] == "experiment"
+    assert task_exp.options["browser_verify"] is False
+
+
+def test_helper_detectors():
+    assert should_browser_verify("please verify in browser after building") is True
+    assert should_browser_verify("just add unit tests") is False
+    assert should_use_experiment_mode("run an A/B experiment on checkout UI") is True
+    assert should_use_experiment_mode("fix typo in README") is False
+    assert len(SUPPORTED_COMMANDS) == 10
+
+
+def test_llm_classifier_direct_json_and_flag_preservation(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("orchestrator.mention_router.shutil.which", lambda name: "/usr/local/bin/agy" if name == "agy" else None)
+
+    mock_proc = MagicMock(
+        returncode=0,
+        stdout=json.dumps(
+            {
+                "command": "task",
+                "options": {"prompt": "Build settings drawer", "browser_verify": False, "mode": "auto"},
+                "rationale": "User requested a new UI feature",
+            }
+        ),
+        stderr="",
+    )
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return mock_proc
+
+    monkeypatch.setattr("orchestrator.mention_router.subprocess.run", fake_run)
+
+    intent = route_mention_intent(
+        "Build a settings drawer using two competing approaches and verify in browser",
+        in_thread=False,
+        project_name="chirp",
+        use_llm=True,
+        llm_timeout=7.5,
+    )
+
+    assert len(calls) == 1
+    cmd, kwargs = calls[0]
+    assert cmd[0] == "/usr/local/bin/agy"
+    assert "-p" in cmd
+    assert "--output-format" in cmd and "json" in cmd
+    assert "--dangerously-skip-permissions" not in cmd
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    assert kwargs["timeout"] == 7.5
+
+    assert intent.command == "task"
+    assert intent.method == "llm"
+    assert intent.rationale == "User requested a new UI feature"
+    # Preserved from user text even though LLM returned False / "auto"
+    assert intent.options["browser_verify"] is True
+    assert intent.options["mode"] == "experiment"
+
+
+def test_llm_classifier_envelope_json(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("orchestrator.mention_router.shutil.which", lambda _: "/usr/local/bin/agy")
+
+    inner = '```json\n{"command": "preview", "options": {"action": "verify"}, "rationale": "Wants browser check"}\n```'
+    mock_proc = MagicMock(returncode=0, stdout=json.dumps({"result": inner}), stderr="")
+    monkeypatch.setattr("orchestrator.mention_router.subprocess.run", lambda *a, **kw: mock_proc)
+
+    intent = route_mention_intent(
+        "could you pull up the running site and inspect it visually?",
+        in_thread=True,
+        task_id="chirp-44a1",
+        project_name="chirp",
+        use_llm=True,
+    )
+    assert intent.command == "preview"
+    assert intent.options == {"action": "verify", "target": "chirp-44a1"}
+    assert intent.method == "llm"
+
+
+def test_llm_classifier_invalid_output_or_timeout_falls_back(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("orchestrator.mention_router.shutil.which", lambda _: "/usr/local/bin/agy")
+
+    # 1. Invalid command rejected -> falls back to steer in thread
+    bad_cmd = MagicMock(returncode=0, stdout=json.dumps({"command": "rm_rf", "options": {}}), stderr="")
+    monkeypatch.setattr("orchestrator.mention_router.subprocess.run", lambda *a, **kw: bad_cmd)
+    intent = route_mention_intent("tweak the spacing", in_thread=True, task_id="t-1234", use_llm=True)
+    assert intent.command == "steer"
+    assert intent.method == "fallback"
+
+    # 2. Timeout -> falls back cleanly
+    def raise_timeout(*a, **kw):
+        raise subprocess.TimeoutExpired(cmd="agy", timeout=1.0)
+
+    monkeypatch.setattr("orchestrator.mention_router.subprocess.run", raise_timeout)
+    intent2 = route_mention_intent("add search bar", in_thread=False, project_name="chirp", use_llm=True)
+    assert intent2.command == "task"
+    assert intent2.method == "fallback"
+
+    # 3. Missing agy binary -> falls back cleanly without calling subprocess
+    monkeypatch.setattr("orchestrator.mention_router.shutil.which", lambda _: None)
+    intent3 = route_mention_intent("add search bar", in_thread=False, project_name="chirp", use_llm=True)
+    assert intent3.command == "task"
+    assert intent3.method == "fallback"
