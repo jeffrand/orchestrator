@@ -110,19 +110,80 @@ class HostCoordinator:
             else:
                 lines.append(f"Step `{step_idx}` • `{tool_name}`{dur_str}")
         else:
-            usage = su.get("usage") if isinstance(su.get("usage"), dict) else {}
-            tok_parts: list[str] = []
-            if usage.get("thinking_tokens"):
-                tok_parts.append(f"thinking={usage['thinking_tokens']}tok")
-            if usage.get("output_tokens"):
-                tok_parts.append(f"out={usage['output_tokens']}tok")
-            tok_str = f" [{', '.join(tok_parts)}]" if tok_parts else ""
             if full_text:
-                lines.append(f"Step `{step_idx}`{dur_str}{tok_str}: {full_text[:350]}")
+                lines.append(f"Step `{step_idx}`{dur_str}: {full_text[:350]}")
             else:
-                lines.append(f"Step `{step_idx}` (`{step_type}`){dur_str}{tok_str}")
+                lines.append(f"Step `{step_idx}` (`{step_type}`){dur_str}")
 
         return "\n".join(lines)
+
+    async def _collect_review_artifacts(self, handle: Any, tid: str, track: str) -> list[str]:
+        """Collect screenshots, git diff, and created/modified deliverable files (e.g. SPEC.md) for Discord review."""
+        artifacts = list(self.containers.collect_screenshots(handle))
+        if not artifacts:
+            fallback_png = handle.path / ".artifacts" / "screenshots" / "dashboard_status.png"
+            if await asyncio.to_thread(self.capture_chrome_screenshot, "http://127.0.0.1:8765", fallback_png):
+                artifacts = list(self.containers.collect_screenshots(handle))
+
+        full_diff = await asyncio.to_thread(
+            subprocess.run,
+            ["git", "diff"],
+            cwd=str(handle.path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if full_diff.stdout.strip():
+            diff_rel = f".worktrees/{tid}/{track}/.artifacts/reports/{tid}.diff"
+            diff_path = handle.path / ".artifacts" / "reports" / f"{tid}.diff"
+            diff_path.parent.mkdir(parents=True, exist_ok=True)
+            diff_path.write_text(full_diff.stdout, encoding="utf-8")
+            artifacts.append(diff_rel)
+
+        # Include newly created/modified reviewable files (e.g. SPEC.md) so Discord users can read them directly.
+        porcelain = await asyncio.to_thread(
+            subprocess.run,
+            ["git", "status", "--porcelain"],
+            cwd=str(handle.path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        doc_exts = {".md", ".txt", ".rst", ".json", ".yaml", ".yml"}
+        code_exts = {".py", ".ts", ".tsx", ".js", ".jsx", ".html", ".css", ".sh", ".sql"}
+        skip_prefixes = (".artifacts/", ".git/", ".venv/", "node_modules/", "__pycache__/")
+        candidates: list[tuple[int, str]] = []
+        for raw_line in porcelain.stdout.splitlines():
+            if len(raw_line) < 4:
+                continue
+            status_code = raw_line[:2]
+            if "D" in status_code:
+                continue
+            rel_file = raw_line[3:].strip()
+            if " -> " in rel_file:
+                rel_file = rel_file.split(" -> ", 1)[1].strip()
+            rel_file = rel_file.strip('"')
+            if not rel_file or any(rel_file.startswith(p) for p in skip_prefixes):
+                continue
+            full_path = handle.path / rel_file
+            if not full_path.is_file():
+                continue
+            size = full_path.stat().st_size
+            if size <= 0 or size > 512 * 1024:
+                continue
+            ext = full_path.suffix.lower()
+            if ext in doc_exts:
+                candidates.append((0, rel_file))
+            elif ext in code_exts:
+                candidates.append((1, rel_file))
+
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        for _, rel_file in candidates[:5]:
+            rel_art = f".worktrees/{tid}/{track}/{rel_file}"
+            if rel_art not in artifacts:
+                artifacts.append(rel_art)
+
+        return artifacts[:10]
 
     @staticmethod
     def capture_chrome_screenshot(url: str, output_png: Path) -> bool:
@@ -349,7 +410,8 @@ class HostCoordinator:
             if self.antigravity_available():
                 augmented_prompt = (
                     f"{env.payload.summary}\n\n"
-                    "[System Note: If you build a web UI or HTML page, also start it briefly on an ephemeral port "
+                    "[System Note: Never use `file://` URLs in your summary; refer to files by repo-relative path "
+                    "(e.g. `SPEC.md`). If you build a web UI or HTML page, also start it briefly on an ephemeral port "
                     "and capture a screenshot into `.artifacts/screenshots/app_preview.png` using "
                     "`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new "
                     "--screenshot=.artifacts/screenshots/app_preview.png --window-size=1280,800 <url>`]"
@@ -380,25 +442,7 @@ class HostCoordinator:
                 text=True,
                 check=False,
             )
-            full_diff = await asyncio.to_thread(
-                subprocess.run,
-                ["git", "diff"],
-                cwd=str(handle.path),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-
-            artifacts = list(self.containers.collect_screenshots(handle))
-            if not artifacts:
-                fallback_png = handle.path / ".artifacts" / "screenshots" / "dashboard_status.png"
-                if await asyncio.to_thread(self.capture_chrome_screenshot, "http://127.0.0.1:8765", fallback_png):
-                    artifacts = list(self.containers.collect_screenshots(handle))
-            if full_diff.stdout.strip():
-                diff_rel = f".worktrees/{tid}/{track}/.artifacts/reports/{tid}.diff"
-                diff_path = handle.path / ".artifacts" / "reports" / f"{tid}.diff"
-                diff_path.write_text(full_diff.stdout, encoding="utf-8")
-                artifacts.append(diff_rel)
+            artifacts = await self._collect_review_artifacts(handle, tid, track)
 
             parts = [f"Runner `{runner_name}` exited `{rc}` on `{handle.branch}`."]
             if conversation_id:
@@ -594,6 +638,7 @@ class HostCoordinator:
                 summary_lines.append(f"Summary:\n```text\n{output_text[:900]}\n```")
             if test_proc is not None:
                 summary_lines.append(f"Tests (`pytest -q`): exit `{test_proc.returncode}`")
+            artifacts = await self._collect_review_artifacts(handle, tid, track)
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
                 TaskEventEnvelope(
@@ -604,7 +649,7 @@ class HostCoordinator:
                     actor=EventActor(type="agent", id="coordinator:agy"),
                     payload=EventPayload(
                         summary="\n".join(summary_lines),
-                        artifacts=self.containers.collect_screenshots(handle),
+                        artifacts=artifacts,
                         workflow_status=wf_status,
                         conversation_id=new_sid or session_id,
                     ),

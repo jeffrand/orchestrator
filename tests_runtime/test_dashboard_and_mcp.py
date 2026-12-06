@@ -129,5 +129,22 @@ def test_format_step_update_includes_tool_and_response_details() -> None:
         },
         full_text="Added endpoint and verified tests.",
     )
-    assert "thinking=49tok" in resp_msg
+    assert "thinking=" not in resp_msg
+    assert "out=" not in resp_msg
     assert "Added endpoint and verified tests." in resp_msg
+
+
+def test_discord_sanitize_strips_tokens_and_file_urls() -> None:
+    from orchestrator.discord_bridge import DiscordGatewayClient
+
+    raw = (
+        "Step `3` (1.2s) [thinking=164tok, out=1313tok]: "
+        "Draft ready in [SPEC.md](file:///Users/jeff/teamwork_projects/free-pdf-editor/SPEC.md) "
+        "and file:///Users/jeff/tmp/notes.txt"
+    )
+    cleaned = DiscordGatewayClient._sanitize_discord_text(raw)
+    assert "thinking=" not in cleaned
+    assert "out=" not in cleaned
+    assert "file://" not in cleaned
+    assert "`SPEC.md`" in cleaned
+    assert "`notes.txt`" in cleaned

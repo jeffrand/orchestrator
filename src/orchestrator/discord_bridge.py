@@ -743,8 +743,16 @@ class DiscordGatewayClient:
         return env
 
     @staticmethod
-    def _clean_progress_line(text: str) -> str:
-        stripped = re.sub(r"<discord_user_input[^>]*>\s*|\s*</discord_user_input[^>]*>", "", text).strip()
+    def _sanitize_discord_text(text: str) -> str:
+        cleaned = re.sub(r"<discord_user_input[^>]*>\s*|\s*</discord_user_input[^>]*>", "", text)
+        cleaned = re.sub(r"\s*\[(?:thinking=\d+tok|out=\d+tok)[^\]]*\]", "", cleaned)
+        cleaned = re.sub(r"\[([^\]]+)\]\(file://[^)]+\)", r"`\1`", cleaned)
+        cleaned = re.sub(r"file://\S+/([^/\s)]+)", r"`\1`", cleaned)
+        return cleaned.strip()
+
+    @classmethod
+    def _clean_progress_line(cls, text: str) -> str:
+        stripped = cls._sanitize_discord_text(text)
         first = stripped.splitlines()[0] if stripped else ""
         return first[:120]
 
@@ -790,9 +798,10 @@ class DiscordGatewayClient:
             if pname
             else self.config.dashboard_url
         )
+        cleaned_summary = self._sanitize_discord_text(current_summary)
         return {
             "title": f"{badge_map.get(status_key, '🟡 In Progress')} — `{task_id}` ({track})",
-            "description": clamp_text(self._clean_progress_line(current_summary) if "\n" not in current_summary else current_summary, 1800),
+            "description": clamp_text(self._clean_progress_line(cleaned_summary) if "\n" not in cleaned_summary else cleaned_summary, 1800),
             "color": color_map.get(status_key, 0x58A6FF),
             "fields": [
                 {"name": "Recent Progress", "value": clamp_text(recent, 1000), "inline": False},
@@ -861,9 +870,24 @@ class DiscordGatewayClient:
                         })
                     mention = f"<@{owner_id}> " if should_ping else ""
                     mentions_cfg = {"parse": [], "users": [owner_id]} if should_ping else ALLOWED_MENTIONS_NONE
+                    attached_names = ", ".join(f"`{Path(a).name}`" for a in env.payload.artifacts[:10])
+                    if env.kind == "verdict":
+                        artifact_msg = (
+                            f"{mention}**Ready for review (`{task_id}`)** — attached: {attached_names}\n"
+                            "• Open the attached file(s) above to review directly in Discord\n"
+                            "• Reply in this thread (or `/steer`) to request changes\n"
+                            "• Run `/approve` when ready to commit & push"
+                        )
+                    elif env.kind == "question":
+                        artifact_msg = (
+                            f"{mention}**Waiting for your input (`{task_id}`)** — attached: {attached_names}\n"
+                            "• Reply in this thread or run `/steer` to answer"
+                        )
+                    else:
+                        artifact_msg = f"{mention}**Artifacts for `{task_id}`** ({attached_names})"
                     await self.rest.post_message(
                         thread_id,
-                        f"{mention}**Artifacts for `{task_id}`**",
+                        artifact_msg,
                         artifact_paths=env.payload.artifacts,
                         embeds=media_embeds or None,
                         repo_root=task_repo,
