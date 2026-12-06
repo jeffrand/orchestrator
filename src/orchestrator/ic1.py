@@ -180,6 +180,7 @@ class EventPayload(BaseModel):
     artifacts: list[str] = Field(default_factory=list)
     sha: str | None = None
     preview_url: str | None = None
+    browser_verification: dict[str, Any] | None = None
 
     @field_validator("details_path")
     @classmethod

@@ -33,7 +33,7 @@ from orchestrator.ic1 import (
     TaskEventEnvelope,
     generate_task_id,
 )
-from orchestrator.preview import PreviewManager, detect_preview_command
+from orchestrator.preview import PreviewManager, detect_preview_command, should_browser_verify
 from orchestrator.worktree import WorktreeHandle, WorktreeManager
 
 FEEDBACK_CLARIFY_PROMPT_NOTE = (
@@ -103,6 +103,53 @@ class HostCoordinator:
             return str(meta.get("public_url") or f"{dash_base}/preview/{target_id}/")
         except Exception:
             return None
+
+    async def _best_effort_browser_verify(
+        self,
+        tid: str,
+        track: str,
+        worktree_path: Path,
+        preview_url: str | None,
+        prompt: str,
+        explicit_flag: Any = None,
+    ) -> tuple[dict[str, Any] | None, str, str | None]:
+        """Run live browser verification against a task preview when requested."""
+        if not preview_url or not should_browser_verify(prompt, explicit_flag):
+            return None, "", None
+        await self.bus.publish(
+            self.bus.discord_outbound_stream(tid),
+            TaskEventEnvelope(
+                task_id=tid,
+                track=track,
+                source="swarm",
+                kind="status",
+                actor=EventActor(type="agent", id="coordinator:browser-verifier"),
+                payload=EventPayload(
+                    summary=f"Running live browser verification against {preview_url}...",
+                    workflow_status="in_testing",
+                    preview_url=preview_url,
+                ),
+            ),
+        )
+        shot_rel = f".worktrees/{tid}/{track}/.artifacts/screenshots/browser_verify.png"
+        shot_abs = worktree_path / ".artifacts" / "screenshots" / "browser_verify.png"
+        try:
+            mgr = PreviewManager(self.config.redis_url, self.config)
+            res = await asyncio.to_thread(mgr.verify_preview, tid, screenshot_path=shot_abs)
+        except Exception as exc:
+            res = {"passed": False, "url": preview_url, "http_status": 0, "errors": [str(exc)]}
+
+        if res.get("passed"):
+            line = (
+                f"Browser Verification: **PASS** "
+                f"(HTTP `{res.get('http_status', 200)}`, `{res.get('latency_ms', 0)}ms`, "
+                f"`{res.get('assets_checked', 0)}` assets checked, `{res.get('interactive_elements', 0)}` controls)"
+            )
+        else:
+            err_txt = "; ".join(str(e) for e in (res.get("errors") or [])[:2]) or "check failed"
+            line = f"Browser Verification: **FAIL** (`{err_txt[:160]}`)"
+        saved_rel = shot_rel if shot_abs.is_file() and shot_abs.stat().st_size > 0 else None
+        return res, line, saved_rel
 
     @staticmethod
     def claude_available() -> str | None:
@@ -1044,6 +1091,7 @@ class HostCoordinator:
         specs: list[TrackSpec],
         wt_mgr: WorktreeManager,
         repo_root: Path,
+        browser_verify: Any = None,
     ) -> None:
         """Execute competing tracks in parallel, verify in sandbox/scrubbed host, and pick a winner blindly."""
         await self.bus.publish(
@@ -1164,23 +1212,31 @@ class HostCoordinator:
         summary = f"**Blind Verifier: `{verdict['decision']}`**\n{verdict['evidence']}\n" + "\n".join(score_lines)
         pr_info = None
         preview_url: str | None = None
+        browser_verification: dict[str, Any] | None = None
+        bv_line = ""
         artifacts: list[str] = []
         wf_status = "killed"
         kind = "blocked"
         if winner_track:
             await self.bus.client.hset("discord:task_winning_track", tid, winner_track)
             winner_out = next(o for o in outcomes if o.track == winner_track)
-            artifacts = winner_out.artifacts
+            artifacts = list(winner_out.artifacts)
             pr_info = await self._ensure_draft_pr(
                 wt_mgr, tid, winner_track, title=f"[{tid}] {verdict['decision']}", body=summary
             )
             project_name = str((await self.bus.client.hget("discord:task_projects", tid)) or repo_root.name)
+            winner_wt = wt_mgr.worktree_path(tid, winner_track)
             preview_url = await self._best_effort_start_preview(
                 tid,
-                wt_mgr.worktree_path(tid, winner_track),
+                winner_wt,
                 project_name=project_name,
                 task_id=tid,
             )
+            browser_verification, bv_line, bv_shot = await self._best_effort_browser_verify(
+                tid, winner_track, winner_wt, preview_url, prompt_summary, browser_verify
+            )
+            if bv_shot and bv_shot not in artifacts:
+                artifacts.insert(0, bv_shot)
             wf_status = "in_review"
             kind = "verdict"
 
@@ -1193,12 +1249,15 @@ class HostCoordinator:
                 kind=kind,
                 actor=EventActor(type="agent", id="coordinator:blind-verifier"),
                 payload=EventPayload(
-                    summary=summary + (f"\nPR (Draft): {pr_info['url']}" if pr_info and pr_info.get("url") else ""),
+                    summary=summary
+                    + (f"\nPR (Draft): {pr_info['url']}" if pr_info and pr_info.get("url") else "")
+                    + (f"\n{bv_line}" if bv_line else ""),
                     artifacts=artifacts,
                     workflow_status=wf_status,
                     eval_decision=verdict["decision"],
                     pr_url=pr_info.get("url") if pr_info else None,
                     preview_url=preview_url,
+                    browser_verification=browser_verification,
                 ),
             ),
         )
@@ -1228,7 +1287,14 @@ class HostCoordinator:
                     explicit_runner=str(extra.get("runner") or "auto"),
                 )
                 if len(planned) > 1:
-                    await self._run_experiment_tracks(tid, env.payload.summary, planned, wt_mgr, repo_root)
+                    await self._run_experiment_tracks(
+                        tid,
+                        env.payload.summary,
+                        planned,
+                        wt_mgr,
+                        repo_root,
+                        browser_verify=extra.get("browser_verify"),
+                    )
                     return
 
             base_ref = await asyncio.to_thread(self._sync_and_resolve_base_ref, repo_root)
@@ -1328,6 +1394,7 @@ class HostCoordinator:
                     eval_decision = str(eval_data.get("decision") or eval_decision).upper()
                 except json.JSONDecodeError:
                     pass
+            browser_verification: dict[str, Any] | None = None
             if asked_question:
                 kind = "question"
                 wf_status = "waiting_for_input"
@@ -1350,7 +1417,15 @@ class HostCoordinator:
                 preview_url = await self._best_effort_start_preview(
                     tid, handle.path, project_name=project_name, task_id=tid
                 )
+                browser_verification, bv_line, bv_shot = await self._best_effort_browser_verify(
+                    tid, track, handle.path, preview_url, env.payload.summary, extra.get("browser_verify")
+                )
+                if bv_line:
+                    parts.append(bv_line)
+                if bv_shot and bv_shot not in artifacts:
+                    artifacts.insert(0, bv_shot)
             else:
+                browser_verification = None
                 kind = "blocked"
                 wf_status = "blocked"
             summary = "\n".join(parts)
@@ -1370,6 +1445,7 @@ class HostCoordinator:
                         conversation_id=conversation_id or None,
                         pr_url=pr_info.get("url") if pr_info else None,
                         preview_url=preview_url,
+                        browser_verification=browser_verification,
                         question_text=str(mcp_q or output_text)[:3000] if asked_question else None,
                         eval_decision=eval_decision,
                     ),

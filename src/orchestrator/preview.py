@@ -13,9 +13,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
+import httpx
 import redis as sync_redis
 
 from orchestrator.config import OrchestratorConfig
@@ -486,3 +489,246 @@ class PreviewManager:
         if proj.repo_path.is_dir():
             return proj.repo_path, proj.name, target_id
         return None, None, None
+
+    def verify_preview(
+        self,
+        target_id: str,
+        *,
+        screenshot_path: Path | None = None,
+        timeout_sec: float = 25.0,
+    ) -> dict[str, Any]:
+        """Run live browser verification against a running preview and store the result in Redis."""
+        info = self.get_preview(target_id)
+        if not info or info.get("status") != "running":
+            return {
+                "passed": False,
+                "url": "",
+                "http_status": 0,
+                "latency_ms": 0,
+                "title": "",
+                "assets_checked": 0,
+                "failed_assets": [],
+                "dom_text_len": 0,
+                "interactive_elements": 0,
+                "chrome_verified": False,
+                "screenshot_path": None,
+                "errors": [f"Preview `{target_id}` is not running."],
+                "checked_at": datetime.now(timezone.utc).isoformat(),
+            }
+
+        public_url = str(info.get("public_url") or "").strip()
+        local_url = str(info.get("local_url") or "").strip()
+        target_url = public_url or local_url
+        if public_url and local_url and public_url != local_url:
+            try:
+                probe = httpx.get(public_url, follow_redirects=True, timeout=4.0)
+                if probe.status_code != 200:
+                    target_url = local_url
+            except httpx.HTTPError:
+                target_url = local_url
+
+        result = verify_preview_in_browser(
+            target_url,
+            screenshot_path=screenshot_path,
+            timeout_sec=timeout_sec,
+        )
+        info["browser_verification"] = result
+        try:
+            self._client.hset(PREVIEWS_REDIS_KEY, target_id, json.dumps(info))
+        except sync_redis.RedisError:
+            pass
+        return result
+
+
+_BROWSER_VERIFY_KEYWORDS = (
+    "browser verify",
+    "verify in browser",
+    "live browser",
+    "browser verification",
+    "e2e browser",
+    "visual verify",
+    "check in browser",
+    "test in browser",
+)
+_ASSET_ATTR_RE = re.compile(
+    r"""<(?:script\b[^>]*\bsrc|link\b[^>]*\brel=["']?stylesheet["']?[^>]*\bhref|link\b[^>]*\bhref=["'][^"']+["'][^>]*\brel=["']?stylesheet["']?)[^>]*?=["']([^"']+)["']""",
+    re.IGNORECASE,
+)
+_SCRIPT_SRC_RE = re.compile(r"""<script\b[^>]*\bsrc=["']([^"']+)["']""", re.IGNORECASE)
+_STYLE_HREF_RE = re.compile(r"""<link\b[^>]*\bhref=["']([^"']+\.css(?:\?[^"']*)?)["']""", re.IGNORECASE)
+_TITLE_RE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_TAG_STRIP_RE = re.compile(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>|<[^>]+>", re.IGNORECASE | re.DOTALL)
+_INTERACTIVE_RE = re.compile(r"<(?:button|a|input|textarea|select|form)\b", re.IGNORECASE)
+
+
+def should_browser_verify(prompt: str, explicit_flag: Any = None) -> bool:
+    """Return True if live browser verification was explicitly requested or implied in the prompt."""
+    if isinstance(explicit_flag, bool):
+        return explicit_flag
+    if isinstance(explicit_flag, str) and explicit_flag.strip():
+        val = explicit_flag.strip().lower()
+        if val in {"1", "true", "yes", "on", "browser"}:
+            return True
+        if val in {"0", "false", "no", "off", "none"}:
+            return False
+    lowered = (prompt or "").lower()
+    return any(kw in lowered for kw in _BROWSER_VERIFY_KEYWORDS)
+
+
+def _find_chrome_binary() -> str | None:
+    candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        shutil.which("google-chrome"),
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+    ]
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return str(cand)
+    return None
+
+
+def _chrome_launch_prefix(chrome_bin: str) -> list[str]:
+    """Ensure Chrome launches arm64-native on Apple Silicon even from a Rosetta Python venv."""
+    if sys.platform == "darwin" and shutil.which("arch") and Path("/usr/bin/arch").exists():
+        try:
+            if subprocess.run(["/usr/bin/arch", "-arm64", "/usr/bin/true"], capture_output=True, check=False).returncode == 0:
+                return ["/usr/bin/arch", "-arm64", chrome_bin]
+        except OSError:
+            pass
+    return [chrome_bin]
+
+
+def verify_preview_in_browser(
+    url: str,
+    *,
+    screenshot_path: Path | None = None,
+    timeout_sec: float = 25.0,
+) -> dict[str, Any]:
+    """Verify a live prototype URL via HTTP/asset checks and headless Chrome DOM + screenshot capture."""
+    errors: list[str] = []
+    failed_assets: list[str] = []
+    assets_checked = 0
+    http_status = 0
+    latency_ms = 0
+    html_text = ""
+    title = ""
+    dom_text_len = 0
+    interactive_elements = 0
+    chrome_verified = False
+    saved_shot: str | None = None
+
+    started = time.monotonic()
+    try:
+        with httpx.Client(follow_redirects=True, timeout=min(10.0, timeout_sec)) as client:
+            resp = client.get(url)
+            http_status = resp.status_code
+            latency_ms = int((time.monotonic() - started) * 1000)
+            html_text = resp.text or ""
+            if http_status != 200:
+                errors.append(f"HTTP {http_status} from {url}")
+            if not html_text.strip():
+                errors.append("Empty response body")
+            if "Traceback (most recent call last)" in html_text or "502 Bad Gateway" in html_text:
+                errors.append("Server error page detected in HTML body")
+
+            parsed_base = urlparse(str(resp.url))
+            raw_assets = list(dict.fromkeys(_SCRIPT_SRC_RE.findall(html_text) + _STYLE_HREF_RE.findall(html_text)))
+            for asset in raw_assets[:12]:
+                if asset.startswith(("data:", "javascript:", "mailto:")):
+                    continue
+                resolved = urljoin(str(resp.url), asset)
+                if urlparse(resolved).netloc != parsed_base.netloc:
+                    continue
+                assets_checked += 1
+                try:
+                    a_resp = client.get(resolved)
+                    if a_resp.status_code >= 400:
+                        failed_assets.append(f"{asset} (HTTP {a_resp.status_code})")
+                except httpx.HTTPError as exc:
+                    failed_assets.append(f"{asset} ({type(exc).__name__})")
+    except httpx.HTTPError as exc:
+        latency_ms = int((time.monotonic() - started) * 1000)
+        errors.append(f"HTTP request failed: {exc}")
+
+    if failed_assets:
+        errors.append(f"Failed assets: {', '.join(failed_assets[:3])}")
+
+    title_match = _TITLE_RE.search(html_text)
+    if title_match:
+        title = re.sub(r"\s+", " ", title_match.group(1)).strip()[:120]
+
+    chrome_bin = _find_chrome_binary()
+    if chrome_bin and http_status == 200:
+        with tempfile.TemporaryDirectory(prefix="orch-chrome-") as chrome_profile:
+            chrome_base_args = [
+                *_chrome_launch_prefix(chrome_bin),
+                "--headless=new",
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                f"--user-data-dir={chrome_profile}",
+                "--window-size=1280,800",
+            ]
+            dom_file = Path(chrome_profile) / "dom.html"
+            try:
+                with dom_file.open("wb") as dom_fh:
+                    dom_proc = subprocess.run(
+                        [*chrome_base_args, "--dump-dom", url],
+                        stdin=subprocess.DEVNULL,
+                        stdout=dom_fh,
+                        stderr=subprocess.DEVNULL,
+                        timeout=min(20.0, timeout_sec),
+                        check=False,
+                    )
+                dom_text = dom_file.read_text(encoding="utf-8", errors="ignore") if dom_file.is_file() else ""
+                if dom_proc.returncode == 0 and dom_text.strip():
+                    chrome_verified = True
+                    dom = dom_text
+                    dom_title = _TITLE_RE.search(dom)
+                    if dom_title:
+                        title = re.sub(r"\s+", " ", dom_title.group(1)).strip()[:120]
+                    visible = re.sub(r"\s+", " ", _TAG_STRIP_RE.sub(" ", dom)).strip()
+                    dom_text_len = len(visible)
+                    interactive_elements = len(_INTERACTIVE_RE.findall(dom))
+                    if dom_text_len == 0:
+                        errors.append("Headless Chrome rendered an empty DOM body")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                errors.append(f"Headless Chrome DOM check failed: {exc}")
+
+            if screenshot_path is not None:
+                try:
+                    screenshot_path.parent.mkdir(parents=True, exist_ok=True)
+                    shot_proc = subprocess.run(
+                        [*chrome_base_args, f"--screenshot={screenshot_path}", url],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=min(15.0, timeout_sec),
+                        check=False,
+                    )
+                    if shot_proc.returncode == 0 and screenshot_path.is_file() and screenshot_path.stat().st_size > 0:
+                        saved_shot = str(screenshot_path)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+    elif html_text:
+        visible = re.sub(r"\s+", " ", _TAG_STRIP_RE.sub(" ", html_text)).strip()
+        dom_text_len = len(visible)
+        interactive_elements = len(_INTERACTIVE_RE.findall(html_text))
+
+    passed = http_status == 200 and not failed_assets and not errors and dom_text_len > 0
+    return {
+        "passed": passed,
+        "url": url,
+        "http_status": http_status,
+        "latency_ms": latency_ms,
+        "title": title,
+        "assets_checked": assets_checked,
+        "failed_assets": failed_assets,
+        "dom_text_len": dom_text_len,
+        "interactive_elements": interactive_elements,
+        "chrome_verified": chrome_verified,
+        "screenshot_path": saved_shot,
+        "errors": errors,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }

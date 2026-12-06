@@ -71,6 +71,12 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
             },
             {"name": "parent_task_id", "description": "Optional parent task_id if this is a subtask", "type": 3, "required": False},
             {"name": "depends_on", "description": "Optional comma-separated task_ids this task depends on", "type": 3, "required": False},
+            {
+                "name": "browser_verify",
+                "description": "Run live headless Chrome verification against the preview URL before review",
+                "type": 5,
+                "required": False,
+            },
         ],
     },
     {
@@ -163,6 +169,7 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
                 "choices": [
                     {"name": "Start", "value": "start"},
                     {"name": "Status", "value": "status"},
+                    {"name": "Verify in Browser", "value": "verify"},
                     {"name": "Stop", "value": "stop"},
                 ],
             },
@@ -867,6 +874,17 @@ class DiscordGatewayClient:
                     placeholder="Why is this approach unviable?",
                 )
                 return None
+            elif cid.startswith("orch_preview_"):
+                prefix_action, target_val = cid.split(":", 1) if ":" in cid else (cid, "")
+                action_map = {
+                    "orch_preview_verify": "verify",
+                    "orch_preview_restart": "restart",
+                    "orch_preview_stop": "stop",
+                    "orch_preview_start": "start",
+                }
+                if prefix_action in action_map and target_val:
+                    cmd_name = "preview"
+                    options = {"target": target_val, "action": action_map[prefix_action]}
         elif itype == 5:  # Modal submit (MODAL_SUBMIT)
             cid = str(cmd_data.get("custom_id") or "")
             modal_val = ""
@@ -1012,37 +1030,58 @@ class DiscordGatewayClient:
             dash_base = (self.config.dashboard_url or "http://127.0.0.1:8765").rstrip("/")
             if action == "stop":
                 stopped = await asyncio.to_thread(mgr.stop_preview, target_id)
-                msg = (
-                    f"Stopped preview for `{target_id}`."
-                    if stopped
-                    else f"No active preview found for `{target_id}`."
+                note = f"Stopped preview for `{target_id}`." if stopped else f"Preview `{target_id}` was already stopped."
+                embed, components = self._build_preview_embed(target_id, None, dash_base=dash_base, note=note)
+                await self.rest.edit_original_interaction(
+                    interaction_token, "", embeds=[embed], components=components
                 )
-                await self.rest.edit_original_interaction(interaction_token, msg)
                 return None
 
             if action == "status":
                 info = await asyncio.to_thread(mgr.get_preview, target_id)
-                if not info or info.get("status") != "running":
-                    await self.rest.edit_original_interaction(
-                        interaction_token,
-                        f"Preview for `{target_id}` is not running. Run `/preview target:{target_id}` to start it.",
-                    )
-                    return None
-                preview_url = f"{dash_base}/preview/{target_id}/"
-                components = [
-                    {
-                        "type": 1,
-                        "components": [
-                            {"type": 2, "style": 5, "label": "Open Live App ↗", "url": preview_url}
-                        ],
-                    }
-                ]
+                active = info if (info and info.get("status") == "running") else None
+                embed, components = self._build_preview_embed(target_id, active, dash_base=dash_base)
                 await self.rest.edit_original_interaction(
-                    interaction_token,
-                    f"**Live Preview (`{target_id}`):** {preview_url}",
-                    components=components,
+                    interaction_token, "", embeds=[embed], components=components
                 )
                 return None
+
+            if action == "verify":
+                info = await asyncio.to_thread(mgr.get_preview, target_id)
+                if not info or info.get("status") != "running":
+                    app_dir, proj_name, resolved_tid = await asyncio.to_thread(
+                        mgr.resolve_target_dir, target_id, self.projects
+                    )
+                    if app_dir is None:
+                        await self.rest.edit_original_interaction(
+                            interaction_token, f"Could not resolve a runnable app for `{target_id}`."
+                        )
+                        return None
+                    try:
+                        info = await asyncio.to_thread(
+                            mgr.start_preview,
+                            target_id,
+                            app_dir,
+                            project=proj_name,
+                            task_id=resolved_tid,
+                        )
+                    except Exception as exc:
+                        await self.rest.edit_original_interaction(
+                            interaction_token, f"Failed to start preview for `{target_id}`: `{exc}`"
+                        )
+                        return None
+                bv_res = await asyncio.to_thread(mgr.verify_preview, target_id)
+                info = await asyncio.to_thread(mgr.get_preview, target_id) or info
+                if isinstance(info, dict):
+                    info["browser_verification"] = bv_res
+                embed, components = self._build_preview_embed(target_id, info, dash_base=dash_base)
+                await self.rest.edit_original_interaction(
+                    interaction_token, "", embeds=[embed], components=components
+                )
+                return None
+
+            if action == "restart":
+                await asyncio.to_thread(mgr.stop_preview, target_id)
 
             app_dir, proj_name, resolved_tid = await asyncio.to_thread(
                 mgr.resolve_target_dir, target_id, self.projects
@@ -1068,19 +1107,9 @@ class DiscordGatewayClient:
                 )
                 return None
 
-            preview_url = f"{dash_base}/preview/{target_id}/"
-            components = [
-                {
-                    "type": 1,
-                    "components": [
-                        {"type": 2, "style": 5, "label": "Open Live App ↗", "url": preview_url}
-                    ],
-                }
-            ]
+            embed, components = self._build_preview_embed(target_id, info, dash_base=dash_base)
             await self.rest.edit_original_interaction(
-                interaction_token,
-                f"**Live Preview (`{target_id}`):** {preview_url} (port `{info.get('port')}`)",
-                components=components,
+                interaction_token, "", embeds=[embed], components=components
             )
             return None
 
@@ -1233,6 +1262,7 @@ class DiscordGatewayClient:
                 runner=str(options.get("runner") or "auto"),
                 mode=str(options.get("mode") or "auto"),
                 reason=str(options.get("reason") or ""),
+                browser_verify=options.get("browser_verify"),
             ),
         )
         await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
@@ -1259,6 +1289,120 @@ class DiscordGatewayClient:
         first = stripped.splitlines()[0] if stripped else ""
         return first[:120]
 
+    @staticmethod
+    def _format_browser_verification(bv: dict[str, Any] | None) -> str:
+        if not isinstance(bv, dict):
+            return "⚪ Not verified yet — click **Verify in Browser**"
+        if bv.get("passed"):
+            status = bv.get("http_status", 200)
+            ms = bv.get("latency_ms", 0)
+            assets = bv.get("assets_checked", 0)
+            controls = bv.get("interactive_elements", 0)
+            mode = "Chrome" if bv.get("chrome_verified") else "HTTP"
+            return f"✅ **PASS** ({mode}) · HTTP `{status}` · `{ms}ms` · `{assets}` assets · `{controls}` controls"
+        errs = "; ".join(str(e) for e in (bv.get("errors") or [])[:2]) or f"HTTP {bv.get('http_status', 0)}"
+        return f"❌ **FAIL** · {clamp_text(errs, 220)}"
+
+    @classmethod
+    def _build_preview_embed(
+        cls,
+        target_id: str,
+        preview: dict[str, Any] | None,
+        *,
+        dash_base: str,
+        note: str | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Build a richly formatted Discord Preview Status Card embed and interactive buttons."""
+        is_running = isinstance(preview, dict) and preview.get("status") == "running"
+        bv = preview.get("browser_verification") if isinstance(preview, dict) else None
+        preview_url = f"{dash_base.rstrip('/')}/preview/{target_id}/"
+        if isinstance(preview, dict) and preview.get("public_url"):
+            preview_url = str(preview["public_url"])
+
+        if not is_running:
+            embed = {
+                "title": f"⚫ Preview Stopped — {target_id}",
+                "description": note or f"No live preview server is currently running for `{target_id}`.",
+                "color": 0x6E7681,
+                "fields": [
+                    {"name": "Status", "value": "⚫ Stopped", "inline": True},
+                    {"name": "Target", "value": f"`{target_id}`", "inline": True},
+                ],
+                "footer": {"text": f"{target_id} • Click Start Preview to launch external proxy"},
+            }
+            components = [
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 2,
+                            "style": 3,
+                            "label": "Start Preview",
+                            "custom_id": f"orch_preview_start:{target_id}",
+                        }
+                    ],
+                }
+            ]
+            return embed, components
+
+        if isinstance(bv, dict) and bv.get("passed"):
+            color = 0x3FB950
+            title = f"🟢 Live Preview — {target_id}"
+        elif isinstance(bv, dict) and not bv.get("passed"):
+            color = 0xF85149
+            title = f"🔴 Preview Check Failed — {target_id}"
+        else:
+            color = 0x58A6FF
+            title = f"🌐 Live Preview — {target_id}"
+
+        port = preview.get("port", "?")
+        pid = preview.get("pid", "?")
+        fields: list[dict[str, Any]] = [
+            {"name": "Status", "value": "🟢 Running", "inline": True},
+            {"name": "External URL", "value": f"[Open Live App ↗]({preview_url})", "inline": True},
+            {"name": "Runtime", "value": f"Port `{port}` · PID `{pid}`", "inline": True},
+            {"name": "Browser Verification", "value": cls._format_browser_verification(bv), "inline": False},
+        ]
+        if isinstance(bv, dict) and bv.get("title"):
+            fields.append({"name": "Rendered Title", "value": f"`{str(bv['title'])[:80]}`", "inline": True})
+        if preview.get("project"):
+            fields.append({"name": "Project", "value": f"`{preview['project']}`", "inline": True})
+
+        embed = {
+            "title": title,
+            "description": note or f"Externally reachable via Mission Control reverse proxy:\n{preview_url}",
+            "color": color,
+            "fields": fields,
+            "footer": {"text": f"{target_id} • Mission Control External Proxy"},
+        }
+        components = [
+            {
+                "type": 1,
+                "components": [
+                    {"type": 2, "style": 5, "label": "Open Live App ↗", "url": preview_url},
+                    {
+                        "type": 2,
+                        "style": 1,
+                        "label": "Verify in Browser",
+                        "custom_id": f"orch_preview_verify:{target_id}",
+                    },
+                    {
+                        "type": 2,
+                        "style": 2,
+                        "label": "Restart",
+                        "custom_id": f"orch_preview_restart:{target_id}",
+                    },
+                    {
+                        "type": 2,
+                        "style": 4,
+                        "label": "Stop",
+                        "custom_id": f"orch_preview_stop:{target_id}",
+                    },
+                ],
+            }
+        ]
+        return embed, components
+
     def _build_status_embed(
         self,
         task_id: str,
@@ -1269,6 +1413,7 @@ class DiscordGatewayClient:
         workflow_status: str | None = None,
         pr_url: str | None = None,
         preview_url: str | None = None,
+        browser_verification: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         status_key = workflow_status or (
             "waiting_for_input" if kind == "question"
@@ -1313,6 +1458,14 @@ class DiscordGatewayClient:
             fields.append({"name": "Review PR", "value": pr_url, "inline": True})
         if preview_url:
             fields.append({"name": "Live Preview", "value": f"[Open Live App ↗]({preview_url})", "inline": True})
+        if isinstance(browser_verification, dict):
+            fields.append(
+                {
+                    "name": "Browser Verification",
+                    "value": self._format_browser_verification(browser_verification),
+                    "inline": False,
+                }
+            )
         task_title = self.task_titles.get(task_id)
         display_name = task_title if task_title else f"`{task_id}`"
         desc_text = self._clean_progress_line(cleaned_summary) if "\n" not in cleaned_summary else cleaned_summary
@@ -1387,6 +1540,7 @@ class DiscordGatewayClient:
             wf_status = str(extra.get("workflow_status")) if extra.get("workflow_status") else None
             pr_url = str(extra.get("pr_url")) if extra.get("pr_url") else None
             preview_url = env.payload.preview_url or (str(extra.get("preview_url")) if extra.get("preview_url") else None)
+            browser_verification = env.payload.browser_verification
             if not preview_url:
                 dash_base = (self.config.dashboard_url or "http://127.0.0.1:8765").rstrip("/")
                 for candidate_id in (task_id, self.task_projects.get(task_id)):
@@ -1398,6 +1552,8 @@ class DiscordGatewayClient:
                             prev_meta = json.loads(str(raw_prev))
                             if isinstance(prev_meta, dict) and prev_meta.get("status", "running") == "running":
                                 preview_url = str(prev_meta.get("public_url") or f"{dash_base}/preview/{candidate_id}/")
+                                if browser_verification is None and isinstance(prev_meta.get("browser_verification"), dict):
+                                    browser_verification = prev_meta["browser_verification"]
                                 break
                         except json.JSONDecodeError:
                             pass
@@ -1410,6 +1566,7 @@ class DiscordGatewayClient:
                 workflow_status=wf_status,
                 pr_url=pr_url,
                 preview_url=preview_url,
+                browser_verification=browser_verification,
             )
             status_msg_id = self.status_message_ids.get(task_id)
 

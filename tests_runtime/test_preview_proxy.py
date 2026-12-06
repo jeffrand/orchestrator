@@ -17,6 +17,8 @@ from orchestrator.preview import (
     PreviewManager,
     detect_preview_command,
     rewrite_html_for_preview,
+    should_browser_verify,
+    verify_preview_in_browser,
 )
 from orchestrator.projects import ProjectConfig, ProjectRegistry
 
@@ -224,3 +226,43 @@ def test_resolve_target_dir(redis_url: str, tmp_path: Path) -> None:
 
     # Unknown target
     assert mgr.resolve_target_dir("nonexistent-id", registry) == (None, None, None)
+
+
+def test_should_browser_verify_flags_and_keywords() -> None:
+    assert should_browser_verify("Build API", explicit_flag=True) is True
+    assert should_browser_verify("Build API", explicit_flag=False) is False
+    assert should_browser_verify("Build UI and verify in browser") is True
+    assert should_browser_verify("Run live browser verification on feed") is True
+    assert should_browser_verify("Add SQLite index") is False
+
+
+def test_verify_preview_in_browser_live_local_server(redis_url: str, tmp_path: Path) -> None:
+    app_dir = tmp_path / "demo_site"
+    app_dir.mkdir()
+    (app_dir / "style.css").write_text("body { color: white; }", encoding="utf-8")
+    (app_dir / "index.html").write_text(
+        "<!doctype html><html><head><title>Chirp Test</title>"
+        '<link rel="stylesheet" href="/style.css"></head>'
+        "<body><h1>Hello Chirp</h1><button>Post</button></body></html>",
+        encoding="utf-8",
+    )
+
+    cfg = OrchestratorConfig(repo_root=tmp_path, redis_url=redis_url)
+    mgr = PreviewManager(redis_url, config=cfg)
+    try:
+        meta = mgr.start_preview("demo-site", app_dir, project="demo-site")
+        shot = tmp_path / "verify_shot.png"
+        res = mgr.verify_preview("demo-site", screenshot_path=shot)
+        assert res["passed"] is True
+        assert res["http_status"] == 200
+        assert res["title"] == "Chirp Test"
+        assert res["assets_checked"] == 1
+        assert res["failed_assets"] == []
+        assert res["interactive_elements"] >= 1
+        assert res["dom_text_len"] > 0
+
+        stored = mgr.get_preview("demo-site")
+        assert stored is not None
+        assert stored["browser_verification"]["passed"] is True
+    finally:
+        mgr.stop_preview("demo-site")

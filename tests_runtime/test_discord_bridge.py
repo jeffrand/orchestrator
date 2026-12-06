@@ -210,7 +210,9 @@ async def test_slash_preview_start_status_stop(redis_url: str, tmp_path: Path) -
         assert env is None
         start_edit = edits[-1]
         expected_url = "https://demo-dash.trycloudflare.com/preview/chirp/"
-        assert expected_url in str(start_edit["content"])
+        start_embed = start_edit["embeds"][0]  # type: ignore[index]
+        assert expected_url in json.dumps(start_embed)
+        assert any(f["name"] == "Browser Verification" for f in start_embed["fields"])
         comps = start_edit["components"]  # type: ignore[index]
         assert comps[0]["components"][0] == {
             "type": 2,
@@ -218,6 +220,7 @@ async def test_slash_preview_start_status_stop(redis_url: str, tmp_path: Path) -
             "label": "Open Live App ↗",
             "url": expected_url,
         }
+        assert comps[0]["components"][1]["custom_id"] == "orch_preview_verify:chirp"
 
         # 2. Status check
         await gw.handle_dispatch(
@@ -230,10 +233,25 @@ async def test_slash_preview_start_status_stop(redis_url: str, tmp_path: Path) -
                 "data": {"name": "preview", "options": [{"name": "action", "value": "status"}]},
             },
         )
-        assert expected_url in str(edits[-1]["content"])
+        assert expected_url in json.dumps(edits[-1]["embeds"])
         assert edits[-1]["components"][0]["components"][0]["style"] == 5  # type: ignore[index]
 
-        # 3. Stop preview
+        # 3. Verify in Browser via button click
+        await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_p_verify",
+                "token": "tok_p_verify",
+                "type": 3,
+                "channel_id": "chan_chirp",
+                "member": {"user": {"id": "owner_1"}},
+                "data": {"custom_id": "orch_preview_verify:chirp"},
+            },
+        )
+        verify_embed = edits[-1]["embeds"][0]  # type: ignore[index]
+        assert "PASS" in json.dumps(verify_embed)
+
+        # 4. Stop preview
         await gw.handle_dispatch(
             "INTERACTION_CREATE",
             {
@@ -244,7 +262,8 @@ async def test_slash_preview_start_status_stop(redis_url: str, tmp_path: Path) -
                 "data": {"name": "preview", "options": [{"name": "action", "value": "stop"}]},
             },
         )
-        assert "Stopped preview for `chirp`" in str(edits[-1]["content"])
+        assert "Stopped preview for `chirp`" in json.dumps(edits[-1]["embeds"])
+        assert edits[-1]["components"][0]["components"][0]["custom_id"] == "orch_preview_start:chirp"  # type: ignore[index]
     finally:
         PreviewManager(redis_url, cfg).stop_preview("chirp")
         await rest.close()
@@ -296,7 +315,18 @@ async def test_outbound_status_embed_includes_preview_url_and_button(redis_url: 
                 source="antigravity",
                 kind="verdict",
                 actor=EventActor(type="agent", id="coordinator:agy"),
-                payload=EventPayload(summary="Ready for review", preview_url=preview_url),
+                payload=EventPayload(
+                    summary="Ready for review",
+                    preview_url=preview_url,
+                    browser_verification={
+                        "passed": True,
+                        "http_status": 200,
+                        "latency_ms": 35,
+                        "assets_checked": 2,
+                        "interactive_elements": 12,
+                        "chrome_verified": True,
+                    },
+                ),
             ),
         )
         posted = await gw.pump_outbound_once(env.task_id)
@@ -307,6 +337,7 @@ async def test_outbound_status_embed_includes_preview_url_and_button(redis_url: 
         embed = embed_posts[0]["embeds"][0]  # type: ignore[index]
         field_names = [f["name"] for f in embed["fields"]]
         assert "Live Preview" in field_names
+        assert "Browser Verification" in field_names
         assert preview_url in json.dumps(embed)
 
         row_buttons = embed_posts[0]["components"][0]["components"]  # type: ignore[index]
@@ -485,7 +516,9 @@ async def test_slash_preview_start_status_stop(redis_url: str, tmp_path: Path) -
         assert env is None
         start_edit = edits[-1]
         expected_url = "https://demo-dash.trycloudflare.com/preview/chirp/"
-        assert expected_url in str(start_edit["content"])
+        start_embed = start_edit["embeds"][0]  # type: ignore[index]
+        assert expected_url in json.dumps(start_embed)
+        assert any(f["name"] == "Browser Verification" for f in start_embed["fields"])
         comps = start_edit["components"]  # type: ignore[index]
         assert comps[0]["components"][0] == {
             "type": 2,
@@ -493,6 +526,7 @@ async def test_slash_preview_start_status_stop(redis_url: str, tmp_path: Path) -
             "label": "Open Live App ↗",
             "url": expected_url,
         }
+        assert comps[0]["components"][1]["custom_id"] == "orch_preview_verify:chirp"
 
         # 2. Status check
         await gw.handle_dispatch(
@@ -505,10 +539,25 @@ async def test_slash_preview_start_status_stop(redis_url: str, tmp_path: Path) -
                 "data": {"name": "preview", "options": [{"name": "action", "value": "status"}]},
             },
         )
-        assert expected_url in str(edits[-1]["content"])
+        assert expected_url in json.dumps(edits[-1]["embeds"])
         assert edits[-1]["components"][0]["components"][0]["style"] == 5  # type: ignore[index]
 
-        # 3. Stop preview
+        # 3. Verify in Browser via button click
+        await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_p_verify",
+                "token": "tok_p_verify",
+                "type": 3,
+                "channel_id": "chan_chirp",
+                "member": {"user": {"id": "owner_1"}},
+                "data": {"custom_id": "orch_preview_verify:chirp"},
+            },
+        )
+        verify_embed = edits[-1]["embeds"][0]  # type: ignore[index]
+        assert "PASS" in json.dumps(verify_embed)
+
+        # 4. Stop preview
         await gw.handle_dispatch(
             "INTERACTION_CREATE",
             {
@@ -519,7 +568,8 @@ async def test_slash_preview_start_status_stop(redis_url: str, tmp_path: Path) -
                 "data": {"name": "preview", "options": [{"name": "action", "value": "stop"}]},
             },
         )
-        assert "Stopped preview for `chirp`" in str(edits[-1]["content"])
+        assert "Stopped preview for `chirp`" in json.dumps(edits[-1]["embeds"])
+        assert edits[-1]["components"][0]["components"][0]["custom_id"] == "orch_preview_start:chirp"  # type: ignore[index]
     finally:
         PreviewManager(redis_url, cfg).stop_preview("chirp")
         await rest.close()
@@ -571,7 +621,18 @@ async def test_outbound_status_embed_includes_preview_url_and_button(redis_url: 
                 source="antigravity",
                 kind="verdict",
                 actor=EventActor(type="agent", id="coordinator:agy"),
-                payload=EventPayload(summary="Ready for review", preview_url=preview_url),
+                payload=EventPayload(
+                    summary="Ready for review",
+                    preview_url=preview_url,
+                    browser_verification={
+                        "passed": True,
+                        "http_status": 200,
+                        "latency_ms": 35,
+                        "assets_checked": 2,
+                        "interactive_elements": 12,
+                        "chrome_verified": True,
+                    },
+                ),
             ),
         )
         posted = await gw.pump_outbound_once(env.task_id)
@@ -582,6 +643,7 @@ async def test_outbound_status_embed_includes_preview_url_and_button(redis_url: 
         embed = embed_posts[0]["embeds"][0]  # type: ignore[index]
         field_names = [f["name"] for f in embed["fields"]]
         assert "Live Preview" in field_names
+        assert "Browser Verification" in field_names
         assert preview_url in json.dumps(embed)
 
         row_buttons = embed_posts[0]["components"][0]["components"]  # type: ignore[index]
