@@ -22,9 +22,16 @@ _DIFF_STAT_RE = re.compile(
 )
 
 
+_UNTRUSTED_TAG_RE = re.compile(
+    r"</?(?:discord_user_input|github_review_input)\b[^>]*>",
+    flags=re.IGNORECASE,
+)
+
+
 def _clean_plain_text(text: str) -> str:
-    """Strip markdown clutter and local file URLs into clean plain English."""
-    cleaned = _CODE_FENCE_RE.sub(" ", text or "")
+    """Strip untrusted XML wrappers, markdown clutter, and local file URLs into clean plain English."""
+    cleaned = _UNTRUSTED_TAG_RE.sub("", text or "")
+    cleaned = _CODE_FENCE_RE.sub(" ", cleaned)
     cleaned = _FILE_LINK_RE.sub(r"\1", cleaned)
     cleaned = _RAW_FILE_URL_RE.sub("", cleaned)
     cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)

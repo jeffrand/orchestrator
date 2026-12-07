@@ -495,21 +495,21 @@ DASHBOARD_HTML = """<!doctype html>
     --green:#3fb950; --red:#f85149; --yellow:#d29922; --purple:#a371f7; --cyan:#39c5cf; --orange:#f0883e;
   }
   * { box-sizing:border-box; }
-  body { margin:0; font-family:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); -webkit-font-smoothing:antialiased; }
+  body { margin:0; font-family:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); -webkit-font-smoothing:antialiased; overflow-x:hidden; }
   header {
     position:sticky; top:0; z-index:20; backdrop-filter:blur(12px);
     background:rgba(7,11,18,0.88); border-bottom:1px solid var(--border);
-    padding:10px 20px; display:flex; flex-wrap:wrap; gap:12px; justify-content:space-between; align-items:center;
+    padding:10px 20px; display:flex; flex-wrap:wrap; gap:10px 12px; justify-content:space-between; align-items:center; max-width:100%;
   }
-  .brand { display:flex; align-items:center; gap:9px; }
+  .brand { display:flex; align-items:center; gap:9px; flex-shrink:0; }
   .live-dot { width:9px; height:9px; border-radius:50%; background:var(--green); box-shadow:0 0 8px var(--green); animation:pulse 2s infinite; }
   @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.45} }
   h1 { font-size:15px; font-weight:600; margin:0; letter-spacing:-0.01em; }
-  .nav { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
-  .pill { background:var(--surface); color:var(--muted); border:1px solid var(--border); padding:4px 11px; border-radius:999px; font-size:12px; font-weight:500; text-decoration:none; display:inline-flex; align-items:center; gap:5px; }
+  .nav { display:flex; gap:6px; align-items:center; flex-wrap:wrap; max-width:100%; }
+  .pill { background:var(--surface); color:var(--muted); border:1px solid var(--border); padding:4px 10px; border-radius:999px; font-size:12px; font-weight:500; text-decoration:none; display:inline-flex; align-items:center; gap:5px; white-space:nowrap; }
   .pill:hover { color:var(--text); border-color:#3a4e70; }
   .pill.active { background:#1f6feb22; border-color:var(--accent); color:var(--accent); }
-  .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; max-width:100%; }
   .search { background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:7px; padding:5px 10px; font-size:12px; width:175px; outline:none; }
   .search:focus { border-color:var(--accent); }
   .tabs { display:flex; background:var(--surface); border:1px solid var(--border); border-radius:7px; padding:2px; gap:2px; }

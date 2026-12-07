@@ -1343,6 +1343,10 @@ class HostCoordinator:
         title = str(meta.get("title") or "").strip()
         summary = str(meta.get("last_summary") or "").strip()
         diff_stat = str(meta.get("diff_stat") or "").strip()
+        if not title:
+            saved_title = await self.bus.client.hget("discord:task_titles", tid)
+            if saved_title:
+                title = str(saved_title).strip()
 
         brief_path = wt_path / ".artifacts" / "reports" / "brief.md"
         if (not title or not summary) and brief_path.is_file():
@@ -1350,7 +1354,10 @@ class HostCoordinator:
                 brief_lines = [
                     ln.strip()
                     for ln in brief_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-                    if ln.strip() and not ln.strip().startswith("#")
+                    if ln.strip()
+                    and not ln.strip().startswith("#")
+                    and not ln.strip().startswith("<discord_user_input")
+                    and not ln.strip().startswith("</discord_user_input")
                 ]
                 if brief_lines:
                     if not title:

@@ -2643,9 +2643,7 @@ class DiscordGatewayClient:
         await self.load_tracked_threads()
         await self.ensure_errors_channel()
         while not (stop_event and stop_event.is_set()):
-            active_set = await self.bus.client.smembers("discord:active_tasks")
-            poll_ids = [tid for tid in self.task_threads if not active_set or tid in active_set]
-            for task_id in poll_ids:
+            for task_id in list(self.task_threads):
                 try:
                     await self.pump_outbound_once(task_id)
                     self._thread_403_counts.pop(task_id, None)
