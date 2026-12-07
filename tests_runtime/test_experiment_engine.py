@@ -172,6 +172,7 @@ async def test_coordinator_runs_competing_tracks_and_banks_lesson(
                 summary="Build token bucket limiter",
                 command="task",
                 mode="experiment",
+                clarify_first=False,
                 repo_root=str(temp_git_repo),
             ),
         )

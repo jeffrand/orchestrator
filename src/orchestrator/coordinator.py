@@ -25,6 +25,12 @@ from orchestrator.agent_mcp import (
     retrieve_relevant_learnings,
 )
 from orchestrator.changelog import generate_visual_changelog
+from orchestrator.clarify import (
+    format_clarify_card_text,
+    generate_clarifying_questions,
+    merge_clarification_into_prompt,
+    needs_clarification,
+)
 from orchestrator.config import OrchestratorConfig
 from orchestrator.container import ContainerResult, ContainerRunner
 from orchestrator.experiment import (
@@ -67,6 +73,22 @@ class TrackExecutionResult:
     outbound_msg_id: str
 
 
+@dataclass
+class VerifySelfHealResult:
+    rc: int
+    output_text: str
+    conversation_id: str
+    test_proc: subprocess.CompletedProcess[str] | None
+    mcp_q: Any
+    asked_question: bool
+    preview_url: str | None
+    ux_audit: dict[str, Any] | None
+    ux_line: str
+    ux_shots: list[str]
+    repair_history: list[dict[str, Any]]
+    passed: bool
+
+
 class HostCoordinator:
     """Host-side coordinator running outside container/Seatbelt boundaries."""
 
@@ -89,6 +111,37 @@ class HostCoordinator:
             str(text),
         )
         return html.unescape(cleaned).strip()
+
+    @staticmethod
+    def _decode_optional_bool(raw: Any) -> bool | None:
+        if isinstance(raw, bool):
+            return raw
+        if raw is None:
+            return None
+        val = str(raw).strip().lower()
+        if val in {"1", "true", "yes"}:
+            return True
+        if val in {"0", "false", "no"}:
+            return False
+        return None
+
+    @staticmethod
+    def _encode_optional_bool(val: Any) -> str:
+        parsed = HostCoordinator._decode_optional_bool(val)
+        if parsed is None:
+            return ""
+        return "1" if parsed else "0"
+
+    async def _resolve_task_pr_title(self, tid: str, meta: dict[str, str], fallback_text: str = "") -> str:
+        saved_title = await self.bus.client.hget("discord:task_titles", tid)
+        title = self._strip_untrusted_tags(str(saved_title or ""))
+        if not title:
+            raw_meta_title = self._strip_untrusted_tags(str(meta.get("title") or ""))
+            title = (raw_meta_title.splitlines()[0] if raw_meta_title else "").strip()
+        if not title and fallback_text:
+            clean_fb = self._strip_untrusted_tags(fallback_text)
+            title = (clean_fb.splitlines()[0] if clean_fb else "").strip()
+        return f"[{tid}] {(title or tid)[:55]}"
 
     @staticmethod
     def _run_subprocess_timeout(
@@ -402,6 +455,188 @@ class HostCoordinator:
             return header + "\n" + "\n\n".join(body)
 
         return header + "\nDiagnose the failure above, apply a focused fix, and verify all checks pass."
+
+    async def _run_verify_and_self_heal(
+        self,
+        *,
+        tid: str,
+        track: str,
+        handle: WorktreeHandle,
+        repo_root: Path,
+        project_name: str,
+        prompt: str,
+        explicit_bv: bool | None,
+        runner_name: str,
+        rc: int,
+        output_text: str,
+        conversation_id: str,
+        is_feedback: bool = False,
+        restart_preview: bool = False,
+        max_repairs: int = 2,
+    ) -> VerifySelfHealResult:
+        """Run repo tests, live preview, UX audit, and bounded autonomous self-heal loop."""
+        wants_ux_audit = should_browser_verify(prompt, explicit_bv)
+        test_proc = await asyncio.to_thread(self.run_repo_tests, repo_root, handle)
+        mcp_q = await self.bus.client.hget("discord:task_questions", tid)
+        tests_ok = test_proc is None or test_proc.returncode == 0
+        asked_question = bool(mcp_q) or (
+            rc == 0 and tests_ok and (is_feedback or self._output_asks_question(output_text))
+        )
+
+        preview_url: str | None = None
+        ux_audit: dict[str, Any] | None = None
+        ux_line = ""
+        ux_shots: list[str] = []
+        if not is_feedback and not asked_question and rc == 0 and tests_ok:
+            preview_url = await self._best_effort_start_preview(
+                tid,
+                handle.path,
+                project_name=project_name,
+                task_id=tid,
+                restart=restart_preview,
+            )
+            if preview_url and wants_ux_audit:
+                ux_audit, ux_line, ux_shots = await self._best_effort_ux_audit(
+                    tid, track, handle.path, preview_url, prompt, explicit_bv
+                )
+
+        def _detect_repair_trigger() -> str | None:
+            if test_proc is not None and test_proc.returncode != 0:
+                return "pytest_failed"
+            if ux_audit is not None and not ux_audit.get("passed"):
+                return "ux_audit_failed"
+            return None
+
+        repair_history: list[dict[str, Any]] = []
+        attempt = 1
+        while attempt <= max_repairs:
+            trigger = _detect_repair_trigger()
+            if (
+                not trigger
+                or is_feedback
+                or asked_question
+                or self._is_unrecoverable_runner_failure(runner_name, rc, conversation_id, output_text)
+            ):
+                break
+
+            await self.bus.publish(
+                self.bus.discord_outbound_stream(tid),
+                TaskEventEnvelope(
+                    task_id=tid,
+                    track=track,
+                    source="antigravity" if runner_name == "agy" else "swarm",
+                    kind="status",
+                    actor=EventActor(type="agent", id=f"coordinator:{runner_name}"),
+                    payload=EventPayload(
+                        summary=(
+                            f"Self-Heal: Attempt {attempt} failed ({trigger}) — "
+                            f"auto-repairing (Attempt {attempt + 1}/{max_repairs + 1})..."
+                        ),
+                        workflow_status="in_testing",
+                        preview_url=preview_url,
+                    ),
+                ),
+            )
+            repair_prompt = self._build_self_heal_prompt(
+                trigger,
+                attempt,
+                max_repairs + 1,
+                test_proc=test_proc,
+                ux_audit=ux_audit,
+            )
+            if runner_name == "claude":
+                rc, output_text, new_sid = await self.run_claude_streaming(
+                    repair_prompt,
+                    handle,
+                    repo_root,
+                    tid,
+                    track,
+                    resume_session_id=conversation_id or None,
+                )
+            else:
+                rc, output_text, new_sid = await self.run_antigravity_streaming(
+                    repair_prompt,
+                    handle,
+                    tid,
+                    track,
+                    resume_session_id=conversation_id or None,
+                )
+            if new_sid:
+                conversation_id = new_sid
+
+            test_proc = await asyncio.to_thread(self.run_repo_tests, repo_root, handle)
+            tests_ok = test_proc is None or test_proc.returncode == 0
+            if rc == 0 and tests_ok:
+                preview_url = await self._best_effort_start_preview(
+                    tid,
+                    handle.path,
+                    project_name=project_name,
+                    task_id=tid,
+                    restart=bool(preview_url) or restart_preview,
+                )
+                if preview_url and wants_ux_audit:
+                    ux_audit, ux_line, ux_shots = await self._best_effort_ux_audit(
+                        tid, track, handle.path, preview_url, prompt, explicit_bv
+                    )
+                else:
+                    ux_audit = None
+                    ux_line = ""
+                    ux_shots = []
+            else:
+                ux_audit = None
+                ux_line = ""
+                ux_shots = []
+
+            next_trigger = _detect_repair_trigger()
+            step_passed = rc == 0 and next_trigger is None
+            if step_passed:
+                step_summary = f"Attempt {attempt + 1} resolved {trigger}; verification passed."
+            elif rc != 0:
+                step_summary = f"Attempt {attempt + 1} runner exited {rc}."
+            elif next_trigger == "pytest_failed" and test_proc is not None:
+                step_summary = f"Attempt {attempt + 1} pytest still failing (exit {test_proc.returncode})."
+            else:
+                score = ux_audit.get("overall_score", 0) if isinstance(ux_audit, dict) else 0
+                step_summary = f"Attempt {attempt + 1} UX audit still failing (score {score}/10)."
+
+            repair_history.append(
+                {
+                    "attempt": attempt + 1,
+                    "trigger": trigger,
+                    "outcome": "passed" if step_passed else "failed",
+                    "summary": step_summary,
+                }
+            )
+            mcp_q = await self.bus.client.hget("discord:task_questions", tid)
+            asked_question = bool(mcp_q) or (
+                step_passed and (is_feedback or self._output_asks_question(output_text))
+            )
+            attempt += 1
+            if step_passed:
+                break
+
+        passed = (
+            rc == 0
+            and (test_proc is None or test_proc.returncode == 0)
+            and (ux_audit is None or bool(ux_audit.get("passed")))
+        )
+        asked_question = bool(mcp_q) or (
+            passed and (is_feedback or self._output_asks_question(output_text))
+        )
+        return VerifySelfHealResult(
+            rc=rc,
+            output_text=output_text,
+            conversation_id=conversation_id,
+            test_proc=test_proc,
+            mcp_q=mcp_q,
+            asked_question=asked_question,
+            preview_url=preview_url,
+            ux_audit=ux_audit,
+            ux_line=ux_line,
+            ux_shots=ux_shots,
+            repair_history=repair_history,
+            passed=passed,
+        )
 
     @staticmethod
     def claude_available() -> str | None:
@@ -1866,13 +2101,92 @@ class HostCoordinator:
         """Inner handler executed under the per-task lock."""
         extra = env.payload.model_extra or {}
         cmd = str(extra.get("command") or extra.get("raw_action") or "task")
-        repo_root = Path(str(extra.get("repo_root") or self.config.repo_root)).resolve()
-        wt_mgr = WorktreeManager(repo_root, self.config.worktree_dir_name)
+        raw_action = str(extra.get("raw_action") or "")
         tid = env.task_id
+        meta = await self.bus.client.hgetall(f"discord:task_meta:{tid}") or {}
+        repo_root = Path(str(extra.get("repo_root") or meta.get("repo_root") or self.config.repo_root)).resolve()
+        wt_mgr = WorktreeManager(repo_root, self.config.worktree_dir_name)
         track = await self._resolve_active_track(wt_mgr, tid)
+        clarify_pending = str(meta.get("clarify_pending") or "") == "1"
+
+        # Resolve Pre-Build Clarify Gate (either Build with Defaults button OR thread reply / steer)
+        is_clarify_defaults = cmd == "clarify_build_defaults" or raw_action == "clarify_defaults"
+        is_clarify_resume = (
+            (is_clarify_defaults and (clarify_pending or bool(meta.get("original_prompt"))))
+            or (clarify_pending and (cmd in {"steer", "thread_reply"} or raw_action == "thread_reply"))
+        )
+        if is_clarify_defaults and not is_clarify_resume:
+            await self.bus.publish(
+                self.bus.discord_outbound_stream(tid),
+                TaskEventEnvelope(
+                    task_id=tid,
+                    track=track,
+                    source="swarm",
+                    kind="status",
+                    actor=EventActor(type="agent", id="coordinator:clarifier"),
+                    payload=EventPayload(
+                        summary=f"Clarification for `{tid}` is already resolved or not pending.",
+                        workflow_status="in_progress",
+                    ),
+                ),
+            )
+            return
+
+        user_prompt = env.payload.summary
+        original_prompt_to_persist = env.payload.summary
+        task_mode = str(extra.get("mode") or "auto")
+        task_runner = str(extra.get("runner") or "auto")
+        explicit_bv = self._decode_optional_bool(extra.get("browser_verify"))
+        task_parent_id = str(extra.get("parent_task_id") or "")
+        task_depends_on = extra.get("depends_on") if isinstance(extra.get("depends_on"), list) else []
+        task_project = str(extra.get("project") or "")
+        clarified_already = bool(extra.get("clarified")) or str(meta.get("clarified") or "") == "1"
+        is_feedback = bool(extra.get("feedback_mode"))
+
+        if is_clarify_resume:
+            await self.bus.client.hdel(f"discord:task_meta:{tid}", "clarify_pending")
+            await self.bus.client.hset(f"discord:task_meta:{tid}", "clarified", "1")
+            meta.pop("clarify_pending", None)
+            meta["clarified"] = "1"
+            clarify_pending = False
+
+            saved_original = str(meta.get("original_prompt") or "").strip()
+            original_prompt_to_persist = saved_original or env.payload.summary
+            try:
+                saved_plan = json.loads(str(meta.get("clarify_plan") or "{}"))
+                if not isinstance(saved_plan, dict):
+                    saved_plan = {}
+            except json.JSONDecodeError:
+                saved_plan = {}
+
+            task_mode = str(meta.get("pending_mode") or "auto")
+            task_runner = str(meta.get("pending_runner") or "auto")
+            explicit_bv = self._decode_optional_bool(meta.get("pending_browser_verify"))
+            task_parent_id = str(meta.get("pending_parent_task_id") or "")
+            try:
+                parsed_deps = json.loads(str(meta.get("pending_depends_on") or "[]"))
+                task_depends_on = parsed_deps if isinstance(parsed_deps, list) else []
+            except json.JSONDecodeError:
+                task_depends_on = []
+            task_project = str(meta.get("project") or task_project)
+
+            if is_clarify_defaults:
+                user_answers: str | None = None
+            else:
+                raw_reply = (env.payload.summary or "").strip()
+                clean_reply = self._strip_untrusted_tags(raw_reply)
+                user_answers = raw_reply if clean_reply else None
+
+            user_prompt = merge_clarification_into_prompt(
+                original_prompt_to_persist,
+                saved_plan,
+                user_answers,
+            )
+            cmd = "task"
+            clarified_already = True
+            is_feedback = False
 
         if cmd in {"task", "heal"}:
-            is_feedback = bool(extra.get("feedback_mode"))
             incident_id = str(
                 extra.get("incident_id")
                 or (extra.get("options") if isinstance(extra.get("options"), dict) else {}).get("incident_id")
@@ -1880,25 +2194,127 @@ class HostCoordinator:
             ).strip()
             if cmd == "heal" and incident_id:
                 await self.bus.client.hset(f"discord:task_meta:{tid}", "incident_id", incident_id)
-            applied_learnings = retrieve_relevant_learnings(repo_root, env.payload.summary, top_k=5)
+
+            proj_repo_root = repo_root
+            proj_name = str(
+                task_project
+                or (await self.bus.client.hget("discord:task_projects", tid))
+                or proj_repo_root.name
+            )
+            clean_user_prompt = self._strip_untrusted_tags(user_prompt)
+            clean_orig_prompt = self._strip_untrusted_tags(original_prompt_to_persist)
+            orig_title_line = (clean_orig_prompt.splitlines()[0] if clean_orig_prompt else tid).strip()[:100]
+
+            # Pre-Build Clarify Gate: pause BEFORE creating any worktree or running plan_task_tracks()
+            opts_dict = extra.get("options") if isinstance(extra.get("options"), dict) else {}
+            explicit_clarify = env.payload.clarify_first
+            if explicit_clarify is None:
+                explicit_clarify = self._decode_optional_bool(extra.get("clarify_first"))
+            if explicit_clarify is None:
+                explicit_clarify = self._decode_optional_bool(opts_dict.get("clarify_first"))
+
+            if (
+                cmd == "task"
+                and not is_feedback
+                and not clarified_already
+                and needs_clarification(
+                    clean_user_prompt,
+                    proj_repo_root,
+                    cmd=cmd,
+                    raw_action=raw_action,
+                    explicit_clarify=explicit_clarify,
+                    feedback_mode=False,
+                )
+            ):
+                plan: dict[str, Any] | None = None
+                try:
+                    clarify_kwargs: dict[str, Any] = {"project": proj_name}
+                    clarify_sig = inspect.signature(generate_clarifying_questions).parameters
+                    if "use_llm" in clarify_sig or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in clarify_sig.values()
+                    ):
+                        clarify_kwargs["use_llm"] = bool(self.antigravity_available())
+                    plan = await asyncio.to_thread(
+                        generate_clarifying_questions,
+                        clean_user_prompt,
+                        **clarify_kwargs,
+                    )
+                except Exception:
+                    plan = None
+
+                if isinstance(plan, dict) and plan.get("questions"):
+                    card_text = format_clarify_card_text(plan)
+                    await self.bus.client.hset(
+                        f"discord:task_meta:{tid}",
+                        mapping={
+                            "clarify_pending": "1",
+                            "clarify_plan": json.dumps(plan),
+                            "original_prompt": user_prompt,
+                            "pending_mode": task_mode,
+                            "pending_runner": task_runner,
+                            "pending_browser_verify": self._encode_optional_bool(explicit_bv),
+                            "pending_parent_task_id": task_parent_id,
+                            "pending_depends_on": json.dumps(task_depends_on),
+                            "title": orig_title_line,
+                            "project": proj_name,
+                            "repo_root": str(proj_repo_root),
+                        },
+                    )
+                    await self.bus.publish(
+                        self.bus.discord_outbound_stream(tid),
+                        TaskEventEnvelope(
+                            task_id=tid,
+                            track="coordinator",
+                            source="swarm",
+                            kind="question",
+                            actor=EventActor(type="agent", id="coordinator:clarifier"),
+                            payload=EventPayload(
+                                summary=card_text,
+                                workflow_status="waiting_for_input",
+                                question_text=card_text,
+                                clarify_plan=plan,
+                                project=proj_name,
+                            ),
+                        ),
+                    )
+                    return
+
+            # Persist original prompt & browser_verify for ALL cmd == "task" runs
+            if cmd == "task":
+                task_init_meta: dict[str, str] = {
+                    "original_prompt": original_prompt_to_persist,
+                    "pending_browser_verify": self._encode_optional_bool(explicit_bv),
+                    "project": proj_name,
+                    "repo_root": str(proj_repo_root),
+                }
+                if task_parent_id:
+                    task_init_meta["pending_parent_task_id"] = task_parent_id
+                if task_depends_on:
+                    task_init_meta["pending_depends_on"] = json.dumps(task_depends_on)
+                if not meta.get("title"):
+                    task_init_meta["title"] = orig_title_line
+                await self.bus.client.hset(f"discord:task_meta:{tid}", mapping=task_init_meta)
+                meta.update(task_init_meta)
+
+            applied_learnings = retrieve_relevant_learnings(repo_root, user_prompt, top_k=5)
             if cmd == "task" and not is_feedback:
                 planned = plan_task_tracks(
-                    env.payload.summary,
-                    explicit_mode=str(extra.get("mode") or "auto"),
+                    user_prompt,
+                    explicit_mode=task_mode,
                     claude_bin=self.claude_available(),
                     agy_bin=self.antigravity_available(),
-                    explicit_runner=str(extra.get("runner") or "auto"),
+                    explicit_runner=task_runner,
                     repo_root=repo_root,
                     learnings=[r["rule"] for r in applied_learnings] or None,
                 )
                 if len(planned) > 1:
                     await self._run_experiment_tracks(
                         tid,
-                        env.payload.summary,
+                        user_prompt,
                         planned,
                         wt_mgr,
                         repo_root,
-                        browser_verify=extra.get("browser_verify"),
+                        browser_verify=explicit_bv,
                         applied_learnings=applied_learnings,
                     )
                     return
@@ -1906,7 +2322,7 @@ class HostCoordinator:
             base_ref = await asyncio.to_thread(self._sync_and_resolve_base_ref, repo_root)
             handle = wt_mgr.create_worktree(tid, track, base_ref=base_ref)
             brief_path = handle.path / ".artifacts" / "reports" / "brief.md"
-            brief_path.write_text(f"# Task {tid}\n\n{env.payload.summary}\n", encoding="utf-8")
+            brief_path.write_text(f"# Task {tid}\n\n{user_prompt}\n", encoding="utf-8")
 
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
@@ -1925,10 +2341,10 @@ class HostCoordinator:
             conversation_id = ""
             raw_learnings_block = format_learnings_prompt_block(applied_learnings)
             learnings_block = f"\n\n{raw_learnings_block}" if raw_learnings_block else ""
-            runner_choice = self._choose_runner(str(extra.get("runner") or ""))
+            runner_choice = self._choose_runner(task_runner)
             if runner_choice in {"claude", "agy"}:
                 augmented_prompt = (
-                    f"{env.payload.summary}{learnings_block}\n\n"
+                    f"{user_prompt}{learnings_block}\n\n"
                     "[System Note: Never use `file://` URLs in your summary; refer to files by repo-relative path "
                     "(e.g. `SPEC.md`). If you build a web UI or HTML page, ensure it starts cleanly on PORT/APP_PORT; "
                     "if you capture `.artifacts/screenshots/app_preview.png` with Chrome on macOS, ALWAYS use "
@@ -1964,143 +2380,33 @@ class HostCoordinator:
                 output_text = proc.stdout.strip()
                 runner_name = "worktree-init"
 
-            project_name = str(
-                extra.get("project") or (await self.bus.client.hget("discord:task_projects", tid)) or repo_root.name
+            vr = await self._run_verify_and_self_heal(
+                tid=tid,
+                track=track,
+                handle=handle,
+                repo_root=repo_root,
+                project_name=proj_name,
+                prompt=user_prompt,
+                explicit_bv=explicit_bv,
+                runner_name=runner_name,
+                rc=rc,
+                output_text=output_text,
+                conversation_id=conversation_id,
+                is_feedback=is_feedback,
+                restart_preview=False,
             )
-            wants_ux_audit = should_browser_verify(env.payload.summary, extra.get("browser_verify"))
-            test_proc = await asyncio.to_thread(self.run_repo_tests, repo_root, handle)
-            mcp_q = await self.bus.client.hget("discord:task_questions", tid)
-            tests_ok = test_proc is None or test_proc.returncode == 0
-            asked_question = bool(mcp_q) or (rc == 0 and tests_ok and (is_feedback or self._output_asks_question(output_text)))
-
-            preview_url: str | None = None
-            ux_audit: dict[str, Any] | None = None
-            ux_line = ""
-            ux_shots: list[str] = []
-            if not is_feedback and not asked_question and rc == 0 and tests_ok:
-                preview_url = await self._best_effort_start_preview(
-                    tid, handle.path, project_name=project_name, task_id=tid
-                )
-                if preview_url and wants_ux_audit:
-                    ux_audit, ux_line, ux_shots = await self._best_effort_ux_audit(
-                        tid, track, handle.path, preview_url, env.payload.summary, extra.get("browser_verify")
-                    )
-
-            def _detect_repair_trigger() -> str | None:
-                if test_proc is not None and test_proc.returncode != 0:
-                    return "pytest_failed"
-                if ux_audit is not None and not ux_audit.get("passed"):
-                    return "ux_audit_failed"
-                return None
-
-            repair_history: list[dict[str, Any]] = []
-            max_repairs = 2
-            attempt = 1
-            while attempt <= max_repairs:
-                trigger = _detect_repair_trigger()
-                if (
-                    not trigger
-                    or is_feedback
-                    or asked_question
-                    or self._is_unrecoverable_runner_failure(runner_name, rc, conversation_id, output_text)
-                ):
-                    break
-
-                await self.bus.publish(
-                    self.bus.discord_outbound_stream(tid),
-                    TaskEventEnvelope(
-                        task_id=tid,
-                        track=track,
-                        source="antigravity" if runner_name == "agy" else "swarm",
-                        kind="status",
-                        actor=EventActor(type="agent", id=f"coordinator:{runner_name}"),
-                        payload=EventPayload(
-                            summary=(
-                                f"Self-Heal: Attempt {attempt} failed ({trigger}) — "
-                                f"auto-repairing (Attempt {attempt + 1}/{max_repairs + 1})..."
-                            ),
-                            workflow_status="in_testing",
-                            preview_url=preview_url,
-                        ),
-                    ),
-                )
-                repair_prompt = self._build_self_heal_prompt(
-                    trigger,
-                    attempt,
-                    max_repairs + 1,
-                    test_proc=test_proc,
-                    ux_audit=ux_audit,
-                )
-                if runner_name == "claude":
-                    rc, output_text, new_sid = await self.run_claude_streaming(
-                        repair_prompt,
-                        handle,
-                        repo_root,
-                        tid,
-                        track,
-                        resume_session_id=conversation_id or None,
-                    )
-                else:
-                    rc, output_text, new_sid = await self.run_antigravity_streaming(
-                        repair_prompt,
-                        handle,
-                        tid,
-                        track,
-                        resume_session_id=conversation_id or None,
-                    )
-                if new_sid:
-                    conversation_id = new_sid
-
-                test_proc = await asyncio.to_thread(self.run_repo_tests, repo_root, handle)
-                tests_ok = test_proc is None or test_proc.returncode == 0
-                if rc == 0 and tests_ok:
-                    preview_url = await self._best_effort_start_preview(
-                        tid,
-                        handle.path,
-                        project_name=project_name,
-                        task_id=tid,
-                        restart=bool(preview_url),
-                    )
-                    if preview_url and wants_ux_audit:
-                        ux_audit, ux_line, ux_shots = await self._best_effort_ux_audit(
-                            tid, track, handle.path, preview_url, env.payload.summary, extra.get("browser_verify")
-                        )
-                    else:
-                        ux_audit = None
-                        ux_line = ""
-                        ux_shots = []
-                else:
-                    ux_audit = None
-                    ux_line = ""
-                    ux_shots = []
-
-                next_trigger = _detect_repair_trigger()
-                step_passed = rc == 0 and next_trigger is None
-                if step_passed:
-                    step_summary = f"Attempt {attempt + 1} resolved {trigger}; verification passed."
-                elif rc != 0:
-                    step_summary = f"Attempt {attempt + 1} runner exited {rc}."
-                elif next_trigger == "pytest_failed" and test_proc is not None:
-                    step_summary = f"Attempt {attempt + 1} pytest still failing (exit {test_proc.returncode})."
-                else:
-                    score = ux_audit.get("overall_score", 0) if isinstance(ux_audit, dict) else 0
-                    step_summary = f"Attempt {attempt + 1} UX audit still failing (score {score}/10)."
-
-                repair_history.append(
-                    {
-                        "attempt": attempt + 1,
-                        "trigger": trigger,
-                        "outcome": "passed" if step_passed else "failed",
-                        "summary": step_summary,
-                    }
-                )
-                mcp_q = await self.bus.client.hget("discord:task_questions", tid)
-                asked_question = bool(mcp_q) or (
-                    step_passed and (is_feedback or self._output_asks_question(output_text))
-                )
-                attempt += 1
-                if step_passed:
-                    break
+            rc = vr.rc
+            output_text = vr.output_text
+            conversation_id = vr.conversation_id
+            test_proc = vr.test_proc
+            mcp_q = vr.mcp_q
+            asked_question = vr.asked_question
+            preview_url = vr.preview_url
+            ux_audit = vr.ux_audit
+            ux_line = vr.ux_line
+            ux_shots = vr.ux_shots
+            repair_history = vr.repair_history
+            passed = vr.passed
 
             diff_stat = await asyncio.to_thread(
                 self._run_subprocess_timeout,
@@ -2132,12 +2438,6 @@ class HostCoordinator:
                 parts.append(f"Diff:\n```text\n{diff_stat.stdout.strip()[:400]}\n```")
 
             mcp_eval_raw = await self.bus.client.hget("discord:task_evals", tid)
-            passed = (
-                rc == 0
-                and (test_proc is None or test_proc.returncode == 0)
-                and (ux_audit is None or bool(ux_audit.get("passed")))
-            )
-            asked_question = bool(mcp_q) or (passed and (is_feedback or self._output_asks_question(output_text)))
             pr_info: dict[str, Any] | None = None
             eval_decision = "SHIP" if passed else "ITERATE"
             if mcp_eval_raw:
@@ -2151,7 +2451,7 @@ class HostCoordinator:
                 if ux_audit is not None and preview_url
                 else None
             )
-            clean_prompt = self._strip_untrusted_tags(str(env.payload.summary))
+            clean_prompt = clean_orig_prompt
             clean_title = (clean_prompt.splitlines()[0] if clean_prompt else "").strip()[:120]
             if asked_question:
                 kind = "question"
@@ -2160,18 +2460,19 @@ class HostCoordinator:
             elif passed:
                 kind = "verdict"
                 wf_status = "in_review"
+                pr_title = await self._resolve_task_pr_title(tid, meta, fallback_text=clean_title or tid)
                 pr_info = await self._ensure_draft_pr(
                     wt_mgr,
                     tid,
                     track,
-                    title=f"[{tid}] {(clean_title or tid)[:55]}",
+                    title=pr_title,
                     body=output_text[:3000] or f"Draft PR for `{tid}`.",
                 )
                 if pr_info and pr_info.get("url"):
                     parts.append(f"PR (Draft): {pr_info['url']}")
                 if preview_url is None:
                     preview_url = await self._best_effort_start_preview(
-                        tid, handle.path, project_name=project_name, task_id=tid
+                        tid, handle.path, project_name=proj_name, task_id=tid
                     )
             else:
                 kind = "blocked"
@@ -2245,6 +2546,26 @@ class HostCoordinator:
             return
 
         if cmd == "abort":
+            if clarify_pending:
+                await self.bus.client.hdel(f"discord:task_meta:{tid}", "clarify_pending")
+                await self._best_effort_stop_preview(tid)
+                await self._update_task_incident_status(tid, "aborted")
+                await self.bus.publish(
+                    self.bus.discord_outbound_stream(tid),
+                    TaskEventEnvelope(
+                        task_id=tid,
+                        track=track,
+                        source="swarm",
+                        kind="verdict",
+                        actor=EventActor(type="agent", id="coordinator"),
+                        payload=EventPayload(
+                            summary=f"Aborted `{tid}` during clarification (no worktree created).",
+                            workflow_status="killed",
+                            eval_decision="ABORT",
+                        ),
+                    ),
+                )
+                return
             await self._best_effort_stop_preview(tid)
             parked = wt_mgr.park_task_worktrees(tid)
             await self._update_task_incident_status(tid, "aborted")
@@ -2262,7 +2583,27 @@ class HostCoordinator:
             return
 
         if cmd == "kill":
-            reason = str(extra.get("reason") or extra.get("options", {}).get("reason") or env.payload.summary or "Killed by operator").strip()
+            reason = str(extra.get("reason") or (extra.get("options") if isinstance(extra.get("options"), dict) else {}).get("reason") or env.payload.summary or "Killed by operator").strip()
+            if clarify_pending:
+                await self.bus.client.hdel(f"discord:task_meta:{tid}", "clarify_pending")
+                await self._best_effort_stop_preview(tid)
+                await self._update_task_incident_status(tid, "closed")
+                await self.bus.publish(
+                    self.bus.discord_outbound_stream(tid),
+                    TaskEventEnvelope(
+                        task_id=tid,
+                        track=track,
+                        source="swarm",
+                        kind="verdict",
+                        actor=EventActor(type="agent", id="coordinator"),
+                        payload=EventPayload(
+                            summary=f"Discarded `{tid}` during clarification (no worktree created).\nReason: {reason[:400]}",
+                            workflow_status="killed",
+                            eval_decision="KILL",
+                        ),
+                    ),
+                )
+                return
             branch = wt_mgr.branch_name(tid, track)
             wt_path = wt_mgr.worktree_path(tid, track)
             gh_bin = shutil.which("gh")
@@ -2446,9 +2787,14 @@ class HostCoordinator:
             )
             return
 
-        # steer / feedback / thread_reply -> log and resume Antigravity session if available (or create worktree if started from #feedback)
+        # steer / feedback / thread_reply -> log and resume session if available (or create worktree if started from #feedback)
+        existing_mcp_q = await self.bus.client.hget("discord:task_questions", tid)
+        was_waiting_for_input = (
+            str(meta.get("stage") or "") == "waiting_for_input"
+            or bool(existing_mcp_q)
+        )
         steer_text = (env.payload.summary or "").strip()
-        if cmd == "steer" and len(steer_text) >= 15:
+        if cmd == "steer" and not was_waiting_for_input and len(steer_text) >= 15:
             distilled_rule = " ".join(steer_text.splitlines()).strip()[:280]
             append_repo_learning(
                 repo_root,
@@ -2459,7 +2805,7 @@ class HostCoordinator:
                 source="steer",
             )
         wt_path = wt_mgr.worktree_path(tid, track)
-        if not wt_path.is_dir() and cmd in {"steer", "feedback"} and self.antigravity_available():
+        if not wt_path.is_dir() and cmd in {"steer", "feedback"} and (self.antigravity_available() or self.claude_available()):
             handle = wt_mgr.create_worktree(tid, track)
             wt_path = handle.path
         if wt_path.is_dir():
@@ -2469,7 +2815,7 @@ class HostCoordinator:
                 f.write(f"[{env.timestamp_utc}] ({cmd}) {env.payload.summary}\n")
 
         session_id = await self.bus.client.hget("discord:task_sessions", tid)
-        recorded_runner = str(await self.bus.client.hget(f"discord:task_meta:{tid}", "runner") or "")
+        recorded_runner = str(meta.get("runner") or "")
         steer_runner = self._choose_runner(recorded_runner or str(extra.get("runner") or ""))
         is_initial_feedback = bool(extra.get("feedback_mode")) and not session_id
         if steer_runner in {"claude", "agy"} and wt_path.is_dir():
@@ -2516,10 +2862,53 @@ class HostCoordinator:
                     track,
                     resume_session_id=str(session_id) if session_id else None,
                 )
-            mcp_q = await self.bus.client.hget("discord:task_questions", tid)
-            test_proc = await asyncio.to_thread(self.run_repo_tests, repo_root, handle)
-            passed = rc == 0 and (test_proc is None or test_proc.returncode == 0)
-            asked_q = bool(mcp_q) or (passed and (is_initial_feedback or self._output_asks_question(output_text)))
+
+            restored_original_prompt = str(meta.get("original_prompt") or "").strip()
+            verify_prompt = (
+                f"{restored_original_prompt}\n\n{env.payload.summary}"
+                if restored_original_prompt
+                else str(env.payload.summary)
+            )
+            reply_bv = self._decode_optional_bool(extra.get("browser_verify"))
+            resolved_bv = (
+                reply_bv
+                if reply_bv is not None
+                else self._decode_optional_bool(meta.get("pending_browser_verify"))
+            )
+            project_name = str(
+                extra.get("project")
+                or meta.get("project")
+                or (await self.bus.client.hget("discord:task_projects", tid))
+                or repo_root.name
+            )
+            vr = await self._run_verify_and_self_heal(
+                tid=tid,
+                track=track,
+                handle=handle,
+                repo_root=repo_root,
+                project_name=project_name,
+                prompt=verify_prompt,
+                explicit_bv=resolved_bv,
+                runner_name=steer_runner,
+                rc=rc,
+                output_text=output_text,
+                conversation_id=new_sid or str(session_id or ""),
+                is_feedback=is_initial_feedback,
+                restart_preview=True,
+            )
+            rc = vr.rc
+            output_text = vr.output_text
+            final_sid = vr.conversation_id or new_sid or session_id
+            test_proc = vr.test_proc
+            mcp_q = vr.mcp_q
+            asked_q = vr.asked_question
+            passed = vr.passed
+            preview_url = vr.preview_url
+            ux_audit = vr.ux_audit
+            ux_line = vr.ux_line
+            ux_shots = vr.ux_shots
+            repair_history = vr.repair_history
+
             kind = "question" if asked_q else ("verdict" if passed else "blocked")
             wf_status = "waiting_for_input" if asked_q else ("in_review" if passed else "blocked")
             summary_lines = [f"Follow-up (`{cmd}`) finished (exit `{rc}`)."]
@@ -2528,37 +2917,36 @@ class HostCoordinator:
             if test_proc is not None:
                 test_label = "npm test" if "npm" in str(test_proc.args) else "pytest -q"
                 summary_lines.append(f"Tests (`{test_label}`): exit `{test_proc.returncode}`")
+            if ux_line:
+                summary_lines.append(ux_line)
+            if repair_history:
+                summary_lines.append(
+                    f"Self-Heal: {len(repair_history)} repair attempt(s) — last outcome `{repair_history[-1]['outcome']}`."
+                )
+
             pr_info = None
-            preview_url: str | None = None
-            ux_audit: dict[str, Any] | None = None
-            ux_shots: list[str] = []
             if passed and not asked_q:
+                pr_title = await self._resolve_task_pr_title(
+                    tid, meta, fallback_text=restored_original_prompt or env.payload.summary
+                )
                 pr_info = await self._ensure_draft_pr(
                     wt_mgr,
                     tid,
                     track,
-                    title=f"[{tid}] Follow-up updates",
+                    title=pr_title,
                     body=output_text[:3000] or f"Updated Draft PR for `{tid}`.",
                 )
                 if pr_info and pr_info.get("url"):
                     summary_lines.append(f"PR (Draft): {pr_info['url']}")
-                project_name = str(
-                    extra.get("project") or (await self.bus.client.hget("discord:task_projects", tid)) or repo_root.name
-                )
-                preview_url = await self._best_effort_start_preview(
-                    tid, handle.path, project_name=project_name, task_id=tid, restart=True
-                )
-                if preview_url:
-                    ux_audit, ux_line, ux_shots = await self._best_effort_ux_audit(
-                        tid,
-                        track,
-                        handle.path,
-                        preview_url,
-                        env.payload.summary,
-                        extra.get("browser_verify"),
+                if preview_url is None:
+                    preview_url = await self._best_effort_start_preview(
+                        tid, handle.path, project_name=project_name, task_id=tid, restart=True
                     )
-                    if ux_line:
-                        summary_lines.append(ux_line)
+            browser_verification: dict[str, Any] | None = (
+                self._ux_audit_to_browser_verification(ux_audit, preview_url)
+                if ux_audit is not None and preview_url
+                else None
+            )
             artifacts = await self._collect_review_artifacts(handle, tid, track)
             for shot in reversed(ux_shots):
                 if shot not in artifacts:
@@ -2569,17 +2957,18 @@ class HostCoordinator:
                 TaskEventEnvelope(
                     task_id=tid,
                     track=track,
-                    source="antigravity",
+                    source="antigravity" if steer_runner == "agy" else "swarm",
                     kind=kind,
-                    actor=EventActor(type="agent", id="coordinator:agy"),
+                    actor=EventActor(type="agent", id=f"coordinator:{steer_runner}"),
                     payload=EventPayload(
                         summary="\n".join(summary_lines),
                         artifacts=artifacts,
                         workflow_status=wf_status,
-                        conversation_id=new_sid or session_id,
+                        conversation_id=final_sid or None,
                         pr_url=pr_info.get("url") if pr_info else None,
                         preview_url=preview_url,
-                        browser_verification=ux_audit,
+                        browser_verification=browser_verification,
+                        repair_history=repair_history or None,
                         ux_audit=ux_audit,
                         question_text=str(mcp_q or output_text)[:3000] if asked_q else None,
                     ),

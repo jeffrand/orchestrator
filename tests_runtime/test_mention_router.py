@@ -10,6 +10,7 @@ from orchestrator.mention_router import (
     SUPPORTED_COMMANDS,
     RoutedIntent,
     extract_task_id,
+    infer_browser_verify,
     route_mention_intent,
     should_browser_verify,
     should_use_experiment_mode,
@@ -219,7 +220,7 @@ def test_contextual_fallback_thread_and_channel():
     assert task_plain.command == "task"
     assert task_plain.options == {
         "prompt": "build a markdown notes editor",
-        "browser_verify": False,
+        "browser_verify": None,
         "mode": "auto",
     }
     assert task_plain.method == "fallback"
@@ -242,7 +243,7 @@ def test_contextual_fallback_thread_and_channel():
     )
     assert task_exp.command == "task"
     assert task_exp.options["mode"] == "experiment"
-    assert task_exp.options["browser_verify"] is False
+    assert task_exp.options["browser_verify"] is None
 
 
 def test_helper_detectors():
@@ -371,3 +372,96 @@ def test_resolve_agy_bin_local_fallback_and_arm64_prefix(tmp_path, monkeypatch: 
     assert "--dangerously-skip-permissions" in cmd_exec
     assert "--mode" in cmd_exec and "auto" in cmd_exec
     assert "--effort" in cmd_exec and "low" in cmd_exec
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "build a marketing website",
+        "build a habit tracker web app",
+        "create a webapp for recipes",
+        "design a SaaS landing page",
+        "build the React frontend for orders",
+        "build an analytics dashboard",
+        "build a web UI for managing queues",
+        "create a clean web interface for search",
+    ],
+)
+def test_tristate_browser_verify_web_ui_and_skip(text: str):
+    assert infer_browser_verify(text) is True
+    assert should_browser_verify(text) is True
+
+    intent = route_mention_intent(text, in_thread=False, project_name="demo", use_llm=False)
+    assert intent.command == "task"
+    assert intent.options["browser_verify"] is True
+
+    for skip_suffix in ("skip browser", "no browser", "without browser"):
+        skipped_text = f"{text}, {skip_suffix}"
+        assert infer_browser_verify(skipped_text) is False
+        assert should_browser_verify(skipped_text) is False
+        skipped_intent = route_mention_intent(skipped_text, in_thread=False, project_name="demo", use_llm=False)
+        assert skipped_intent.command == "task"
+        assert skipped_intent.options["browser_verify"] is False
+
+
+def test_llm_classifier_passes_greenfield_and_spec_context_and_tristate_bv(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("orchestrator.mention_router.shutil.which", lambda name: "/usr/local/bin/agy" if name == "agy" else None)
+
+    mock_proc = MagicMock(
+        returncode=0,
+        stdout=json.dumps(
+            {
+                "command": "task",
+                "options": {"prompt": "Add SQLite index", "browser_verify": False, "mode": "auto"},
+                "rationale": "Backend indexing task",
+            }
+        ),
+        stderr="",
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return mock_proc
+
+    monkeypatch.setattr("orchestrator.mention_router.subprocess.run", fake_run)
+
+    intent = route_mention_intent(
+        "Add SQLite index on posts",
+        in_thread=False,
+        project_name="chirp",
+        use_llm=True,
+        repo_is_greenfield=True,
+        has_spec=True,
+    )
+    assert len(calls) == 1
+    cmd = calls[0]
+    assert "--dangerously-skip-permissions" not in cmd
+    prompt_arg = cmd[cmd.index("-p") + 1]
+    assert '"repo_is_greenfield": true' in prompt_arg
+    assert '"has_spec": true' in prompt_arg
+    # Generic backend prompt with no explicit skip remains None (tri-state), not hardcoded False
+    assert intent.command == "task"
+    assert intent.options["browser_verify"] is None
+
+    # Explicit skip in text produces False even if LLM returned True
+    mock_proc_true = MagicMock(
+        returncode=0,
+        stdout=json.dumps(
+            {
+                "command": "task",
+                "options": {"prompt": "Build dashboard", "browser_verify": True, "mode": "auto"},
+                "rationale": "UI task",
+            }
+        ),
+        stderr="",
+    )
+    monkeypatch.setattr("orchestrator.mention_router.subprocess.run", lambda *a, **kw: mock_proc_true)
+    skipped = route_mention_intent(
+        "Build a dashboard, skip browser verification",
+        in_thread=False,
+        project_name="chirp",
+        use_llm=True,
+    )
+    assert skipped.command == "task"
+    assert skipped.options["browser_verify"] is False

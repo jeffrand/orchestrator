@@ -57,6 +57,31 @@ _BROWSER_VERIFY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_WEB_UI_BUILD_RE = re.compile(
+    r"\b(?:"
+    r"website"
+    r"|web[\s-]+app"
+    r"|webapp"
+    r"|landing\s+page"
+    r"|frontend"
+    r"|front[\s-]+end"
+    r"|dashboard"
+    r"|web[\s-]+ui"
+    r"|web[\s-]+interface"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SKIP_BROWSER_VERIFY_RE = re.compile(
+    r"\b(?:"
+    r"skip\s+(?:the\s+)?browser(?:\s+verif(?:y|ication))?"
+    r"|no\s+browser(?:\s+verif(?:y|ication))?"
+    r"|without\s+(?:a\s+|the\s+)?browser(?:\s+verif(?:y|ication))?"
+    r"|(?:don'?t|do\s+not)\s+(?:verify|check|test)\s+(?:it\s+|this\s+)?in\s+(?:the\s+|a\s+)?browser"
+    r")\b",
+    re.IGNORECASE,
+)
+
 _EXPERIMENT_MODE_RE = re.compile(
     r"\b(?:"
     r"experiment(?:al)?"
@@ -257,9 +282,20 @@ def extract_task_id(text: str) -> str | None:
     return match.group(1) if match else None
 
 
+def infer_browser_verify(text: str) -> bool | None:
+    """Infer tri-state browser verification intent: True, False (explicit skip), or None (unset)."""
+    if not text:
+        return None
+    if _SKIP_BROWSER_VERIFY_RE.search(text):
+        return False
+    if _BROWSER_VERIFY_RE.search(text) or _WEB_UI_BUILD_RE.search(text):
+        return True
+    return None
+
+
 def should_browser_verify(text: str) -> bool:
-    """Return True if the user explicitly asks to verify or test in a browser."""
-    return bool(text and _BROWSER_VERIFY_RE.search(text))
+    """Return True if the user explicitly asks to verify in a browser or build a web UI (unless skipped)."""
+    return infer_browser_verify(text) is True
 
 
 def should_use_experiment_mode(text: str) -> bool:
@@ -461,6 +497,8 @@ def _build_llm_prompt(
     in_thread: bool,
     task_id: str | None,
     project_name: str | None,
+    repo_is_greenfield: bool = False,
+    has_spec: bool = False,
 ) -> str:
     payload = json.dumps(
         {
@@ -468,6 +506,8 @@ def _build_llm_prompt(
             "in_thread": in_thread,
             "task_id": task_id,
             "project_name": project_name,
+            "repo_is_greenfield": repo_is_greenfield,
+            "has_spec": has_spec,
         },
         ensure_ascii=False,
     )
@@ -479,7 +519,7 @@ def _build_llm_prompt(
         "- Do not run tools or modify files. Output ONLY a single JSON object with keys:\n"
         '  {"command": "<cmd>", "options": {...}, "rationale": "<short reason>"}\n'
         "- Command option schemas:\n"
-        '  - task: {"prompt": "<text>", "browser_verify": bool, "mode": "auto"|"single"|"experiment"}\n'
+        '  - task: {"prompt": "<text>", "browser_verify": true|false|null, "mode": "auto"|"single"|"experiment"}\n'
         '  - steer: {"message": "<text>", "task_id": "<id or null>"}\n'
         '  - approve: {"task_id": "<id or null>"}\n'
         '  - status: {"task_id": "<id or null>"}\n'
@@ -489,7 +529,8 @@ def _build_llm_prompt(
         '  - explore: {"goal": "<text>"}\n'
         '  - heal: {"error": "<text>"}\n'
         "  - dashboard / projects / help: {}\n"
-        "- Set browser_verify=true if the user asks to verify/test in a browser.\n"
+        "- Set browser_verify=true if the user asks to verify/test in a browser or build a website/web app/UI; "
+        "false only if they explicitly skip browser verification; otherwise null.\n"
         '- Set mode="experiment" if the user asks for competing approaches, A/B testing, or an experiment.\n'
         "- Only choose approve or abort when in_thread is true or task_id is present.\n\n"
         f"Input:\n{payload}\n"
@@ -576,7 +617,14 @@ def _normalize_llm_intent(
         prompt = options.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             options["prompt"] = cleaned
-        options["browser_verify"] = bool(options.get("browser_verify")) or should_browser_verify(cleaned)
+        inferred_bv = infer_browser_verify(cleaned)
+        raw_bv = options.get("browser_verify")
+        if inferred_bv is False:
+            options["browser_verify"] = False
+        elif inferred_bv is True or raw_bv is True:
+            options["browser_verify"] = True
+        else:
+            options["browser_verify"] = None
         mode = str(options.get("mode") or "").strip().lower()
         if should_use_experiment_mode(cleaned) or mode == "experiment":
             options["mode"] = "experiment"
@@ -712,6 +760,8 @@ def _llm_route(
     effective_task_id: str | None,
     project_name: str | None,
     llm_timeout: float,
+    repo_is_greenfield: bool = False,
+    has_spec: bool = False,
 ) -> RoutedIntent | None:
     agy_bin = resolve_agy_bin()
     if not agy_bin:
@@ -722,6 +772,8 @@ def _llm_route(
         in_thread=in_thread,
         task_id=effective_task_id,
         project_name=project_name,
+        repo_is_greenfield=repo_is_greenfield,
+        has_spec=has_spec,
     )
     cmd = build_agy_command(
         agy_bin,
@@ -776,7 +828,7 @@ def _contextual_fallback(
         command="task",
         options={
             "prompt": cleaned,
-            "browser_verify": should_browser_verify(cleaned),
+            "browser_verify": infer_browser_verify(cleaned),
             "mode": "experiment" if should_use_experiment_mode(cleaned) else "auto",
         },
         confidence=0.6,
@@ -793,6 +845,8 @@ def route_mention_intent(
     project_name: str | None = None,
     use_llm: bool = True,
     llm_timeout: float = 10.0,
+    repo_is_greenfield: bool = False,
+    has_spec: bool = False,
 ) -> RoutedIntent:
     """Route a mention-stripped Discord message to a structured orchestrator slash command.
 
@@ -820,6 +874,8 @@ def route_mention_intent(
             effective_task_id=effective_task_id,
             project_name=project_name,
             llm_timeout=llm_timeout,
+            repo_is_greenfield=repo_is_greenfield,
+            has_spec=has_spec,
         )
         if llm_intent is not None:
             return llm_intent

@@ -1220,6 +1220,29 @@ _BROWSER_VERIFY_KEYWORDS = (
     "check in browser",
     "test in browser",
 )
+_WEB_UI_BUILD_RE = re.compile(
+    r"\b(?:"
+    r"website"
+    r"|web[\s-]+app"
+    r"|webapp"
+    r"|landing\s+page"
+    r"|frontend"
+    r"|front[\s-]+end"
+    r"|dashboard"
+    r"|web[\s-]+ui"
+    r"|web[\s-]+interface"
+    r")\b",
+    re.IGNORECASE,
+)
+_SKIP_BROWSER_VERIFY_RE = re.compile(
+    r"\b(?:"
+    r"skip\s+(?:the\s+)?browser(?:\s+verif(?:y|ication))?"
+    r"|no\s+browser(?:\s+verif(?:y|ication))?"
+    r"|without\s+(?:a\s+|the\s+)?browser(?:\s+verif(?:y|ication))?"
+    r"|(?:don'?t|do\s+not)\s+(?:verify|check|test)\s+(?:it\s+|this\s+)?in\s+(?:the\s+|a\s+)?browser"
+    r")\b",
+    re.IGNORECASE,
+)
 _ASSET_ATTR_RE = re.compile(
     r"""<(?:script\b[^>]*\bsrc|link\b[^>]*\brel=["']?stylesheet["']?[^>]*\bhref|link\b[^>]*\bhref=["'][^"']+["'][^>]*\brel=["']?stylesheet["']?)[^>]*?=["']([^"']+)["']""",
     re.IGNORECASE,
@@ -1232,7 +1255,7 @@ _INTERACTIVE_RE = re.compile(r"<(?:button|a|input|textarea|select|form)\b", re.I
 
 
 def should_browser_verify(prompt: str, explicit_flag: Any = None) -> bool:
-    """Return True if live browser verification was explicitly requested or implied in the prompt."""
+    """Return True if live browser verification was explicitly requested or implied by the prompt."""
     if isinstance(explicit_flag, bool):
         return explicit_flag
     if isinstance(explicit_flag, str) and explicit_flag.strip():
@@ -1241,8 +1264,13 @@ def should_browser_verify(prompt: str, explicit_flag: Any = None) -> bool:
             return True
         if val in {"0", "false", "no", "off", "none"}:
             return False
-    lowered = (prompt or "").lower()
-    return any(kw in lowered for kw in _BROWSER_VERIFY_KEYWORDS)
+    text = prompt or ""
+    if _SKIP_BROWSER_VERIFY_RE.search(text):
+        return False
+    lowered = text.lower()
+    if any(kw in lowered for kw in _BROWSER_VERIFY_KEYWORDS):
+        return True
+    return bool(_WEB_UI_BUILD_RE.search(text))
 
 
 def _find_chrome_binary() -> str | None:

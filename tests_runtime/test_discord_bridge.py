@@ -1435,3 +1435,398 @@ async def test_discord_review_card_word_truncation_clean_rules_and_mode_buttons(
     finally:
         await rest.close()
         await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_clarify_gate_embed_buttons_and_meta_detection(redis_url: str, tmp_path: Path) -> None:
+    # 1. Direct _build_action_components check when is_clarifying=True
+    clarify_rows = DiscordGatewayClient._build_action_components(
+        "prompt-replace-1234",
+        "waiting_for_input",
+        is_clarifying=True,
+    )
+    assert len(clarify_rows) == 1
+    clarify_btns = clarify_rows[0]["components"]
+    assert [(b["label"], b["style"], b["custom_id"]) for b in clarify_btns] == [
+        ("Build with Defaults", 3, "orch_clarify_defaults:prompt-replace-1234"),
+        ("Prototype 2 Directions", 1, "orch_clarify_explore:prompt-replace-1234"),
+        ("Discard", 4, "orch_kill:prompt-replace-1234"),
+    ]
+    labels = [b["label"] for b in clarify_btns]
+    assert "Approve & Merge" not in labels
+    assert "Steer / Revise" not in labels
+
+    # 2. Outbound pump with clarify_plan renders Clarify Before Building embed + 3 clarify buttons
+    posted_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            posted_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"id": f"msg_c_{len(posted_bodies) + 1}"},
+            headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"},
+        )
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="https://demo.trycloudflare.com",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest)
+
+    try:
+        tid_plan = "clarify-plan-1111"
+        gw.task_threads[tid_plan] = "thread_cp1"
+        gw.tracked_threads["thread_cp1"] = tid_plan
+        gw.task_owners[tid_plan] = "owner_1"
+        gw.task_projects[tid_plan] = "prompt-replace"
+
+        plan = {
+            "goal_summary": "Web directory of prompts that replace existing apps with voting and canonical selection.",
+            "questions": [
+                {
+                    "id": 1,
+                    "topic": "Execution Model",
+                    "question": "Should users copy prompts or run them live inside the app?",
+                    "default": "Copy/share directory first with one-click copy and prompt templates.",
+                },
+                {
+                    "id": 2,
+                    "topic": "Canonical Rules",
+                    "question": "How does a prompt become canonical for an app?",
+                    "default": "Highest net-upvoted prompt automatically becomes canonical.",
+                },
+            ],
+            "mode": "heuristic",
+        }
+        await bus.publish(
+            bus.discord_outbound_stream(tid_plan),
+            TaskEventEnvelope(
+                task_id=tid_plan,
+                track="coordinator",
+                source="swarm",
+                kind="question",
+                actor=EventActor(type="agent", id="coordinator"),
+                payload=EventPayload(
+                    summary="Clarification needed",
+                    workflow_status="waiting_for_input",
+                    clarify_plan=plan,
+                    question_text="Clarification needed",
+                ),
+            ),
+        )
+        posted = await gw.pump_outbound_once(tid_plan)
+        assert posted == 1
+
+        embed_posts = [b for b in posted_bodies if b.get("embeds")]
+        assert len(embed_posts) == 1
+        embed = embed_posts[0]["embeds"][0]  # type: ignore[index]
+        assert embed["title"] == "❓ Clarify Before Building"
+        assert embed["color"] == 0xF0883E
+        assert "Execution Model" in embed["description"]
+        assert "Copy/share directory first" in embed["description"]
+        assert "Canonical Rules" in embed["description"]
+        assert embed["footer"]["text"] == "Reply in this thread to answer/override, or click Build with Defaults."
+
+        btns = embed_posts[0]["components"][0]["components"]  # type: ignore[index]
+        assert [b["label"] for b in btns] == ["Build with Defaults", "Prototype 2 Directions", "Discard"]
+        assert [b["custom_id"] for b in btns] == [
+            f"orch_clarify_defaults:{tid_plan}",
+            f"orch_clarify_explore:{tid_plan}",
+            f"orch_kill:{tid_plan}",
+        ]
+
+        # 3. Also detects clarifying state via clarify_pending="1" in discord:task_meta:{tid}
+        posted_bodies.clear()
+        tid_meta = "clarify-meta-2222"
+        gw.task_threads[tid_meta] = "thread_cp2"
+        gw.tracked_threads["thread_cp2"] = tid_meta
+        await bus.client.hset(
+            f"discord:task_meta:{tid_meta}",
+            mapping={"clarify_pending": "1", "original_prompt": "Build a prompt voting website"},
+        )
+        await bus.publish(
+            bus.discord_outbound_stream(tid_meta),
+            TaskEventEnvelope(
+                task_id=tid_meta,
+                track="coordinator",
+                source="swarm",
+                kind="question",
+                actor=EventActor(type="agent", id="coordinator"),
+                payload=EventPayload(
+                    summary="1. **Auth:** Anonymous or accounts?\n   *Default:* Anonymous with local vote guard.",
+                    workflow_status="waiting_for_input",
+                ),
+            ),
+        )
+        assert await gw.pump_outbound_once(tid_meta) == 1
+        meta_embed_post = next(b for b in posted_bodies if b.get("embeds"))
+        assert meta_embed_post["embeds"][0]["title"] == "❓ Clarify Before Building"  # type: ignore[index]
+        meta_btns = [b["label"] for b in meta_embed_post["components"][0]["components"]]  # type: ignore[index]
+        assert meta_btns == ["Build with Defaults", "Prototype 2 Directions", "Discard"]
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_tristate_browser_verify_and_slash_task_clarify_flag(
+    redis_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_cmd = next(c for c in SLASH_COMMANDS if c["name"] == "task")
+    task_opts = {o["name"]: o for o in task_cmd["options"]}
+    assert "clarify" in task_opts
+    assert task_opts["clarify"]["type"] == 5
+    assert task_opts["clarify"]["required"] is False
+    assert "browser_verify" in task_opts
+    assert task_opts["browser_verify"]["type"] == 5
+    assert task_opts["browser_verify"]["required"] is False
+
+    app_dir = tmp_path / "prompt-replace"
+    app_dir.mkdir()
+    projects = ProjectRegistry(tmp_path / "projects.json")
+    projects.register(ProjectConfig(name="prompt-replace", channel_id="chan_pr", repo_root=str(app_dir)))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/callback"):
+            return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.url.path.endswith("/threads"):
+            return httpx.Response(200, json={"id": "thread_tri_1"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        return httpx.Response(200, json={"id": "msg_tri"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest, projects=projects, mention_use_llm=False)
+
+    try:
+        # 1. /task without browser_verify or clarify preserves None for both
+        env_unset = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_tri_1",
+                "token": "tok_tri_1",
+                "channel_id": "chan_pr",
+                "member": {"user": {"id": "user_1"}},
+                "data": {"name": "task", "options": [{"name": "prompt", "value": "Build a website for prompts"}]},
+            },
+        )
+        assert env_unset is not None
+        assert env_unset.payload.browser_verify is None
+        assert env_unset.payload.clarify_first is None
+
+        # 2. /task with clarify=True and browser_verify=False forwards exact booleans
+        env_explicit = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_tri_2",
+                "token": "tok_tri_2",
+                "channel_id": "chan_pr",
+                "member": {"user": {"id": "user_1"}},
+                "data": {
+                    "name": "task",
+                    "options": [
+                        {"name": "prompt", "value": "Build CLI tool"},
+                        {"name": "browser_verify", "value": False},
+                        {"name": "clarify", "value": True},
+                    ],
+                },
+            },
+        )
+        assert env_explicit is not None
+        assert env_explicit.payload.browser_verify is False
+        assert env_explicit.payload.clarify_first is True
+        assert env_explicit.payload.options["clarify_first"] is True
+
+        # 3. @mention preserves browser_verify=None and passes repo context to route_mention_intent
+        from orchestrator import discord_bridge as db_mod
+        from orchestrator.mention_router import RoutedIntent
+
+        captured_kwargs: dict[str, object] = {}
+
+        def fake_router(text: str, **kwargs: object) -> RoutedIntent:
+            captured_kwargs.update(kwargs)
+            return RoutedIntent(
+                command="task",
+                options={"prompt": text, "mode": "auto", "browser_verify": None},
+                confidence=0.9,
+                method="heuristic",
+            )
+
+        monkeypatch.setattr(db_mod, "route_mention_intent", fake_router)
+        gw.bot_user_id = "bot_999"
+        mention_env = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_tri_m",
+                "channel_id": "chan_pr",
+                "author": {"id": "user_1", "bot": False},
+                "mentions": [{"id": "bot_999"}],
+                "content": "<@bot_999> build a CLI parser for YAML",
+            },
+        )
+        assert mention_env is not None
+        assert mention_env.payload.browser_verify is None
+        assert captured_kwargs.get("repo_is_greenfield") is True
+        assert captured_kwargs.get("has_spec") is False
+
+        # 4. Real mention_router integration: non-web CLI task preserves None, website prompt sets True
+        monkeypatch.undo()
+        cli_env = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_tri_real_cli",
+                "channel_id": "chan_pr",
+                "author": {"id": "user_1", "bot": False},
+                "mentions": [{"id": "bot_999"}],
+                "content": "<@bot_999> build a Python CLI parser for YAML",
+            },
+        )
+        assert cli_env is not None
+        assert cli_env.payload.browser_verify is None
+
+        web_env = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_tri_real_web",
+                "channel_id": "chan_pr",
+                "author": {"id": "user_1", "bot": False},
+                "mentions": [{"id": "bot_999"}],
+                "content": "<@bot_999> I would like to make a website where users write prompts to replace apps",
+            },
+        )
+        assert web_env is not None
+        assert web_env.payload.browser_verify is True
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_clarify_defaults_and_explore_button_handlers(redis_url: str, tmp_path: Path) -> None:
+    app_dir = tmp_path / "prompt-replace"
+    app_dir.mkdir()
+    projects = ProjectRegistry(tmp_path / "projects.json")
+    projects.register(ProjectConfig(name="prompt-replace", channel_id="chan_pr", repo_root=str(app_dir)))
+
+    edits: list[dict[str, object]] = []
+    patched_msgs: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/callback"):
+            return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if "@original" in request.url.path:
+            edits.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"id": "msg_orig"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.method == "PATCH" and "/messages/" in request.url.path:
+            patched_msgs.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"id": "msg_card"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        return httpx.Response(200, json={"id": "msg_1"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="https://demo-dash.trycloudflare.com",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest, projects=projects, mention_use_llm=False)
+    created_explores: list[str] = []
+
+    try:
+        # 1. Click "Build with Defaults" -> publishes clarify_build_defaults directive
+        tid_def = "clarify-def-3333"
+        gw.task_threads[tid_def] = "thread_def"
+        gw.tracked_threads["thread_def"] = tid_def
+        gw.task_projects[tid_def] = "prompt-replace"
+
+        def_env = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_cdef_1",
+                "token": "tok_cdef_1",
+                "type": 3,
+                "channel_id": "thread_def",
+                "member": {"user": {"id": "owner_1"}},
+                "data": {"custom_id": f"orch_clarify_defaults:{tid_def}"},
+            },
+        )
+        assert def_env is not None
+        assert def_env.task_id == tid_def
+        assert def_env.payload.command == "clarify_build_defaults"
+        assert def_env.payload.raw_action == "clarify_defaults"
+        assert def_env.payload.summary == "Build with Defaults"
+        assert def_env.payload.project == "prompt-replace"
+        assert "Starting build with stated defaults..." in str(edits[-1].get("content", ""))
+
+        entries = await bus.read_group(
+            bus.discord_inbound_stream(tid_def),
+            group="coordinator",
+            consumer="c1",
+            block_ms=200,
+        )
+        assert len(entries) == 1
+        assert entries[0][1].payload.command == "clarify_build_defaults"
+        assert entries[0][1].payload.raw_action == "clarify_defaults"
+
+        # 2. Click "Prototype 2 Directions" -> clears clarify_pending and runs /explore in thread
+        tid_exp = "clarify-exp-4444"
+        gw.task_threads[tid_exp] = "thread_exp"
+        gw.tracked_threads["thread_exp"] = tid_exp
+        gw.task_projects[tid_exp] = "prompt-replace"
+        await bus.client.hset("discord:threads", tid_exp, "thread_exp")
+        await bus.client.hset(
+            f"discord:task_meta:{tid_exp}",
+            mapping={
+                "clarify_pending": "1",
+                "original_prompt": "Website where users submit prompts replacing existing apps with voting",
+                "project": "prompt-replace",
+                "repo_root": str(app_dir),
+            },
+        )
+
+        exp_res = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_cexp_1",
+                "token": "tok_cexp_1",
+                "type": 3,
+                "channel_id": "thread_exp",
+                "message": {"id": "msg_clarify_card"},
+                "member": {"user": {"id": "owner_1"}},
+                "data": {"custom_id": f"orch_clarify_explore:{tid_exp}"},
+            },
+        )
+        assert exp_res is None
+        assert await bus.client.hget(f"discord:task_meta:{tid_exp}", "clarify_pending") is None
+        assert await bus.client.hget(f"discord:task_meta:{tid_exp}", "clarify_handed_off") == "explore"
+        assert tid_exp not in gw.task_threads
+        assert "thread_exp" not in gw.tracked_threads
+        assert patched_msgs and patched_msgs[-1].get("components") == []
+
+        explore_reply = edits[-1]
+        explore_embed = explore_reply["embeds"][0]  # type: ignore[index]
+        assert "Prototype Discovery" in explore_embed["title"]
+        assert "prompts replacing existing apps" in json.dumps(explore_embed)
+        explore_rows = explore_reply["components"]  # type: ignore[index]
+        promote_cid = str(explore_rows[1]["components"][0]["custom_id"])
+        assert promote_cid.startswith("orch_promote:")
+        created_explores.append(promote_cid.split(":")[1])
+    finally:
+        mgr = DiscoveryManager(redis_url, cfg)
+        for eid in created_explores:
+            mgr.kill_explore(eid)
+        await rest.close()
+        await bus.close()

@@ -58,6 +58,7 @@ async def test_coordinator_bounded_self_heal_and_applied_learnings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tid = "self-heal-pytest-1111"
+    (temp_git_repo / "limiter.py").write_text("def limit(): return False\n", encoding="utf-8")
     # Seed a relevant compounding learning so retrieve_relevant_learnings returns it
     append_repo_learning(
         temp_git_repo,
@@ -167,6 +168,7 @@ async def test_coordinator_ux_audit_self_heal_and_screenshots(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tid = "ux-heal-ui-2222"
+    (temp_git_repo / "index.html").write_text("<html><body>Old</body></html>\n", encoding="utf-8")
     runner_calls: list[dict[str, Any]] = []
     ux_calls = {"n": 0}
 
@@ -415,6 +417,7 @@ async def test_experiment_preserves_eval_screenshots_and_attaches_decision_brief
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tid = "exp-brief-5555"
+    (temp_git_repo / "app.py").write_text("APP = True\n", encoding="utf-8")
     append_repo_learning(
         temp_git_repo,
         "prev-ui-0001",
@@ -673,6 +676,7 @@ async def test_incident_lifecycle_and_preview_cleanup_on_kill_abort_and_experime
 
         # 3) Experiment track preview is always stopped in finally even when UX audit raises
         tid_exp = "exp-finally-9999"
+        (temp_git_repo / "app.py").write_text("APP = True\n", encoding="utf-8")
 
         async def fake_agy(
             self: HostCoordinator, _p: str, worktree: Any, _t: str, track: str, resume_session_id: str | None = None
@@ -715,5 +719,588 @@ async def test_incident_lifecycle_and_preview_cleanup_on_kill_abort_and_experime
             )
         assert f"stop:{tid_exp}-track-a" in events_order
         assert f"stop:{tid_exp}-track-b" in events_order
+    finally:
+        await bus.close()
+
+
+def test_ic1_event_payload_clarify_fields_and_backwards_compat() -> None:
+    legacy_raw = json.dumps(
+        {
+            "event_id": "evt_legacy123456",
+            "task_id": "legacy-task-1111",
+            "track": "coordinator",
+            "source": "discord",
+            "kind": "directive",
+            "actor": {"type": "human", "id": "u1"},
+            "payload": {"summary": "Legacy task without clarify fields"},
+            "timestamp_utc": "2026-12-06T20:00:00Z",
+        }
+    )
+    parsed_legacy = TaskEventEnvelope.from_json(legacy_raw)
+    assert parsed_legacy.payload.clarify_first is None
+    assert parsed_legacy.payload.clarify_plan is None
+
+    plan = {
+        "goal_summary": "Build prompt directory",
+        "questions": [
+            {
+                "id": 1,
+                "topic": "Execution",
+                "question": "Directory only or live LLM runs?",
+                "default": "Directory + voting first",
+            }
+        ],
+        "mode": "heuristic",
+    }
+    env = TaskEventEnvelope(
+        task_id="clarify-ic1-2222",
+        track="coordinator",
+        source="swarm",
+        kind="question",
+        actor=EventActor(type="agent", id="coordinator:clarifier"),
+        payload=EventPayload(
+            summary="Clarify before building",
+            clarify_first=True,
+            clarify_plan=plan,
+            workflow_status="waiting_for_input",
+        ),
+    )
+    rt = TaskEventEnvelope.from_json(env.to_json())
+    assert rt.payload.clarify_first is True
+    assert rt.payload.clarify_plan == plan
+
+
+@pytest.mark.asyncio
+async def test_greenfield_task_triggers_clarify_gate_without_worktree_and_resumes_on_thread_reply(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tid = "prompt-replace-1001"
+    fake_plan = {
+        "goal_summary": "Prompt directory replacing apps with voting and canonical prompts",
+        "questions": [
+            {
+                "id": 1,
+                "topic": "Execution Mode",
+                "question": "Should users copy/share prompts or run live LLM completions?",
+                "default": "Copy/share directory with votes and canonical badges in V1.",
+            },
+            {
+                "id": 2,
+                "topic": "Canonical Rule",
+                "question": "How does a prompt become canonical?",
+                "default": "Highest-voted prompt per app is automatically marked canonical.",
+            },
+        ],
+        "mode": "heuristic",
+    }
+    runner_calls: list[dict[str, Any]] = []
+    test_attempt = {"n": 0}
+
+    async def fake_agy(
+        self: HostCoordinator,
+        prompt: str,
+        worktree: Any,
+        task_id: str,
+        track: str,
+        resume_session_id: str | None = None,
+    ) -> tuple[int, str, str]:
+        runner_calls.append({"prompt": prompt, "resume_session_id": resume_session_id})
+        (worktree.path / "SPEC.md").write_text("# Prompt Replace Spec\n", encoding="utf-8")
+        (worktree.path / "app.py").write_text("OK = True\n", encoding="utf-8")
+        return 0, "Built V1 with SQLite and voting.", "agy-clarify-sess-1"
+
+    def fake_run_tests(self: HostCoordinator, _repo: Path, _wt: Any) -> subprocess.CompletedProcess[str]:
+        test_attempt["n"] += 1
+        if test_attempt["n"] == 1:
+            return subprocess.CompletedProcess(["pytest", "-q"], 1, stdout="FAILED test_vote", stderr="")
+        return subprocess.CompletedProcess(["pytest", "-q"], 0, stdout="2 passed", stderr="")
+
+    async def fake_draft_pr(self: HostCoordinator, *_a: Any, **_kw: Any) -> dict[str, str]:
+        return {"url": "https://github.com/org/repo/pull/701"}
+
+    monkeypatch.setattr("orchestrator.coordinator.generate_clarifying_questions", lambda goal, **_kw: fake_plan)
+    monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: "/bin/agy"))
+    monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: None))
+    monkeypatch.setattr(HostCoordinator, "run_antigravity_streaming", fake_agy)
+    monkeypatch.setattr(HostCoordinator, "run_repo_tests", fake_run_tests)
+    monkeypatch.setattr(HostCoordinator, "_ensure_draft_pr", fake_draft_pr)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    wt_mgr = WorktreeManager(temp_git_repo)
+    try:
+        # 1) Greenfield pitch pauses at Pre-Build Clarify Gate with ZERO worktree created
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="I want to build a website for prompts that replace apps with voting.",
+                    command="task",
+                    raw_action="bot_mention",
+                    mode="single",
+                    runner="agy",
+                    browser_verify=True,
+                    project="prompt-replace",
+                    parent_task_id="parent-0001",
+                    depends_on=["dep-0001"],
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+
+        assert runner_calls == []
+        assert not wt_mgr.worktree_path(tid, "track-main").exists()
+        assert not (temp_git_repo / ".worktrees" / tid).exists()
+
+        meta = await bus.client.hgetall(f"discord:task_meta:{tid}")
+        assert meta["clarify_pending"] == "1"
+        assert json.loads(meta["clarify_plan"]) == fake_plan
+        assert "prompts that replace apps" in meta["original_prompt"]
+        assert meta["pending_mode"] == "single"
+        assert meta["pending_runner"] == "agy"
+        assert meta["pending_browser_verify"] == "1"
+        assert meta["pending_parent_task_id"] == "parent-0001"
+        assert json.loads(meta["pending_depends_on"]) == ["dep-0001"]
+        assert meta["project"] == "prompt-replace"
+        assert meta["repo_root"] == str(temp_git_repo.resolve())
+
+        raw_entries = await bus.client.xrange(bus.discord_outbound_stream(tid), "-", "+")
+        assert len(raw_entries) == 1
+        q_env = TaskEventEnvelope.from_json(raw_entries[0][1]["envelope"])
+        assert q_env.kind == "question"
+        assert (q_env.payload.model_extra or {}).get("workflow_status") == "waiting_for_input"
+        assert q_env.payload.clarify_plan == fake_plan
+        assert (q_env.payload.model_extra or {}).get("question_text") == q_env.payload.summary
+
+        # 2) User replies in-thread -> resolves clarify_pending, skips STEER learnings, runs full build + self-heal
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="1: directory only for V1, 2: top-voted becomes canonical automatically",
+                    raw_action="thread_reply",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+
+        # Must NOT pollute .orchestrator/learnings.jsonl with STEER rule
+        jsonl_path = temp_git_repo / ".orchestrator" / "learnings.jsonl"
+        assert not jsonl_path.exists()
+
+        meta_after = await bus.client.hgetall(f"discord:task_meta:{tid}")
+        assert "clarify_pending" not in meta_after
+        assert meta_after.get("clarified") == "1"
+
+        # Full pipeline executed: worktree created, merged prompt passed, self-heal ran, draft PR created
+        assert wt_mgr.worktree_path(tid, "track-main").is_dir()
+        assert len(runner_calls) == 2  # initial build + 1 self-heal repair
+        assert "prompts that replace apps" in runner_calls[0]["prompt"]
+        assert "directory only for V1" in runner_calls[0]["prompt"]
+        assert "SPEC.md" in runner_calls[0]["prompt"]
+
+        raw_after = await bus.client.xrange(bus.discord_outbound_stream(tid), "-", "+")
+        final_env = TaskEventEnvelope.from_json(raw_after[-1][1]["envelope"])
+        assert final_env.kind == "verdict"
+        assert (final_env.payload.model_extra or {}).get("workflow_status") == "in_review"
+        assert (final_env.payload.model_extra or {}).get("pr_url") == "https://github.com/org/repo/pull/701"
+        assert final_env.payload.repair_history is not None
+        assert final_env.payload.repair_history[0]["outcome"] == "passed"
+    finally:
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_clarify_build_defaults_resolves_clarify_gate_and_builds_full_pipeline(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tid = "defaults-build-1002"
+    fake_plan = {
+        "goal_summary": "Habit tracker web app",
+        "questions": [
+            {
+                "id": 1,
+                "topic": "Storage",
+                "question": "Local SQLite or external DB?",
+                "default": "Local SQLite with seeded sample habits.",
+            }
+        ],
+        "mode": "heuristic",
+    }
+    runner_prompts: list[str] = []
+
+    async def fake_agy(
+        self: HostCoordinator,
+        prompt: str,
+        worktree: Any,
+        task_id: str,
+        track: str,
+        resume_session_id: str | None = None,
+    ) -> tuple[int, str, str]:
+        runner_prompts.append(prompt)
+        (worktree.path / "app.py").write_text("HABITS = []\n", encoding="utf-8")
+        return 0, "Built habit tracker with SQLite defaults.", "agy-defaults-sess-1"
+
+    async def fake_draft_pr(self: HostCoordinator, *_a: Any, **_kw: Any) -> dict[str, str]:
+        return {"url": "https://github.com/org/repo/pull/702"}
+
+    monkeypatch.setattr("orchestrator.coordinator.generate_clarifying_questions", lambda goal, **_kw: fake_plan)
+    monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: "/bin/agy"))
+    monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: None))
+    monkeypatch.setattr(HostCoordinator, "run_antigravity_streaming", fake_agy)
+    monkeypatch.setattr(HostCoordinator, "run_repo_tests", lambda self, _r, _w: None)
+    monkeypatch.setattr(HostCoordinator, "_ensure_draft_pr", fake_draft_pr)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    wt_mgr = WorktreeManager(temp_git_repo)
+    try:
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Build a daily habit tracker web app",
+                    command="task",
+                    mode="single",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        assert not wt_mgr.worktree_path(tid, "track-main").exists()
+
+        # Click "Build with Defaults" button
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Build with Defaults",
+                    command="clarify_build_defaults",
+                    raw_action="clarify_defaults",
+                ),
+            )
+        )
+
+        assert wt_mgr.worktree_path(tid, "track-main").is_dir()
+        assert len(runner_prompts) == 1
+        assert "daily habit tracker" in runner_prompts[0]
+        assert "Build with Defaults" in runner_prompts[0]
+        assert "Local SQLite with seeded sample habits." in runner_prompts[0]
+        assert not (temp_git_repo / ".orchestrator" / "learnings.jsonl").exists()
+
+        raw_entries = await bus.client.xrange(bus.discord_outbound_stream(tid), "-", "+")
+        final_env = TaskEventEnvelope.from_json(raw_entries[-1][1]["envelope"])
+        assert final_env.kind == "verdict"
+        assert (final_env.payload.model_extra or {}).get("workflow_status") == "in_review"
+        assert (final_env.payload.model_extra or {}).get("pr_url") == "https://github.com/org/repo/pull/702"
+    finally:
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_clarify_gate_kill_and_abort_cleanly_discard_without_worktree(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_plan = {
+        "goal_summary": "Idea pitch",
+        "questions": [{"id": 1, "topic": "Scope", "question": "What V1?", "default": "Simple MVP"}],
+        "mode": "heuristic",
+    }
+    monkeypatch.setattr("orchestrator.coordinator.generate_clarifying_questions", lambda goal, **_kw: fake_plan)
+    monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: None))
+    monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: None))
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    try:
+        # 1) kill during clarify_pending
+        tid_kill = "clarify-kill-1003"
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid_kill,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Make a movie recommendation site",
+                    command="task",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        assert await bus.client.hget(f"discord:task_meta:{tid_kill}", "clarify_pending") == "1"
+
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid_kill,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Changed my mind",
+                    command="kill",
+                    reason="Changed my mind",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        assert await bus.client.hget(f"discord:task_meta:{tid_kill}", "clarify_pending") is None
+        entries_k = await bus.client.xrange(bus.discord_outbound_stream(tid_kill), "-", "+")
+        last_k = TaskEventEnvelope.from_json(entries_k[-1][1]["envelope"])
+        assert last_k.kind == "verdict"
+        assert (last_k.payload.model_extra or {}).get("workflow_status") == "killed"
+        assert not (temp_git_repo / ".worktrees" / tid_kill).exists()
+
+        # 2) abort during clarify_pending
+        tid_abort = "clarify-abort-1004"
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid_abort,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Make a recipe finder website",
+                    command="task",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid_abort,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(summary="abort", command="abort", repo_root=str(temp_git_repo)),
+            )
+        )
+        assert await bus.client.hget(f"discord:task_meta:{tid_abort}", "clarify_pending") is None
+        entries_a = await bus.client.xrange(bus.discord_outbound_stream(tid_abort), "-", "+")
+        last_a = TaskEventEnvelope.from_json(entries_a[-1][1]["envelope"])
+        assert last_a.kind == "verdict"
+        assert (last_a.payload.model_extra or {}).get("workflow_status") == "killed"
+    finally:
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_non_greenfield_bypasses_clarify_gate_and_persists_original_prompt(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Make repo non-greenfield with real source code
+    (temp_git_repo / "server.py").write_text("def handle(): return 200\n", encoding="utf-8")
+    tid = "non-greenfield-1005"
+    clarify_called = {"n": 0}
+    runner_called = {"n": 0}
+
+    def boom_clarify(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        clarify_called["n"] += 1
+        raise AssertionError("generate_clarifying_questions must not run on non-greenfield repo")
+
+    async def fake_agy(
+        self: HostCoordinator,
+        prompt: str,
+        worktree: Any,
+        task_id: str,
+        track: str,
+        resume_session_id: str | None = None,
+    ) -> tuple[int, str, str]:
+        runner_called["n"] += 1
+        (worktree.path / "server.py").write_text("def handle(): return 204\n", encoding="utf-8")
+        return 0, "Fixed CSS overflow.", "agy-ng-1"
+
+    async def fake_draft_pr(self: HostCoordinator, *_a: Any, **_kw: Any) -> dict[str, str]:
+        return {"url": "https://github.com/org/repo/pull/705"}
+
+    monkeypatch.setattr("orchestrator.coordinator.generate_clarifying_questions", boom_clarify)
+    monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: "/bin/agy"))
+    monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: None))
+    monkeypatch.setattr(HostCoordinator, "run_antigravity_streaming", fake_agy)
+    monkeypatch.setattr(HostCoordinator, "run_repo_tests", lambda self, _r, _w: None)
+    monkeypatch.setattr(HostCoordinator, "_ensure_draft_pr", fake_draft_pr)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    try:
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Fix the 1366px CSS overflow on header",
+                    command="task",
+                    mode="single",
+                    browser_verify=True,
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        assert clarify_called["n"] == 0
+        assert runner_called["n"] == 1
+        meta = await bus.client.hgetall(f"discord:task_meta:{tid}")
+        assert meta.get("original_prompt") == "Fix the 1366px CSS overflow on header"
+        assert meta.get("pending_browser_verify") == "1"
+        assert "clarify_pending" not in meta
+    finally:
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_standard_waiting_for_input_resume_runs_self_heal_skips_steer_learning_and_uses_claude_actor(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tid = "resume-fixes-1006"
+    (temp_git_repo / "app.py").write_text("APP = 1\n", encoding="utf-8")
+    wt_mgr = WorktreeManager(temp_git_repo)
+    wt_mgr.create_worktree(tid, "track-main")
+
+    claude_calls: list[dict[str, Any]] = []
+    test_attempt = {"n": 0}
+    pr_titles: list[str] = []
+
+    async def fake_claude(
+        self: HostCoordinator,
+        prompt: str,
+        worktree: Any,
+        repo_root: Path,
+        task_id: str,
+        track: str,
+        resume_session_id: str | None = None,
+        read_only_tools: bool = False,
+    ) -> tuple[int, str, str]:
+        claude_calls.append({"prompt": prompt, "resume_session_id": resume_session_id})
+        (worktree.path / "index.html").write_text("<html><body><h1>Done</h1></body></html>", encoding="utf-8")
+        return 0, "Implemented requested website feature.", "claude-sess-77"
+
+    def fake_run_tests(self: HostCoordinator, _repo: Path, _wt: Any) -> subprocess.CompletedProcess[str]:
+        test_attempt["n"] += 1
+        if test_attempt["n"] == 1:
+            return subprocess.CompletedProcess(["pytest", "-q"], 1, stdout="FAILED test_app.py", stderr="")
+        return subprocess.CompletedProcess(["pytest", "-q"], 0, stdout="1 passed", stderr="")
+
+    async def fake_start_preview(self: HostCoordinator, *_a: Any, **_kw: Any) -> str:
+        return f"http://127.0.0.1:8765/preview/{tid}/"
+
+    def fake_ux_audit(url: str, prompt: str, *, out_dir: Path, **_kw: Any) -> dict[str, Any]:
+        assert "Build a portfolio website" in prompt
+        return {
+            "passed": True,
+            "overall_score": 9,
+            "defects": [],
+            "repair_instructions": [],
+            "personas": [],
+            "http_status": 200,
+            "latency_ms": 15,
+            "assets_checked": 2,
+            "failed_assets": [],
+            "interactive_elements": 4,
+            "mode": "empirical",
+        }
+
+    async def fake_draft_pr(
+        self: HostCoordinator, _wt_mgr: Any, _tid: str, _track: str, *, title: str, body: str
+    ) -> dict[str, str]:
+        pr_titles.append(title)
+        return {"url": "https://github.com/org/repo/pull/706"}
+
+    monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: "/bin/claude"))
+    monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: None))
+    monkeypatch.setattr(HostCoordinator, "run_claude_streaming", fake_claude)
+    monkeypatch.setattr(HostCoordinator, "run_repo_tests", fake_run_tests)
+    monkeypatch.setattr(HostCoordinator, "_best_effort_start_preview", fake_start_preview)
+    monkeypatch.setattr("orchestrator.coordinator.run_ux_and_persona_audit", fake_ux_audit)
+    monkeypatch.setattr(HostCoordinator, "_ensure_draft_pr", fake_draft_pr)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    try:
+        # Simulate task paused in waiting_for_input (mid-run question) with persisted metadata
+        await bus.client.hset("discord:task_sessions", tid, "claude-sess-77")
+        await bus.client.hset("discord:task_titles", tid, "Portfolio Website Redesign")
+        await bus.client.hset(
+            f"discord:task_meta:{tid}",
+            mapping={
+                "stage": "waiting_for_input",
+                "runner": "claude",
+                "original_prompt": "Build a portfolio website with dark mode",
+                "pending_browser_verify": "1",
+                "title": "Portfolio Website Redesign",
+            },
+        )
+
+        # Answer via steer while waiting_for_input -> must NOT pollute learnings.jsonl!
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Yes, include a projects grid and contact form please.",
+                    command="steer",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+
+        assert not (temp_git_repo / ".orchestrator" / "learnings.jsonl").exists()
+        # Self-heal ran on resume: 1st attempt failed pytest, 2nd attempt passed
+        assert len(claude_calls) == 2
+        assert claude_calls[1]["resume_session_id"] == "claude-sess-77"
+        assert pr_titles == [f"[{tid}] Portfolio Website Redesign"]
+
+        raw_entries = await bus.client.xrange(bus.discord_outbound_stream(tid), "-", "+")
+        final_env = TaskEventEnvelope.from_json(raw_entries[-1][1]["envelope"])
+        assert final_env.kind == "verdict"
+        assert final_env.source == "swarm"
+        assert final_env.actor.id == "coordinator:claude"
+        assert final_env.payload.repair_history is not None
+        assert len(final_env.payload.repair_history) == 1
+        # browser_verification must be normalized dict (with url & errors), NOT raw ux_audit
+        bv = final_env.payload.browser_verification
+        assert bv is not None
+        assert bv["passed"] is True
+        assert bv["url"] == f"http://127.0.0.1:8765/preview/{tid}/"
+        assert "errors" in bv
+        assert "overall_score" not in bv
     finally:
         await bus.close()

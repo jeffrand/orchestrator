@@ -66,6 +66,8 @@ IC1_JSON_SCHEMA: dict[str, Any] = {
                 "decision_brief": {"type": ["object", "null"]},
                 "applied_learnings": {"type": ["array", "null"], "items": {"type": "object"}},
                 "changelog": {"type": ["object", "null"]},
+                "clarify_first": {"type": ["boolean", "null"]},
+                "clarify_plan": {"type": ["object", "null"]},
             },
         },
         "timestamp_utc": {"type": "string", "minLength": 10},
@@ -192,6 +194,8 @@ class EventPayload(BaseModel):
     decision_brief: dict[str, Any] | None = None
     applied_learnings: list[dict[str, Any]] | None = None
     changelog: dict[str, Any] | None = None
+    clarify_first: bool | None = None
+    clarify_plan: dict[str, Any] | None = None
 
     @field_validator("details_path")
     @classmethod

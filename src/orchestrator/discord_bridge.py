@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -77,6 +78,12 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
             {
                 "name": "browser_verify",
                 "description": "Run live headless Chrome verification against the preview URL before review",
+                "type": 5,
+                "required": False,
+            },
+            {
+                "name": "clarify",
+                "description": "Ask clarifying questions before building (auto on empty repos)",
                 "type": 5,
                 "required": False,
             },
@@ -951,11 +958,14 @@ class DiscordGatewayClient:
         user_id: str,
         goal: str,
         project_name: str | None = None,
+        repo_root: Path | None = None,
     ) -> tuple[str, list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
         clean_goal = (goal or "").strip()
         if not clean_goal:
             return "Provide a `goal` describing the UX flow or feature to prototype.", None, None
-        _, resolved_proj_name, resolved_repo = self._resolve_project_for_command(channel_id, project_name)
+        resolved_proj, resolved_proj_name, resolved_repo = self._resolve_project_for_command(channel_id, project_name)
+        if resolved_proj is None and repo_root is not None:
+            resolved_repo = repo_root
         mgr = DiscoveryManager(self.config.redis_url, self.config)
         try:
             session = await asyncio.to_thread(
@@ -1125,6 +1135,127 @@ class DiscordGatewayClient:
                 f"🛑 Stopped previews for `{explore_id}`.",
             )
 
+    async def _handle_clarify_defaults_button(
+        self,
+        *,
+        interaction_id: str,
+        interaction_token: str,
+        channel_id: str,
+        user_id: str,
+        custom_id: str,
+    ) -> TaskEventEnvelope | None:
+        target_tid = (
+            custom_id.split(":", 1)[1].strip() if ":" in custom_id else ""
+        ) or self.tracked_threads.get(channel_id, "")
+        await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
+        if not target_tid:
+            await self.rest.edit_original_interaction(
+                interaction_token,
+                "Could not determine which task to build with defaults.",
+            )
+            return None
+
+        proj, resolved_repo = self._resolve_task_project_and_repo(target_tid, channel_id)
+        proj_name = proj.name if proj else self.task_projects.get(target_tid)
+        if not proj_name or resolved_repo == self.config.repo_root:
+            meta = await self.bus.client.hgetall(f"discord:task_meta:{target_tid}")
+            if not proj_name and meta.get("project"):
+                proj_name = str(meta["project"])
+            if meta.get("repo_root"):
+                resolved_repo = Path(str(meta["repo_root"]))
+
+        env = TaskEventEnvelope(
+            task_id=target_tid,
+            track="coordinator",
+            source="discord",
+            kind="directive",
+            actor=EventActor(type="human", id=user_id),
+            payload=EventPayload(
+                summary="Build with Defaults",
+                command="clarify_build_defaults",
+                raw_action="clarify_defaults",
+                project=proj_name,
+                repo_root=str(resolved_repo),
+            ),
+        )
+        await self.bus.publish(self.bus.discord_inbound_stream(target_tid), env)
+        if self.on_inbound is not None:
+            asyncio.create_task(self.on_inbound(env))
+        await self.rest.edit_original_interaction(
+            interaction_token,
+            "Starting build with stated defaults...",
+        )
+        return env
+
+    async def _handle_clarify_explore_button(
+        self,
+        *,
+        interaction_id: str,
+        interaction_token: str,
+        channel_id: str,
+        user_id: str,
+        custom_id: str,
+        message_id: str | None = None,
+    ) -> None:
+        target_tid = (
+            custom_id.split(":", 1)[1].strip() if ":" in custom_id else ""
+        ) or self.tracked_threads.get(channel_id, "")
+        await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=False)
+        if not target_tid:
+            await self.rest.edit_original_interaction(
+                interaction_token,
+                "Could not determine which task to hand off to `/explore`.",
+            )
+            return
+
+        meta = await self.bus.client.hgetall(f"discord:task_meta:{target_tid}")
+        raw_goal = str(
+            meta.get("original_prompt") or meta.get("title") or self.task_titles.get(target_tid) or ""
+        ).strip()
+        goal = self._sanitize_discord_text(raw_goal)
+        proj_name = str(meta.get("project") or self.task_projects.get(target_tid) or "").strip() or None
+        meta_repo = Path(str(meta["repo_root"])) if meta.get("repo_root") else None
+
+        if not goal:
+            await self.rest.edit_original_interaction(
+                interaction_token,
+                f"Could not find the original goal for `{target_tid}` to prototype.",
+            )
+            return
+
+        await self.bus.client.hdel(f"discord:task_meta:{target_tid}", "clarify_pending")
+        await self.bus.client.hset(
+            f"discord:task_meta:{target_tid}",
+            mapping={"stage": "killed", "clarify_handed_off": "explore"},
+        )
+        if message_id:
+            try:
+                await self.rest.edit_message(channel_id, message_id, components=[])
+            except Exception:
+                pass
+
+        text, embeds, components = await self._execute_explore(
+            channel_id,
+            user_id,
+            goal,
+            project_name=proj_name,
+            repo_root=meta_repo,
+        )
+
+        old_thread = self.task_threads.pop(target_tid, None)
+        if old_thread:
+            self.tracked_threads.pop(old_thread, None)
+        if self.tracked_threads.get(channel_id) == target_tid:
+            self.tracked_threads.pop(channel_id, None)
+        await self.bus.client.hdel("discord:threads", target_tid)
+
+        await self.rest.edit_original_interaction(
+            interaction_token,
+            text or f"🧭 Handed off `{target_tid}` to **Prototype 2 Directions**.",
+            embeds=embeds,
+            components=components,
+        )
+
     async def _dispatch_heal(
         self,
         *,
@@ -1246,13 +1377,38 @@ class DiscordGatewayClient:
                         project = item
                         break
 
+        repo_path_for_ctx = project.repo_path if project is not None else self.config.repo_root
+        repo_is_greenfield = False
+        has_spec = False
+        try:
+            from orchestrator.clarify import has_spec_artifact, is_greenfield_repo
+
+            if repo_path_for_ctx is not None:
+                repo_is_greenfield = await asyncio.to_thread(is_greenfield_repo, repo_path_for_ctx)
+                has_spec = await asyncio.to_thread(has_spec_artifact, repo_path_for_ctx, cleaned_text)
+        except Exception:
+            pass
+
+        route_kwargs: dict[str, Any] = {
+            "in_thread": bool(thread_task_id),
+            "task_id": thread_task_id,
+            "project_name": project.name if project else None,
+            "use_llm": self.mention_use_llm,
+        }
+        try:
+            sig_params = inspect.signature(route_mention_intent).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+            if has_var_kw or "repo_is_greenfield" in sig_params:
+                route_kwargs["repo_is_greenfield"] = repo_is_greenfield
+            if has_var_kw or "has_spec" in sig_params:
+                route_kwargs["has_spec"] = has_spec
+        except (TypeError, ValueError):
+            pass
+
         intent: RoutedIntent = await asyncio.to_thread(
             route_mention_intent,
             cleaned_text,
-            in_thread=bool(thread_task_id),
-            task_id=thread_task_id,
-            project_name=project.name if project else None,
-            use_llm=self.mention_use_llm,
+            **route_kwargs,
         )
         cmd_name = intent.command
         options: dict[str, Any] = dict(intent.options or {})
@@ -1355,6 +1511,11 @@ class DiscordGatewayClient:
             depends_on = [d.strip() for d in deps_str.split(",") if d.strip()] if deps_str else []
         parent_tid = str(options.get("parent_task_id") or "").strip() or None
 
+        raw_bv = options.get("browser_verify")
+        browser_verify_val: bool | None = raw_bv if isinstance(raw_bv, bool) else None
+        raw_clarify = options.get("clarify_first") if "clarify_first" in options else options.get("clarify")
+        clarify_first_val: bool | None = raw_clarify if isinstance(raw_clarify, bool) else None
+
         env = TaskEventEnvelope(
             task_id=task_id,
             track="coordinator",
@@ -1374,7 +1535,8 @@ class DiscordGatewayClient:
                 runner=str(options.get("runner") or "auto"),
                 mode=str(options.get("mode") or "auto"),
                 reason=str(options.get("reason") or ""),
-                browser_verify=options.get("browser_verify"),
+                browser_verify=browser_verify_val,
+                clarify_first=clarify_first_val,
             ),
         )
         await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
@@ -1651,6 +1813,24 @@ class DiscordGatewayClient:
                         if is_exp
                         else "Optional note on why this change was discarded..."
                     ),
+                )
+                return None
+            elif cid.startswith("orch_clarify_defaults:"):
+                return await self._handle_clarify_defaults_button(
+                    interaction_id=interaction_id,
+                    interaction_token=interaction_token,
+                    channel_id=channel_id,
+                    user_id=user_id,
+                    custom_id=cid,
+                )
+            elif cid.startswith("orch_clarify_explore:"):
+                await self._handle_clarify_explore_button(
+                    interaction_id=interaction_id,
+                    interaction_token=interaction_token,
+                    channel_id=channel_id,
+                    user_id=user_id,
+                    custom_id=cid,
+                    message_id=str((data.get("message") or {}).get("id") or "") or None,
                 )
                 return None
             elif cid.startswith("orch_promote:"):
@@ -1941,6 +2121,14 @@ class DiscordGatewayClient:
         depends_on = [d.strip() for d in deps_raw.split(",") if d.strip()] if deps_raw else []
         parent_tid = str(options.get("parent_task_id") or "").strip() or None
 
+        raw_bv = options.get("browser_verify")
+        browser_verify_val: bool | None = raw_bv if isinstance(raw_bv, bool) else None
+        raw_clarify = options.get("clarify") if "clarify" in options else options.get("clarify_first")
+        clarify_first_val: bool | None = raw_clarify if isinstance(raw_clarify, bool) else None
+        payload_options = dict(options)
+        if clarify_first_val is not None:
+            payload_options["clarify_first"] = clarify_first_val
+
         env = TaskEventEnvelope(
             task_id=task_id,
             track="coordinator",
@@ -1950,7 +2138,7 @@ class DiscordGatewayClient:
             payload=EventPayload(
                 summary=wrapped,
                 command=cmd_name,
-                options=options,
+                options=payload_options,
                 feedback_mode=is_feedback,
                 project=project.name if project else self.task_projects.get(task_id),
                 repo_root=str(resolved_repo),
@@ -1959,7 +2147,8 @@ class DiscordGatewayClient:
                 runner=str(options.get("runner") or "auto"),
                 mode=str(options.get("mode") or "auto"),
                 reason=str(options.get("reason") or ""),
-                browser_verify=options.get("browser_verify"),
+                browser_verify=browser_verify_val,
+                clarify_first=clarify_first_val,
             ),
         )
         await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
@@ -2292,6 +2481,35 @@ class DiscordGatewayClient:
             )
         return embed, components
 
+    @classmethod
+    def _format_clarify_questions(cls, clarify_plan: dict[str, Any] | None, fallback_summary: str = "") -> str:
+        """Format clarifying questions and inline defaults as crisp Discord markdown."""
+        if isinstance(clarify_plan, dict):
+            questions = clarify_plan.get("questions")
+            if isinstance(questions, list) and questions:
+                blocks: list[str] = []
+                goal_summary = cls._sanitize_discord_text(str(clarify_plan.get("goal_summary") or "").strip())
+                if goal_summary:
+                    blocks.append(f"**Goal:** {goal_summary}")
+                q_blocks: list[str] = []
+                for idx, item in enumerate(questions[:4], start=1):
+                    if not isinstance(item, dict):
+                        continue
+                    qid = item.get("id") or idx
+                    topic = cls._sanitize_discord_text(str(item.get("topic") or "").strip())
+                    question = cls._sanitize_discord_text(str(item.get("question") or "").strip())
+                    default = cls._sanitize_discord_text(str(item.get("default") or "").strip())
+                    if not question:
+                        continue
+                    line = f"**{qid}. {topic}:** {question}" if topic else f"**{qid}.** {question}"
+                    if default:
+                        line += f"\n> *Default:* {default}"
+                    q_blocks.append(line)
+                if q_blocks:
+                    blocks.append("\n\n".join(q_blocks))
+                    return clamp_text("\n\n".join(blocks), 3200)
+        return clamp_text(cls._sanitize_discord_text(fallback_summary), 3200)
+
     def _build_status_embed(
         self,
         task_id: str,
@@ -2307,7 +2525,25 @@ class DiscordGatewayClient:
         ux_audit: dict[str, Any] | None = None,
         decision_brief: dict[str, Any] | None = None,
         applied_learnings: list[dict[str, Any]] | None = None,
+        is_clarifying: bool = False,
+        clarify_plan: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if is_clarifying or (isinstance(clarify_plan, dict) and bool(clarify_plan)):
+            pname = self.task_projects.get(task_id)
+            dash_base = self.config.dashboard_url.rstrip("/")
+            dash_url = f"{dash_base}/projects/{pname}" if pname else self.config.dashboard_url
+            transcript_url = f"{dash_base}/tasks/{task_id}"
+            clarify_desc = self._format_clarify_questions(clarify_plan, fallback_summary=current_summary)
+            return {
+                "title": "❓ Clarify Before Building",
+                "description": clarify_desc or "Please clarify a few details before we start building.",
+                "color": 0xF0883E,
+                "fields": [
+                    {"name": "Project Dashboard", "value": f"[Mission\u00a0Control\u00a0↗]({dash_url})", "inline": True},
+                    {"name": "Full Steps / Responses", "value": f"[Transcript\u00a0↗]({transcript_url})", "inline": True},
+                ],
+                "footer": {"text": "Reply in this thread to answer/override, or click Build with Defaults."},
+            }
         status_key = workflow_status or (
             "waiting_for_input" if kind == "question"
             else "in_review" if kind == "verdict"
@@ -2402,7 +2638,34 @@ class DiscordGatewayClient:
         *,
         mode: str | None = None,
         is_experiment: bool = False,
+        is_clarifying: bool = False,
     ) -> list[dict[str, Any]]:
+        if is_clarifying:
+            return [
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 2,
+                            "style": 3,
+                            "label": "Build with Defaults",
+                            "custom_id": f"orch_clarify_defaults:{task_id}",
+                        },
+                        {
+                            "type": 2,
+                            "style": 1,
+                            "label": "Prototype 2 Directions",
+                            "custom_id": f"orch_clarify_explore:{task_id}",
+                        },
+                        {
+                            "type": 2,
+                            "style": 4,
+                            "label": "Discard",
+                            "custom_id": f"orch_kill:{task_id}",
+                        },
+                    ],
+                }
+            ]
         buttons: list[dict[str, Any]] = []
         if status_key == "in_review":
             buttons.append(
@@ -2470,6 +2733,32 @@ class DiscordGatewayClient:
             decision_brief = env.payload.decision_brief or extra.get("decision_brief")
             applied_learnings = env.payload.applied_learnings or extra.get("applied_learnings")
             changelog = env.payload.changelog or extra.get("changelog")
+            raw_clarify_plan = getattr(env.payload, "clarify_plan", None)
+            if not isinstance(raw_clarify_plan, dict):
+                extra_plan = extra.get("clarify_plan")
+                raw_clarify_plan = extra_plan if isinstance(extra_plan, dict) else None
+            clarify_plan: dict[str, Any] | None = raw_clarify_plan
+
+            status_key = wf_status or (
+                "waiting_for_input" if env.kind == "question"
+                else "in_review" if env.kind == "verdict"
+                else "blocked" if env.kind == "blocked"
+                else "in_progress"
+            )
+            is_clarifying = isinstance(clarify_plan, dict) and bool(clarify_plan)
+            if not is_clarifying and status_key == "waiting_for_input":
+                clarify_pending = await self.bus.client.hget(f"discord:task_meta:{task_id}", "clarify_pending")
+                if str(clarify_pending or "") == "1":
+                    is_clarifying = True
+                    raw_meta_plan = await self.bus.client.hget(f"discord:task_meta:{task_id}", "clarify_plan")
+                    if raw_meta_plan:
+                        try:
+                            parsed_plan = json.loads(str(raw_meta_plan))
+                            if isinstance(parsed_plan, dict):
+                                clarify_plan = parsed_plan
+                        except json.JSONDecodeError:
+                            pass
+
             if not preview_url:
                 dash_base = (self.config.dashboard_url or "http://127.0.0.1:8765").rstrip("/")
                 for candidate_id in (task_id, self.task_projects.get(task_id)):
@@ -2500,15 +2789,11 @@ class DiscordGatewayClient:
                 ux_audit=ux_audit if isinstance(ux_audit, dict) else None,
                 decision_brief=decision_brief if isinstance(decision_brief, dict) else None,
                 applied_learnings=applied_learnings if isinstance(applied_learnings, list) else None,
+                is_clarifying=is_clarifying,
+                clarify_plan=clarify_plan,
             )
             status_msg_id = self.status_message_ids.get(task_id)
 
-            status_key = wf_status or (
-                "waiting_for_input" if env.kind == "question"
-                else "in_review" if env.kind == "verdict"
-                else "blocked" if env.kind == "blocked"
-                else "in_progress"
-            )
             recorded_mode = (self.task_modes.get(task_id) or "").strip().lower()
             is_experiment = (
                 recorded_mode == "experiment"
@@ -2525,6 +2810,7 @@ class DiscordGatewayClient:
                 preview_url=preview_url,
                 mode=self.task_modes.get(task_id),
                 is_experiment=is_experiment,
+                is_clarifying=is_clarifying,
             )
 
             if env.kind == "status" and not env.payload.artifacts:
@@ -2596,13 +2882,19 @@ class DiscordGatewayClient:
                     )
                 elif should_ping:
                     if env.kind == "question":
-                        q_raw = str(extra.get("question_text") or "").strip()
-                        q_clean = self._sanitize_discord_text(q_raw) if q_raw else ""
-                        q_block = f"\n\n{clamp_text(q_clean, 1500)}\n" if q_clean else " "
-                        q_msg = (
-                            f"<@{owner_id}> **Question for you (`{task_id}`):**{q_block}\n"
-                            "*(Just reply directly in this thread to answer — no `/steer` needed.)*"
-                        )
+                        if is_clarifying:
+                            q_msg = (
+                                f"<@{owner_id}> Quick clarification needed for `{task_id}` before building — "
+                                "reply in this thread to answer/override, or click **Build with Defaults** above."
+                            )
+                        else:
+                            q_raw = str(extra.get("question_text") or "").strip()
+                            q_clean = self._sanitize_discord_text(q_raw) if q_raw else ""
+                            q_block = f"\n\n{clamp_text(q_clean, 1500)}\n" if q_clean else " "
+                            q_msg = (
+                                f"<@{owner_id}> **Question for you (`{task_id}`):**{q_block}\n"
+                                "*(Just reply directly in this thread to answer — no `/steer` needed.)*"
+                            )
                         await self.rest.post_message(
                             thread_id,
                             q_msg,
