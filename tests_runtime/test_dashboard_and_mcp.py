@@ -1178,3 +1178,187 @@ if (formatDagBadge({ task_id: "exp-1234", title: "A/B Test", stage: "done", deci
         res = subprocess.run(["node", "-e", probe], capture_output=True, text=True)
         assert res.returncode == 0, f"Node UI check failed: {res.stderr}"
 
+
+@pytest.mark.asyncio
+async def test_dashboard_archive_and_restore_projects_and_tasks(redis_url: str, tmp_path: Path) -> None:
+    """Verify archive/unarchive API endpoints, registry persistence, filtering, and UI contracts."""
+    import re
+    import shutil
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    import httpx
+
+    from orchestrator.projects import ProjectConfig, ProjectRegistry
+    from orchestrator.web_dashboard import DASHBOARD_HTML, TASK_TRANSCRIPT_HTML, make_handler
+
+    reg_path = tmp_path / "projects.json"
+    reg = ProjectRegistry(reg_path)
+    repo_a = tmp_path / "alpha"
+    repo_b = tmp_path / "beta"
+    repo_a.mkdir()
+    repo_b.mkdir()
+    reg.register(ProjectConfig(name="alpha", channel_id="1001", repo_root=str(repo_a)))
+    reg.register(ProjectConfig(name="beta", channel_id="1002", repo_root=str(repo_b)))
+
+    bus = RedisEventBus(redis_url)
+    tid_a = "task_20261206_aa1122"
+    tid_b = "task_20261206_bb3344"
+    try:
+        for tid, proj in ((tid_a, "alpha"), (tid_b, "beta")):
+            await bus.publish(
+                bus.discord_outbound_stream(tid),
+                TaskEventEnvelope(
+                    task_id=tid,
+                    track="track-main",
+                    source="antigravity",
+                    kind="verdict",
+                    actor=EventActor(type="agent", id="coordinator:agy"),
+                    payload=EventPayload(summary="Ready for review", project=proj, workflow_status="in_review"),
+                ),
+            )
+    finally:
+        await bus.close()
+
+    stopped_targets: list[str] = []
+
+    class _StubPreviewMgr:
+        def stop_preview(self, target_id: str) -> bool:
+            stopped_targets.append(target_id)
+            return True
+
+        def list_previews(self) -> list[dict]:
+            return []
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(redis_url, registry=reg, preview_manager=_StubPreviewMgr()))
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            # Initially both projects & tasks visible
+            r0 = client.get("/api/tasks")
+            assert r0.status_code == 200
+            d0 = r0.json()
+            assert {p["name"] for p in d0["projects"]} == {"alpha", "beta"}
+            assert {t["task_id"] for t in d0["tasks"]} >= {tid_a, tid_b}
+            assert d0["archived_task_count"] == 0
+
+            # Invalid task_id rejected with 400
+            r_bad = client.post("/api/tasks/bad..id/archive")
+            assert r_bad.status_code == 400
+
+            # Archive tid_a
+            r_arch = client.post(f"/api/tasks/{tid_a}/archive")
+            assert r_arch.status_code == 200
+            assert r_arch.json() == {"ok": True, "task_id": tid_a, "archived": True}
+            assert tid_a in stopped_targets
+
+            # Default /api/tasks hides tid_a; ?include_archived=1 reveals it
+            d1 = client.get("/api/tasks").json()
+            assert tid_a not in {t["task_id"] for t in d1["tasks"]}
+            assert tid_b in {t["task_id"] for t in d1["tasks"]}
+            assert d1["archived_task_count"] >= 1
+
+            d1_all = client.get("/api/tasks?include_archived=1").json()
+            t_a_obj = next(t for t in d1_all["tasks"] if t["task_id"] == tid_a)
+            assert t_a_obj["archived"] is True
+
+            # Transcript exposes archived=True
+            tr = client.get(f"/api/tasks/{tid_a}/transcript").json()
+            assert tr["archived"] is True
+
+            # Restore tid_a
+            r_un = client.post(f"/api/tasks/{tid_a}/unarchive")
+            assert r_un.status_code == 200
+            assert r_un.json()["archived"] is False
+            assert tid_a in {t["task_id"] for t in client.get("/api/tasks").json()["tasks"]}
+
+            # Unknown project returns 404
+            assert client.post("/api/projects/does-not-exist/archive").status_code == 404
+
+            # Archive project "beta"
+            r_pa = client.post("/api/projects/beta/archive")
+            assert r_pa.status_code == 200
+            assert r_pa.json() == {"ok": True, "project": "beta", "archived": True}
+            assert "beta" in stopped_targets
+
+            # Persisted in projects.json on disk
+            reloaded = ProjectRegistry(reg_path)
+            assert reloaded.get_by_name("beta") is not None
+            assert reloaded.get_by_name("beta").archived is True
+            assert [p.name for p in reloaded.list_projects(include_archived=False)] == ["alpha"]
+
+            # All Projects view hides beta and beta's tasks by default; ?include_archived=1 reveals both
+            d2 = client.get("/api/tasks").json()
+            assert [p["name"] for p in d2["projects"]] == ["alpha"]
+            assert [p["name"] for p in d2["archived_projects"]] == ["beta"]
+            assert tid_b not in {t["task_id"] for t in d2["tasks"]}
+            assert tid_a in {t["task_id"] for t in d2["tasks"]}
+
+            d2_all = client.get("/api/tasks?include_archived=1").json()
+            assert {p["name"] for p in d2_all["projects"]} == {"alpha", "beta"}
+            assert tid_b in {t["task_id"] for t in d2_all["tasks"]}
+
+            # Restore project "beta"
+            r_pu = client.post("/api/projects/beta/unarchive")
+            assert r_pu.status_code == 200
+            assert r_pu.json()["archived"] is False
+            d3 = client.get("/api/tasks").json()
+            assert {p["name"] for p in d3["projects"]} == {"alpha", "beta"}
+            assert tid_b in {t["task_id"] for t in d3["tasks"]}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Static Modern Web Guidance + UI archive contracts
+    assert '<dialog id="projects-dialog"' in DASHBOARD_HTML
+    assert '<dialog id="archive-confirm-dialog"' in DASHBOARD_HTML
+    assert "overscroll-behavior:contain" in DASHBOARD_HTML
+    assert 'value="cancel" autofocus' in DASHBOARD_HTML
+    assert 'id="toggle-archived-btn"' in DASHBOARD_HTML
+    assert 'aria-pressed="false"' in DASHBOARD_HTML
+    assert 'role="status" aria-live="polite"' in DASHBOARD_HTML
+    assert 'id="archive-task-btn"' in TASK_TRANSCRIPT_HTML
+
+    if shutil.which("node"):
+        script = re.search(r"<script>(.*?)</script>", DASHBOARD_HTML, re.S)
+        assert script is not None
+        fns = script.group(1).split("async function refresh()")[0]
+        probe = (
+            'const window = { location: { pathname: "/", search: "" } };\n'
+            + fns
+            + """
+const insp = renderInspector({
+  task_id: "t-arch-1",
+  title: "Fix User's Auth",
+  project: "alpha",
+  stage: "done",
+  archived: true,
+  runner: "agy",
+  steps: [],
+  screenshots: [],
+});
+if (!insp.includes('data-task-id="t-arch-1"') || !insp.includes("Restore Task")) {
+  throw new Error("Expected Restore Task button with data-task-id in inspector");
+}
+const inspActive = renderInspector({
+  task_id: "t-act-1",
+  title: "Ship Feature",
+  project: "alpha",
+  stage: "in_review",
+  archived: false,
+  runner: "agy",
+  steps: [],
+  screenshots: [],
+});
+if (!inspActive.includes("Archive Task")) {
+  throw new Error("Expected Archive Task button in inspector");
+}
+"""
+        )
+        res = subprocess.run(["node", "-e", probe], capture_output=True, text=True)
+        assert res.returncode == 0, f"Node archive UI check failed: {res.stderr}"
+
+

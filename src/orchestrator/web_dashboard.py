@@ -8,12 +8,13 @@ import mimetypes
 import re
 import struct
 import time
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote
 
 import httpx
 import redis as sync_redis
@@ -41,6 +42,76 @@ _WRAPPER_RE = re.compile(
     re.DOTALL,
 )
 _POOLS: dict[str, sync_redis.ConnectionPool] = {}
+ARCHIVED_TASKS_REDIS_KEY = "discord:archived_tasks"
+
+
+def _parse_include_archived(raw_query: str) -> bool:
+    if not raw_query:
+        return False
+    vals = parse_qs(raw_query, keep_blank_values=True).get("include_archived") or []
+    return any(str(v).strip().lower() in {"1", "true", "yes", "on"} for v in vals)
+
+
+def archive_task(
+    redis_url: str,
+    task_id: str,
+    *,
+    archived: bool = True,
+    preview_manager: PreviewManager | None = None,
+) -> dict[str, Any]:
+    """Archive or unarchive a task in Redis, stopping its preview when archiving."""
+    if not TASK_ID_RE.match(task_id):
+        raise ValueError(f"Invalid task_id: {task_id}")
+    client = _redis_client(redis_url)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if archived:
+        client.sadd(ARCHIVED_TASKS_REDIS_KEY, task_id)
+        client.hset(f"discord:task_meta:{task_id}", mapping={"archived": "1", "archived_at": now_iso})
+        if preview_manager is not None:
+            try:
+                preview_manager.stop_preview(task_id)
+            except Exception:
+                pass
+    else:
+        client.srem(ARCHIVED_TASKS_REDIS_KEY, task_id)
+        client.hdel(f"discord:task_meta:{task_id}", "archived", "archived_at")
+    try:
+        client.publish(
+            "orchestrator:events",
+            json.dumps({"type": "task_archived", "task_id": task_id, "archived": bool(archived)}),
+        )
+    except Exception:
+        pass
+    return {"ok": True, "task_id": task_id, "archived": bool(archived)}
+
+
+def archive_project(
+    redis_url: str,
+    project_name: str,
+    *,
+    archived: bool = True,
+    registry: ProjectRegistry | None = None,
+    preview_manager: PreviewManager | None = None,
+) -> dict[str, Any] | None:
+    """Archive or unarchive a registered project in ProjectRegistry."""
+    reg = _fresh_registry(registry)
+    updated = reg.set_archived(project_name, archived)
+    if updated is None:
+        return None
+    if archived and preview_manager is not None:
+        try:
+            preview_manager.stop_preview(project_name)
+        except Exception:
+            pass
+    try:
+        client = _redis_client(redis_url)
+        client.publish(
+            "orchestrator:events",
+            json.dumps({"type": "project_archived", "project": project_name, "archived": bool(archived)}),
+        )
+    except Exception:
+        pass
+    return {"ok": True, "project": updated.name, "archived": bool(updated.archived)}
 
 
 def _redis_client(redis_url: str) -> sync_redis.Redis:
@@ -283,21 +354,33 @@ def fetch_dashboard_state(
     redis_url: str,
     project_name: str | None = None,
     registry: ProjectRegistry | None = None,
+    include_archived: bool = False,
 ) -> dict[str, Any]:
     """Read projects, tasks, dependencies, eval metadata, and IC-1 events from pooled Redis."""
     reg = _fresh_registry(registry)
-    registered = [
-        {"name": p.name, "channel_id": p.channel_id, "repo_root": p.repo_root, "channel_type": p.channel_type}
-        for p in reg.list_projects()
+    all_projects = [
+        {
+            "name": p.name,
+            "channel_id": p.channel_id,
+            "repo_root": p.repo_root,
+            "channel_type": p.channel_type,
+            "archived": bool(p.archived),
+        }
+        for p in reg.list_projects(include_archived=True)
     ]
+    archived_project_names = {p["name"] for p in all_projects if p["archived"]}
+    archived_projects = [p for p in all_projects if p["archived"]]
+    registered = all_projects if include_archived else [p for p in all_projects if not p["archived"]]
 
     client = _redis_client(redis_url)
     threads = client.hgetall("discord:threads")
     task_projects = client.hgetall("discord:task_projects")
     task_titles = client.hgetall("discord:task_titles")
     task_evals = client.hgetall("discord:task_evals")
+    archived_tasks = set(client.smembers(ARCHIVED_TASKS_REDIS_KEY) or set())
     running_preview_targets, running_preview_tasks, stopped_preview_targets = _collect_preview_status(client)
     tasks: list[dict[str, Any]] = []
+    archived_task_count = 0
     seen_ids = set(threads.keys())
 
     for key in client.scan_iter("discord:outbound:*", count=200):
@@ -355,6 +438,13 @@ def fetch_dashboard_state(
         if project_name and resolved_project != project_name:
             continue
 
+        is_task_archived = tid in archived_tasks
+        is_project_archived = resolved_project in archived_project_names
+        if is_task_archived or (project_name is None and is_project_archived):
+            archived_task_count += 1
+            if not include_archived:
+                continue
+
         events.sort(key=lambda e: e.get("timestamp_utc", ""))
         stage = infer_workflow_status(events)
         meta = client.hgetall(f"discord:task_meta:{tid}") or {}
@@ -407,6 +497,8 @@ def fetch_dashboard_state(
                 "task_id": tid,
                 "title": task_titles.get(tid) or tid,
                 "project": resolved_project,
+                "archived": is_task_archived,
+                "project_archived": is_project_archived,
                 "thread_id": threads.get(tid),
                 "stage": stage,
                 "runner": meta.get("runner") or "agy",
@@ -433,7 +525,15 @@ def fetch_dashboard_state(
                 "events": events[-50:],
             }
         )
-    return {"project": project_name, "projects": registered, "tasks": tasks}
+    return {
+        "project": project_name,
+        "projects": registered,
+        "all_projects": all_projects,
+        "archived_projects": archived_projects,
+        "archived_task_count": archived_task_count,
+        "include_archived": include_archived,
+        "tasks": tasks,
+    }
 
 
 def fetch_task_transcript(redis_url: str, task_id: str, registry: ProjectRegistry | None = None) -> dict[str, Any]:
@@ -494,10 +594,12 @@ def fetch_task_transcript(redis_url: str, task_id: str, registry: ProjectRegistr
     )
     screenshots = _find_task_screenshots(task_id, registry=registry)
     eval_screenshots = _find_eval_screenshots(task_id, registry=registry)
+    is_archived = bool(client.sismember(ARCHIVED_TASKS_REDIS_KEY, task_id))
     return {
         "task_id": task_id,
         "title": title,
         "project": project,
+        "archived": is_archived,
         "stage": stage,
         "meta": meta,
         "eval": eval_obj,
@@ -541,11 +643,16 @@ DASHBOARD_HTML = """<!doctype html>
   @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.45} }
   h1 { font-size:15px; font-weight:600; margin:0; letter-spacing:-0.01em; }
   .nav { display:flex; gap:6px; align-items:center; flex-wrap:wrap; width:100%; max-width:100%; min-width:0; overflow-x:auto; }
-  .pill { background:var(--surface); color:var(--muted); border:1px solid var(--border); padding:4px 10px; border-radius:999px; font-size:12px; font-weight:500; text-decoration:none; display:inline-flex; align-items:center; gap:5px; white-space:nowrap; }
+  .pill { background:var(--surface); color:var(--muted); border:1px solid var(--border); padding:4px 10px; border-radius:999px; font-size:12px; font-weight:500; text-decoration:none; display:inline-flex; align-items:center; gap:5px; white-space:nowrap; cursor:pointer; font-family:inherit; min-height:26px; }
   .pill:hover { color:var(--text); border-color:#3a4e70; }
   .pill.active { background:#1f6feb22; border-color:var(--accent); color:var(--accent); }
+  .pill.archived { border-style:dashed; opacity:.78; color:var(--muted); }
+  .pill.btn-warn:hover { border-color:var(--yellow); color:var(--yellow); }
+  .pill.btn-restore { border-color:#3fb95066; color:var(--green); background:#3fb95018; }
+  .pill.btn-restore:hover { border-color:var(--green); color:#7ee787; }
+  :where(a:any-link, button, input):focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
   .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; max-width:100%; min-width:0; }
-  .search { background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:7px; padding:5px 10px; font-size:12px; width:175px; outline:none; }
+  .search { background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:7px; padding:5px 10px; font-size:12px; width:175px; }
   .search:focus { border-color:var(--accent); }
   .tabs { display:flex; background:var(--surface); border:1px solid var(--border); border-radius:7px; padding:2px; gap:2px; flex-wrap:wrap; max-width:100%; }
   .tab { background:transparent; color:var(--muted); border:none; padding:5px 11px; border-radius:5px; font-size:12px; font-weight:500; cursor:pointer; display:inline-flex; align-items:center; gap:5px; }
@@ -559,7 +666,25 @@ DASHBOARD_HTML = """<!doctype html>
   .task-row { padding:10px 11px; border-radius:8px; border:1px solid transparent; cursor:pointer; margin-bottom:6px; background:var(--card); transition:all .12s; }
   .task-row:hover { background:var(--card-hover); border-color:#344869; }
   .task-row.selected { border-color:var(--accent); background:#17243a; }
-  .row-top { display:flex; align-items:center; gap:7px; font-size:13px; font-weight:600; }
+  .task-row.is-archived { opacity:.76; border-style:dashed; border-color:#2b3b55; }
+  .row-top { display:flex; align-items:center; justify-content:space-between; gap:7px; font-size:13px; font-weight:600; }
+  .row-title { display:flex; align-items:center; gap:7px; min-width:0; flex:1; }
+  .row-title-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .row-action-btn { background:transparent; border:1px solid transparent; color:var(--muted); border-radius:5px; min-width:24px; min-height:24px; padding:2px 6px; font-size:11px; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; opacity:.72; transition:all .12s; }
+  .task-row:hover .row-action-btn, .task-row:focus-within .row-action-btn, .row-action-btn:focus-visible { opacity:1; border-color:var(--border); background:var(--surface); }
+  .row-action-btn:hover { color:var(--yellow); border-color:var(--yellow); }
+  .row-action-btn.restore:hover { color:var(--green); border-color:var(--green); }
+  .archived-banner { background:#d2992218; border-bottom:1px solid #d2992255; padding:8px 20px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; font-size:12.5px; color:#f2cc60; }
+  dialog:modal { overscroll-behavior:contain; background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:12px; padding:18px 20px; width:min(540px, calc(100vw - 32px)); max-height:82vh; overflow-y:auto; box-shadow:0 24px 60px rgba(0,0,0,0.6); }
+  dialog::backdrop { background:rgba(3,6,12,0.72); backdrop-filter:blur(4px); overflow:hidden; overscroll-behavior:contain; }
+  .dlg-hdr { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:12px; padding-bottom:10px; border-bottom:1px solid var(--border); }
+  .dlg-hdr h1 { font-size:15px; font-weight:600; margin:0; }
+  .dlg-list { display:flex; flex-direction:column; gap:8px; margin:10px 0; }
+  .dlg-proj-row { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:9px 11px; border-radius:8px; background:var(--card); border:1px solid var(--border); font-size:12.5px; }
+  .dlg-proj-row.is-archived { border-style:dashed; opacity:.82; }
+  .dlg-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:16px; }
+  .toast-bar { position:fixed; right:18px; bottom:18px; z-index:40; display:none; align-items:center; gap:10px; background:var(--card); color:var(--text); border:1px solid var(--accent); border-radius:9px; padding:9px 13px; font-size:12.5px; box-shadow:0 12px 32px rgba(0,0,0,0.45); max-width:min(420px, calc(100vw - 36px)); }
+  .toast-bar.visible { display:flex; }
   .dot { width:8px; height:8px; border-radius:50%; flex-shrink:0; }
   .row-meta { display:flex; gap:5px; flex-wrap:wrap; margin-top:6px; align-items:center; }
   .tag { font-size:10px; padding:1px 6px; border-radius:4px; background:#1f6feb22; color:var(--accent); font-family:ui-monospace,monospace; }
@@ -628,8 +753,10 @@ DASHBOARD_HTML = """<!doctype html>
       <h1 id="page-title">Orchestrator — Mission Control</h1>
     </div>
     <div class="controls">
-      <input id="search" class="search" type="search" placeholder="Filter tasks..." oninput="render()" />
-      <div id="proj-preview-slot"></div>
+      <input id="search" class="search" type="search" aria-label="Filter tasks" placeholder="Filter tasks..." oninput="render()" />
+      <div id="proj-preview-slot" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"></div>
+      <button type="button" id="manage-projects-btn" class="pill" onclick="openProjectsDialog()">Manage Projects</button>
+      <button type="button" id="toggle-archived-btn" class="pill" aria-pressed="false" onclick="toggleShowArchived()">Show Archived <span id="archived-badge" class="badge-count" style="display:none"></span></button>
       <div class="tabs">
         <button class="tab active" data-view="mission" onclick="setView('mission', this)">Mission Control</button>
         <button class="tab" data-view="dag" onclick="setView('dag', this)">Dependency DAG</button>
@@ -640,16 +767,43 @@ DASHBOARD_HTML = """<!doctype html>
   </div>
   <div class="nav" id="proj-nav"></div>
 </header>
+<div id="archived-project-banner" class="archived-banner" style="display:none"></div>
 <div id="root">Loading...</div>
+<dialog id="projects-dialog" aria-labelledby="projects-dialog-title" closedby="any">
+  <div class="dlg-hdr">
+    <h1 id="projects-dialog-title">Manage &amp; Archive Projects</h1>
+    <form method="dialog" style="margin:0"><button class="pill" value="close" aria-label="Close dialog">Close</button></form>
+  </div>
+  <p style="margin:0 0 10px;font-size:12px;color:var(--muted)">Archived projects are hidden from Mission Control and their running previews are stopped. You can restore any project anytime.</p>
+  <div id="projects-dialog-list" class="dlg-list"></div>
+</dialog>
+<dialog id="archive-confirm-dialog" aria-labelledby="archive-confirm-title">
+  <div class="dlg-hdr">
+    <h1 id="archive-confirm-title">Archive project?</h1>
+  </div>
+  <p id="archive-confirm-desc" style="margin:0;font-size:13px;color:var(--muted);line-height:1.5"></p>
+  <form method="dialog" class="dlg-actions">
+    <button class="pill" value="cancel" autofocus>Cancel</button>
+    <button class="pill btn-warn" value="confirm" id="archive-confirm-submit">Archive</button>
+  </form>
+</dialog>
+<div id="toast-bar" class="toast-bar" role="status" aria-live="polite" aria-atomic="true"></div>
 <script>
 const match = window.location.pathname.match(/^\\/projects\\/([^\\/]+)/);
 const activeProject = match ? decodeURIComponent(match[1]) : null;
 let currentView = 'mission';
 let inspectorTab = 'eval';
 let selectedId = null;
-let latestData = { projects: [], tasks: [] };
+let showArchived = false;
+try {
+  showArchived = new URLSearchParams(window.location.search).get('archived') === '1'
+    || window.sessionStorage.getItem('orch_show_archived') === '1';
+} catch (_) {}
+let latestData = { projects: [], all_projects: [], archived_projects: [], archived_task_count: 0, tasks: [] };
 let latestExplores = [];
 let latestIncidents = [];
+let pendingConfirmAction = null;
+let toastTimer = null;
 
 const STATUS_COLORS = {
   pending:'#8698b3', in_progress:'#d29922', in_testing:'#58a6ff',
@@ -812,18 +966,188 @@ function updateOpsBadge() {
   }
 }
 
+function showToast(msg, undoFn) {
+  const bar = document.getElementById('toast-bar');
+  if (!bar) return;
+  if (toastTimer) clearTimeout(toastTimer);
+  bar.textContent = '';
+  const span = document.createElement('span');
+  span.textContent = msg;
+  bar.appendChild(span);
+  if (typeof undoFn === 'function') {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'pill active';
+    btn.textContent = 'Undo';
+    btn.onclick = async () => {
+      bar.classList.remove('visible');
+      await undoFn();
+    };
+    bar.appendChild(btn);
+  }
+  bar.classList.add('visible');
+  toastTimer = setTimeout(() => bar.classList.remove('visible'), 6000);
+}
+
+function toggleShowArchived() {
+  showArchived = !showArchived;
+  try { window.sessionStorage.setItem('orch_show_archived', showArchived ? '1' : '0'); } catch (_) {}
+  refresh();
+}
+
+async function setTaskArchived(tid, archived, label) {
+  const endpoint = `/api/tasks/${encodeURIComponent(tid)}/${archived ? 'archive' : 'unarchive'}`;
+  const resp = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ archived: !!archived }),
+  });
+  if (!resp.ok) {
+    showToast(`Failed to ${archived ? 'archive' : 'restore'} task.`);
+    return;
+  }
+  await refresh();
+  const display = label || tid;
+  showToast(
+    archived ? `Archived task "${display}".` : `Restored task "${display}".`,
+    () => setTaskArchived(tid, !archived, display),
+  );
+}
+
+async function setProjectArchived(projName, archived) {
+  const endpoint = `/api/projects/${encodeURIComponent(projName)}/${archived ? 'archive' : 'unarchive'}`;
+  const resp = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ archived: !!archived }),
+  });
+  if (!resp.ok) {
+    showToast(`Failed to ${archived ? 'archive' : 'restore'} project "${projName}".`);
+    return;
+  }
+  await refresh();
+  const dlg = document.getElementById('projects-dialog');
+  if (dlg && dlg.open) renderProjectsDialogList();
+  showToast(
+    archived ? `Archived project "${projName}".` : `Restored project "${projName}".`,
+    () => setProjectArchived(projName, !archived),
+  );
+}
+
+function confirmArchiveProject(projName) {
+  const dlg = document.getElementById('archive-confirm-dialog');
+  if (!dlg || typeof dlg.showModal !== 'function') {
+    setProjectArchived(projName, true);
+    return;
+  }
+  document.getElementById('archive-confirm-title').textContent = `Archive project "${projName}"?`;
+  document.getElementById('archive-confirm-desc').textContent =
+    `Hides "${projName}" and its tasks from default views and stops any running preview for this project. Nothing is deleted and you can restore it anytime from Manage Projects or Show Archived.`;
+  document.getElementById('archive-confirm-submit').textContent = 'Archive Project';
+  pendingConfirmAction = () => setProjectArchived(projName, true);
+  dlg.returnValue = '';
+  dlg.showModal();
+}
+
+function handleTaskArchiveClick(ev, btn) {
+  if (ev) ev.stopPropagation();
+  const tid = btn.getAttribute('data-task-id') || '';
+  const nextArchived = btn.getAttribute('data-next-archived') === '1';
+  const label = btn.getAttribute('data-task-label') || tid;
+  if (tid) setTaskArchived(tid, nextArchived, label);
+}
+
+function handleProjectArchiveClick(btn) {
+  const projName = btn.getAttribute('data-project-name') || '';
+  const nextArchived = btn.getAttribute('data-next-archived') === '1';
+  const needsConfirm = btn.getAttribute('data-confirm') === '1';
+  if (!projName) return;
+  if (nextArchived && needsConfirm) {
+    confirmArchiveProject(projName);
+  } else {
+    setProjectArchived(projName, nextArchived);
+  }
+}
+
+function renderProjectsDialogList() {
+  const listEl = document.getElementById('projects-dialog-list');
+  if (!listEl) return;
+  const allProjs = latestData.all_projects || latestData.projects || [];
+  if (!allProjs.length) {
+    listEl.innerHTML = '<p style="color:var(--muted);font-size:12px">No registered projects found.</p>';
+    return;
+  }
+  listEl.innerHTML = allProjs.map(p => {
+    const isArch = !!p.archived;
+    return `<div class="dlg-proj-row ${isArch ? 'is-archived' : ''}">
+      <div style="min-width:0">
+        <a href="/projects/${encodeURIComponent(p.name)}" style="color:var(--text);font-weight:600;text-decoration:none">${esc(p.name)}</a>
+        <span class="tag ${isArch ? 'tag-muted' : 'tag-ship'}" style="margin-left:6px">${isArch ? 'Archived' : 'Active'}</span>
+      </div>
+      <button type="button" class="pill ${isArch ? 'btn-restore' : 'btn-warn'}" data-project-name="${esc(p.name)}" data-next-archived="${isArch ? '0' : '1'}" aria-label="${isArch ? 'Restore' : 'Archive'} project ${esc(p.name)}" onclick="handleProjectArchiveClick(this)">${isArch ? 'Restore' : 'Archive'}</button>
+    </div>`;
+  }).join('');
+}
+
+function openProjectsDialog() {
+  const dlg = document.getElementById('projects-dialog');
+  if (!dlg) return;
+  renderProjectsDialogList();
+  if (typeof dlg.showModal === 'function') dlg.showModal();
+}
+
 function renderNav() {
   document.getElementById('page-title').textContent = activeProject ? `${activeProject} — Mission Control` : 'Orchestrator — Mission Control';
   const nav = document.getElementById('proj-nav');
   const projs = latestData.projects || [];
+  const allProjs = latestData.all_projects || projs;
+  const activeProjObj = activeProject ? allProjs.find(p => p.name === activeProject) : null;
+  const activeProjArchived = !!(activeProjObj && activeProjObj.archived);
+
   let html = `<a class="pill ${!activeProject ? 'active' : ''}" href="/">All Projects</a>`;
-  html += projs.map(p => `<a class="pill ${activeProject === p.name ? 'active' : ''}" href="/projects/${encodeURIComponent(p.name)}">${esc(p.name)}</a>`).join('');
+  html += projs.map(p => {
+    const cls = ['pill', activeProject === p.name ? 'active' : '', p.archived ? 'archived' : ''].filter(Boolean).join(' ');
+    return `<a class="${cls}" href="/projects/${encodeURIComponent(p.name)}">${esc(p.name)}${p.archived ? ' <span class="tag tag-muted">archived</span>' : ''}</a>`;
+  }).join('');
   nav.innerHTML = html;
+
   const previewSlot = document.getElementById('proj-preview-slot');
   if (previewSlot) {
-    previewSlot.innerHTML = activeProject
-      ? `<a class="pill active" href="/preview/${encodeURIComponent(activeProject)}/" target="_blank" rel="noopener">Live Preview ↗</a>`
-      : '';
+    if (activeProject) {
+      const archBtn = activeProjArchived
+        ? `<button type="button" class="pill btn-restore" data-project-name="${esc(activeProject)}" data-next-archived="0" aria-label="Restore project ${esc(activeProject)}" onclick="handleProjectArchiveClick(this)">Restore Project</button>`
+        : `<button type="button" class="pill btn-warn" data-project-name="${esc(activeProject)}" data-next-archived="1" data-confirm="1" aria-label="Archive project ${esc(activeProject)}" onclick="handleProjectArchiveClick(this)">Archive Project</button>`;
+      previewSlot.innerHTML = `<a class="pill active" href="/preview/${encodeURIComponent(activeProject)}/" target="_blank" rel="noopener">Live Preview ↗</a>${archBtn}`;
+    } else {
+      previewSlot.innerHTML = '';
+    }
+  }
+
+  const banner = document.getElementById('archived-project-banner');
+  if (banner) {
+    if (activeProject && activeProjArchived) {
+      banner.style.display = 'flex';
+      banner.innerHTML = `<span>📦 Project <strong>${esc(activeProject)}</strong> is archived and hidden from default Mission Control views.</span><button type="button" class="pill btn-restore" data-project-name="${esc(activeProject)}" data-next-archived="0" onclick="handleProjectArchiveClick(this)">Restore Project</button>`;
+    } else {
+      banner.style.display = 'none';
+      banner.innerHTML = '';
+    }
+  }
+
+  const toggleBtn = document.getElementById('toggle-archived-btn');
+  const archBadge = document.getElementById('archived-badge');
+  const totalArchived = Number(latestData.archived_task_count || 0) + ((latestData.archived_projects || []).length);
+  if (toggleBtn) {
+    toggleBtn.setAttribute('aria-pressed', showArchived ? 'true' : 'false');
+    toggleBtn.classList.toggle('active', showArchived);
+  }
+  if (archBadge) {
+    if (totalArchived > 0) {
+      archBadge.textContent = String(totalArchived);
+      archBadge.style.display = 'inline-block';
+    } else {
+      archBadge.style.display = 'none';
+    }
   }
   updateOpsBadge();
 }
@@ -1170,6 +1494,8 @@ function renderInspector(task) {
     ? `<a class="pill active" href="${previewHref}" target="_blank" rel="noopener">Live Preview ↗</a>`
     : '';
   const fullLink = `<a class="pill" href="/tasks/${encodeURIComponent(task.task_id)}">Full Page Transcript ↗</a>`;
+  const isArch = !!task.archived;
+  const archiveBtn = `<button type="button" class="pill ${isArch ? 'btn-restore' : 'btn-warn'}" data-task-id="${esc(task.task_id)}" data-next-archived="${isArch ? '0' : '1'}" data-task-label="${esc(task.title || task.task_id)}" aria-label="${isArch ? 'Restore' : 'Archive'} task ${esc(task.title || task.task_id)}" onclick="handleTaskArchiveClick(event, this)">${isArch ? 'Restore Task' : 'Archive Task'}</button>`;
 
   let body = '';
   if (inspectorTab === 'eval') {
@@ -1186,6 +1512,7 @@ function renderInspector(task) {
   const healBadge = (task.repair_history && task.repair_history.length)
     ? `<span class="tag tag-warn">🩹 ${task.repair_history.length}</span>`
     : '';
+  const archTag = isArch ? '<span class="tag tag-muted">Archived</span>' : '';
 
   return `
     <div class="panel">
@@ -1196,9 +1523,9 @@ function renderInspector(task) {
           <span class="tag" style="margin-left:6px">${esc(task.task_id)}</span>
           <span class="tag tag-proj">${esc(task.project)}</span>
           <span class="tag">${esc(task.runner || 'agy')}</span>
-          ${uxBadge}${healBadge}
+          ${archTag}${uxBadge}${healBadge}
         </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${prChip}${previewChip}${fullLink}</div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${prChip}${previewChip}${fullLink}${archiveBtn}</div>
       </div>
       <div class="inspector-tabs">
         <button class="itab ${inspectorTab==='eval'?'active':''}" onclick="setInspector('eval')">Eval &amp; Ship/Kill Gate</button>
@@ -1303,10 +1630,13 @@ function render() {
   }
   const root = document.getElementById('root');
   if (currentView === 'mission') {
+    const activeTasks = tasks.filter(t => !t.archived);
+    const archivedTasks = tasks.filter(t => !!t.archived);
     const groups = [
-      { label: 'Needs Decision', list: tasks.filter(t => ['in_review','waiting_for_input','blocked'].includes(t.stage)) },
-      { label: 'Active', list: tasks.filter(t => ['pending','in_progress','in_testing','re_integrating'].includes(t.stage)) },
-      { label: 'Shipped / Killed', list: tasks.filter(t => ['done','killed'].includes(t.stage)) },
+      { label: 'Needs Decision', list: activeTasks.filter(t => ['in_review','waiting_for_input','blocked'].includes(t.stage)) },
+      { label: 'Active', list: activeTasks.filter(t => ['pending','in_progress','in_testing','re_integrating'].includes(t.stage)) },
+      { label: 'Shipped / Killed', list: activeTasks.filter(t => ['done','killed'].includes(t.stage)) },
+      { label: 'Archived', list: archivedTasks },
     ];
     const rail = groups.map(g => {
       if (!g.list.length) return '';
@@ -1316,9 +1646,15 @@ function render() {
         const ev = brief.decision ? `<span class="tag ${brief.decision.includes('KILL')?'tag-kill':'tag-ship'}">${esc(brief.decision)}</span>` : '';
         const uxPill = t.ux_audit ? `<span class="tag ${t.ux_audit.passed?'tag-ship':'tag-kill'}">UX ${esc(t.ux_audit.overall_score ?? '')}</span>` : '';
         const healPill = (t.repair_history && t.repair_history.length) ? `<span class="tag tag-warn">🩹${t.repair_history.length}</span>` : '';
-        return `<div class="task-row ${t.task_id===selectedId?'selected':''}" onclick="selectTask('${esc(t.task_id)}')">
-          <div class="row-top"><span class="dot" style="background:${col}"></span><span>${esc(t.title || t.task_id)}</span></div>
-          <div class="row-meta"><span class="tag">${esc(t.runner||'agy')}</span><span class="tag tag-proj">${esc(t.project)}</span>${ev}${uxPill}${healPill}</div>
+        const isArch = !!t.archived;
+        const archTag = isArch ? '<span class="tag tag-muted">archived</span>' : '';
+        const rowTitle = t.title || t.task_id;
+        return `<div class="task-row ${t.task_id===selectedId?'selected':''} ${isArch?'is-archived':''}" onclick="selectTask('${esc(t.task_id)}')">
+          <div class="row-top">
+            <span class="row-title"><span class="dot" style="background:${col}"></span><span class="row-title-text">${esc(rowTitle)}</span></span>
+            <button type="button" class="row-action-btn ${isArch?'restore':''}" data-task-id="${esc(t.task_id)}" data-next-archived="${isArch?'0':'1'}" data-task-label="${esc(rowTitle)}" title="${isArch?'Restore task':'Archive task'}" aria-label="${isArch?'Restore':'Archive'} task ${esc(rowTitle)}" onclick="handleTaskArchiveClick(event, this)">${isArch?'↩':'Archive'}</button>
+          </div>
+          <div class="row-meta"><span class="tag">${esc(t.runner||'agy')}</span><span class="tag tag-proj">${esc(t.project)}</span>${archTag}${ev}${uxPill}${healPill}</div>
         </div>`;
       }).join('');
       return `<div class="group-hdr">${g.label} (${g.list.length})</div>${rows}`;
@@ -1345,7 +1681,8 @@ function render() {
 
 async function refresh() {
   try {
-    const api = activeProject ? `/api/projects/${encodeURIComponent(activeProject)}/tasks` : '/api/tasks';
+    const qs = showArchived ? '?include_archived=1' : '';
+    const api = (activeProject ? `/api/projects/${encodeURIComponent(activeProject)}/tasks` : '/api/tasks') + qs;
     const [tasksResp, exploresResp, opsResp] = await Promise.all([
       fetch(api),
       fetch('/api/explores').catch(() => null),
@@ -1362,6 +1699,28 @@ async function refresh() {
     }
     render();
   } catch (e) { console.error(e); }
+}
+
+const confirmDlg = document.getElementById('archive-confirm-dialog');
+if (confirmDlg) {
+  confirmDlg.addEventListener('close', () => {
+    const choice = confirmDlg.returnValue;
+    confirmDlg.returnValue = '';
+    const act = pendingConfirmAction;
+    pendingConfirmAction = null;
+    if (choice === 'confirm' && typeof act === 'function') act();
+  });
+}
+if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
+  const outside = (e, dlg) => {
+    const r = dlg.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  for (const dlg of document.querySelectorAll('dialog[closedby="any"]')) {
+    let pressedOutside = false;
+    dlg.addEventListener('pointerdown', (e) => { pressedOutside = outside(e, dlg); });
+    dlg.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e, dlg)) dlg.close(); });
+  }
 }
 refresh();
 if (window.EventSource) {
@@ -1419,6 +1778,7 @@ TASK_TRANSCRIPT_HTML = """<!doctype html>
     <button class="btn filter-btn active" onclick="setFilter('all', this)">All Steps</button>
     <button class="btn filter-btn" onclick="setFilter('response', this)">Responses</button>
     <button class="btn filter-btn" onclick="setFilter('tool', this)">Tools</button>
+    <button type="button" id="archive-task-btn" class="btn" onclick="toggleTranscriptArchive()">Archive Task</button>
     <a id="preview-link" class="btn preview-btn" href="#" target="_blank" rel="noopener" style="display:none">Live Preview ↗</a>
     <a id="back-link" href="/" style="margin-left:8px">← Mission Control</a>
   </div>
@@ -1464,13 +1824,27 @@ function setFilter(f, btn) {
   btn.classList.add('active');
   if (latest) renderTranscript(latest);
 }
+async function toggleTranscriptArchive() {
+  const nextArchived = !(latest && latest.archived);
+  const endpoint = `/api/tasks/${encodeURIComponent(tid)}/${nextArchived ? 'archive' : 'unarchive'}`;
+  const resp = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ archived: nextArchived }),
+  });
+  if (resp.ok) await load();
+}
 function renderTranscript(data) {
   document.getElementById('title').textContent = data.title || data.task_id;
   const meta = data.meta || {};
   const ev = data.decision_brief || data.eval || {};
-  document.getElementById('subtitle').textContent = `${data.task_id} • ${data.project} • ${data.stage} • ${(data.steps||[]).length} steps`;
+  document.getElementById('subtitle').textContent = `${data.task_id} • ${data.project} • ${data.stage}${data.archived ? ' • archived' : ''} • ${(data.steps||[]).length} steps`;
   document.getElementById('back-link').href = `/projects/${encodeURIComponent(data.project)}`;
   previewLinkEl.style.display = data.has_preview ? 'inline-flex' : 'none';
+  const archBtn = document.getElementById('archive-task-btn');
+  if (archBtn) {
+    archBtn.textContent = data.archived ? 'Restore Task' : 'Archive Task';
+  }
   const prLink = meta.pr_url ? `<a href="${esc(meta.pr_url)}" target="_blank" rel="noopener">Review PR ↗</a>` : '';
   const shots = (data.screenshots || []).map(fn => `<img src="/api/artifacts/${encodeURIComponent(data.task_id)}/${encodeURIComponent(fn)}" alt="${esc(fn)}" />`).join('');
 
@@ -1760,6 +2134,85 @@ def make_handler(
                 )
                 return
 
+            if method == "POST" and path.startswith("/api/tasks/") and (path.endswith("/archive") or path.endswith("/unarchive")):
+                is_unarchive = path.endswith("/unarchive")
+                suffix = "/unarchive" if is_unarchive else "/archive"
+                tid = unquote(path[len("/api/tasks/") : -len(suffix)].strip("/"))
+                if not TASK_ID_RE.match(tid):
+                    self._send_json({"ok": False, "error": "Invalid task_id"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                archived_flag = not is_unarchive
+                content_len, err_status, err_msg = _parse_content_length(self.headers.get("Content-Length"))
+                if err_status is not None or content_len is None:
+                    self.close_connection = True
+                    self._send_json(
+                        {"ok": False, "error": err_msg or "Invalid Content-Length"},
+                        status=err_status or HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                if content_len > 0:
+                    raw_body = self.rfile.read(content_len)
+                    try:
+                        body = json.loads(raw_body.decode("utf-8") or "{}")
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        self._send_json({"ok": False, "error": "Invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    if not isinstance(body, dict):
+                        self._send_json({"ok": False, "error": "JSON object expected"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    if "archived" in body:
+                        if not isinstance(body["archived"], bool):
+                            self._send_json({"ok": False, "error": "'archived' must be a boolean"}, status=HTTPStatus.BAD_REQUEST)
+                            return
+                        archived_flag = body["archived"]
+                result = archive_task(redis_url, tid, archived=archived_flag, preview_manager=mgr)
+                self._send_json(result)
+                return
+
+            if method == "POST" and path.startswith("/api/projects/") and (path.endswith("/archive") or path.endswith("/unarchive")):
+                is_unarchive = path.endswith("/unarchive")
+                suffix = "/unarchive" if is_unarchive else "/archive"
+                proj_name = unquote(path[len("/api/projects/") : -len(suffix)].strip("/"))
+                if not proj_name or not _is_safe_preview_target(proj_name):
+                    self._send_json({"ok": False, "error": "Invalid project name"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                archived_flag = not is_unarchive
+                content_len, err_status, err_msg = _parse_content_length(self.headers.get("Content-Length"))
+                if err_status is not None or content_len is None:
+                    self.close_connection = True
+                    self._send_json(
+                        {"ok": False, "error": err_msg or "Invalid Content-Length"},
+                        status=err_status or HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                if content_len > 0:
+                    raw_body = self.rfile.read(content_len)
+                    try:
+                        body = json.loads(raw_body.decode("utf-8") or "{}")
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        self._send_json({"ok": False, "error": "Invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    if not isinstance(body, dict):
+                        self._send_json({"ok": False, "error": "JSON object expected"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    if "archived" in body:
+                        if not isinstance(body["archived"], bool):
+                            self._send_json({"ok": False, "error": "'archived' must be a boolean"}, status=HTTPStatus.BAD_REQUEST)
+                            return
+                        archived_flag = body["archived"]
+                result = archive_project(
+                    redis_url,
+                    proj_name,
+                    archived=archived_flag,
+                    registry=reg,
+                    preview_manager=mgr,
+                )
+                if result is None:
+                    self._send_json({"ok": False, "error": f"Unknown project: {proj_name}"}, status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json(result)
+                return
+
             if method == "POST" and path.startswith("/api/previews/") and path.endswith("/start"):
                 target_id = unquote(path[len("/api/previews/") : -len("/start")].strip("/"))
                 if not _is_safe_preview_target(target_id):
@@ -1865,7 +2318,8 @@ def make_handler(
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
             if path == "/api/tasks":
-                self._send_json(fetch_dashboard_state(redis_url, registry=reg))
+                inc_arch = _parse_include_archived(raw_query)
+                self._send_json(fetch_dashboard_state(redis_url, registry=reg, include_archived=inc_arch))
                 return
             if path.startswith("/api/tasks/") and path.endswith("/transcript"):
                 tid = unquote(path[len("/api/tasks/") : -len("/transcript")].strip("/"))
@@ -1873,7 +2327,10 @@ def make_handler(
                 return
             if path.startswith("/api/projects/") and path.endswith("/tasks"):
                 proj = unquote(path[len("/api/projects/") : -len("/tasks")].strip("/"))
-                self._send_json(fetch_dashboard_state(redis_url, project_name=proj, registry=reg))
+                inc_arch = _parse_include_archived(raw_query)
+                self._send_json(
+                    fetch_dashboard_state(redis_url, project_name=proj, registry=reg, include_archived=inc_arch)
+                )
                 return
 
             html_page = TASK_TRANSCRIPT_HTML if path.startswith("/tasks/") else DASHBOARD_HTML

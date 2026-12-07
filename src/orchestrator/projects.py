@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 
@@ -16,6 +16,7 @@ class ProjectConfig:
     default_branch: str = "main"
     container_image: str = "python:3.13-slim"
     feedback_mode: bool = False
+    archived: bool = False
 
     @property
     def repo_path(self) -> Path:
@@ -58,5 +59,19 @@ class ProjectRegistry:
                 return proj
         return None
 
-    def list_projects(self) -> list[ProjectConfig]:
-        return list(self._by_channel.values())
+    def list_projects(self, *, include_archived: bool = True) -> list[ProjectConfig]:
+        projects = list(self._by_channel.values())
+        if include_archived:
+            return projects
+        return [p for p in projects if not p.archived]
+
+    def set_archived(self, name: str, archived: bool) -> ProjectConfig | None:
+        if self.path.is_file():
+            self.load()
+        for ch_id, proj in list(self._by_channel.items()):
+            if proj.name == name:
+                updated = replace(proj, archived=bool(archived))
+                self._by_channel[ch_id] = updated
+                self.save()
+                return updated
+        return None
