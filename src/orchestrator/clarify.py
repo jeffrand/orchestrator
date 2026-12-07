@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
 from orchestrator.mention_router import _parse_json_object, build_agy_command, resolve_agy_bin
+
+logger = logging.getLogger(__name__)
 
 _SCAFFOLD_ENTRIES: frozenset[str] = frozenset(
     {
@@ -352,6 +355,7 @@ def _heuristic_clarifying_questions(goal: str, *, project: str = "") -> dict[str
         "goal_summary": summary,
         "questions": questions,
         "mode": "heuristic",
+        "fallback_reason": "",
     }
 
 
@@ -429,6 +433,7 @@ def _validate_clarify_plan(data: dict[str, Any], goal: str, *, project: str = ""
         "goal_summary": summary,
         "questions": normalized,
         "mode": "llm",
+        "fallback_reason": "",
     }
 
 
@@ -440,9 +445,13 @@ def generate_clarifying_questions(
     use_llm: bool = True,
 ) -> dict[str, Any]:
     """Generate 2-4 high-leverage clarifying questions with concrete defaults (LLM + heuristic fallback)."""
+    fallback_reason = ""
     if use_llm:
         agy_bin = resolve_agy_bin()
-        if agy_bin:
+        if not agy_bin:
+            fallback_reason = "agy binary not found"
+            logger.warning("generate_clarifying_questions falling back to heuristic: %s", fallback_reason)
+        else:
             prompt = _build_clarify_llm_prompt(goal, project=project)
             cmd = build_agy_command(
                 agy_bin,
@@ -460,16 +469,37 @@ def generate_clarifying_questions(
                     timeout=timeout_sec,
                     check=False,
                 )
-                if proc.returncode == 0 and proc.stdout:
+                if proc.returncode != 0:
+                    stderr_snip = (proc.stderr or "").strip()[:200]
+                    fallback_reason = f"LLM exited with code {proc.returncode}" + (
+                        f": {stderr_snip}" if stderr_snip else ""
+                    )
+                    logger.warning("generate_clarifying_questions falling back to heuristic: %s", fallback_reason)
+                elif not proc.stdout:
+                    fallback_reason = "LLM returned empty stdout"
+                    logger.warning("generate_clarifying_questions falling back to heuristic: %s", fallback_reason)
+                else:
                     parsed = _extract_clarify_llm_payload(proc.stdout)
-                    if parsed:
+                    if not parsed:
+                        fallback_reason = "LLM output failed JSON extraction"
+                        logger.warning("generate_clarifying_questions falling back to heuristic: %s", fallback_reason)
+                    else:
                         validated = _validate_clarify_plan(parsed, goal, project=project)
                         if validated is not None:
+                            validated["fallback_reason"] = ""
                             return validated
-            except (subprocess.TimeoutExpired, OSError, ValueError):
-                pass
+                        fallback_reason = "LLM output failed schema validation"
+                        logger.warning("generate_clarifying_questions falling back to heuristic: %s", fallback_reason)
+            except subprocess.TimeoutExpired:
+                fallback_reason = f"LLM timed out after {timeout_sec}s"
+                logger.warning("generate_clarifying_questions falling back to heuristic: %s", fallback_reason)
+            except (OSError, ValueError) as exc:
+                fallback_reason = f"LLM invocation error: {exc}"
+                logger.warning("generate_clarifying_questions falling back to heuristic: %s", fallback_reason)
 
-    return _heuristic_clarifying_questions(goal, project=project)
+    res = _heuristic_clarifying_questions(goal, project=project)
+    res["fallback_reason"] = fallback_reason
+    return res
 
 
 def format_clarify_card_text(plan: dict[str, Any]) -> str:
@@ -500,10 +530,69 @@ def format_clarify_card_text(plan: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _is_defaults_answer(user_answers: str | None) -> bool:
+    cleaned = (user_answers or "").strip()
+    return not cleaned or cleaned.lower() in {"__use_defaults__", "build with defaults"}
+
+
+def format_resolved_clarification_summary(
+    plan: dict[str, Any],
+    user_answers: str | None = None,
+) -> str:
+    """Format all clarified questions and resolved defaults/overrides for downstream plan stages.
+
+    Never emits a bare "Build with Defaults" placeholder; instead expands every
+    question and its agreed default (plus any user overrides) so Stages 2..N
+    inherit full architectural context.
+    """
+    goal_summary = re.sub(r"\s+", " ", str(plan.get("goal_summary") or "").strip())
+    questions = plan.get("questions") or []
+    cleaned_answers = (user_answers or "").strip()
+    use_defaults = _is_defaults_answer(cleaned_answers)
+
+    lines: list[str] = []
+    if goal_summary:
+        lines.append(f"**Goal:** {goal_summary}")
+
+    q_lines: list[str] = []
+    for idx, q in enumerate(questions, start=1):
+        if not isinstance(q, dict):
+            continue
+        qid = q.get("id") or idx
+        topic = str(q.get("topic") or f"Decision {idx}").strip()
+        question = str(q.get("question") or "").strip()
+        default = str(q.get("default") or "").strip()
+        if use_defaults:
+            q_lines.append(f"{qid}. **{topic}** ({question})\n   - Decision: {default}")
+        else:
+            q_lines.append(f"{qid}. **{topic}** ({question})\n   - Baseline default: {default}")
+
+    if q_lines:
+        if lines:
+            lines.append("")
+        header = (
+            "**Agreed Decisions (stated defaults adopted):**"
+            if use_defaults
+            else "**Clarifying Questions & Baseline Defaults:**"
+        )
+        lines.append(header)
+        lines.extend(q_lines)
+
+    if not use_defaults:
+        if lines:
+            lines.append("")
+        lines.append("**User Answers & Overrides (apply where specified; baseline defaults apply to unanswered items):**")
+        lines.append(cleaned_answers)
+
+    return "\n".join(lines).strip()
+
+
 def merge_clarification_into_prompt(
     original_prompt: str,
     plan: dict[str, Any],
     user_answers: str | None = None,
+    *,
+    multi_stage: bool = False,
 ) -> str:
     """Combine the original prompt, stated defaults, and user answers into a build-ready prompt."""
     base_prompt = (original_prompt or "").strip()
@@ -520,7 +609,7 @@ def merge_clarification_into_prompt(
         qa_lines.append(f"{qid}. {topic}: {question}\n   Default: {default}")
 
     cleaned_answers = (user_answers or "").strip()
-    use_defaults = not cleaned_answers or cleaned_answers == "__USE_DEFAULTS__"
+    use_defaults = _is_defaults_answer(cleaned_answers)
 
     sections: list[str] = [
         "## Original Request",
@@ -554,11 +643,23 @@ def merge_clarification_into_prompt(
             ]
         )
 
+    if multi_stage:
+        directive = (
+            "Before writing application code, create `SPEC.md` at the repository root capturing the agreed V1 "
+            "goals, scope, architecture, and decisions above. Focus ONLY on your assigned stage's scope and "
+            "verification criteria — leave subsequent stages for follow-up tasks."
+        )
+    else:
+        directive = (
+            "Before writing application code, create `SPEC.md` at the repository root capturing the agreed V1 "
+            "goals, scope, architecture, and decisions above, then implement and test the full V1 end-to-end."
+        )
+
     sections.extend(
         [
             "",
             "## Implementation Directive",
-            "Before writing application code, create `SPEC.md` at the repository root capturing the agreed V1 goals, scope, architecture, and decisions above, then implement and test the full V1 end-to-end.",
+            directive,
         ]
     )
     return "\n".join(sections).strip()

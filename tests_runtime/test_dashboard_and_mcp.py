@@ -1564,10 +1564,18 @@ async def test_living_plans_api_state_surfacing_and_ui(redis_url: str, tmp_path:
             assert t2_dash["stage"] == "abandoned"
             assert t2_dash["abandoned_reason"] == "Voting deprioritized for v1"
 
-            # POST /api/plans/<id>/tasks/<tid>/run -> publishes command="plan_run_task" on discord:inbound:{tid}
-            r_run = client.post(f"/api/plans/{plan_id}/tasks/{t3_id}/run")
+            # POST /api/plans/<id>/tasks/<tid>/run -> blocked with 409 while upstream t1 is still in_progress
+            r_run_blocked = client.post(f"/api/plans/{plan_id}/tasks/{t3_id}/run")
+            assert r_run_blocked.status_code == 409
+            blk_data = r_run_blocked.json()
+            assert blk_data["ok"] is False
+            assert any(d["task_id"] == t1_id for d in blk_data["unmet_dependencies"])
+
+            # POST /api/plans/<id>/tasks/<tid>/run with force=True -> publishes command="plan_run_task" with force=True
+            r_run = client.post(f"/api/plans/{plan_id}/tasks/{t3_id}/run", json={"force": True})
             assert r_run.status_code == 200
             assert r_run.json()["command"] == "plan_run_task"
+            assert r_run.json()["force"] is True
             inbound_t3 = r.xrange(f"discord:inbound:{t3_id}", "-", "+")
             assert len(inbound_t3) == 1
             env_t3 = json.loads(inbound_t3[0][1]["envelope"])
@@ -1576,6 +1584,7 @@ async def test_living_plans_api_state_surfacing_and_ui(redis_url: str, tmp_path:
             assert env_t3["payload"]["plan_id"] == plan_id
             assert env_t3["payload"]["target_task_id"] == t3_id
             assert env_t3["payload"]["project"] == "roadmap-app"
+            assert env_t3["payload"]["force"] is True
 
             # Mark t1 done so t3 is ready, then POST /api/plans/<id>/advance
             pm.sync_task_stage(t1_id, "done")
@@ -1727,6 +1736,315 @@ if (!doneInsp.includes("Initiative:") || !doneInsp.includes("View Plan")) {
         )
         res = subprocess.run(["node", "-e", probe], capture_output=True, text=True)
         assert res.returncode == 0, f"Node Living Plans UI check failed: {res.stderr}"
+
+
+def test_dashboard_plans_hardening_security_validation_and_ui_polish(redis_url: str, tmp_path: Path) -> None:
+    """Verify 409 unmet-deps/skipped-mutations, 403 CSRF Origin/Sec-Fetch-Site, 400 validation/bounds, and UI polish."""
+    import re
+    import shutil
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    import httpx
+    import redis as sync_redis
+
+    from orchestrator.planner import PlanManager
+    from orchestrator.projects import ProjectConfig, ProjectRegistry
+    from orchestrator.web_dashboard import (
+        DASHBOARD_HTML,
+        TASK_TRANSCRIPT_HTML,
+        _REPLAN_SEMAPHORE,
+        make_handler,
+    )
+
+    assert _REPLAN_SEMAPHORE is not None
+
+    r = sync_redis.from_url(redis_url, decode_responses=True)
+    r.flushdb()
+
+    repo = tmp_path / "hardened-app"
+    repo.mkdir()
+    reg = ProjectRegistry(tmp_path / "projects.json")
+    reg.register(ProjectConfig(name="hardened-app", channel_id="3001", repo_root=str(repo)))
+
+    pm = PlanManager(redis_url)
+    plan = pm.create_plan(
+        goal="Build hardened billing portal",
+        project="hardened-app",
+        repo_root=str(repo),
+        tasks=[
+            {"key": "s1", "title": "Auth & Schema", "prompt": "Build auth and schema"},
+            {"key": "s2", "title": "Invoices UI", "prompt": "Build invoices view", "depends_on": ["s1"]},
+            {"key": "s3", "title": "Export CSV", "prompt": "Build CSV export", "depends_on": ["s2"]},
+        ],
+    )
+    plan_id = plan["plan_id"]
+    t1_id, t2_id, t3_id = [t["task_id"] for t in plan["tasks"]]
+    pm.sync_task_stage(t1_id, "in_progress")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(redis_url, registry=reg))
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            # 1. CSRF Origin / Sec-Fetch-Site protection on mutating /api/* routes
+            r_evil_origin = client.post(
+                f"/api/plans/{plan_id}/auto-advance",
+                json={"auto_advance": False},
+                headers={"Origin": "https://evil.example.com"},
+            )
+            assert r_evil_origin.status_code == 403
+            assert r_evil_origin.json()["ok"] is False
+
+            r_null_origin = client.post(
+                f"/api/plans/{plan_id}/auto-advance",
+                json={"auto_advance": False},
+                headers={"Origin": "null"},
+            )
+            assert r_null_origin.status_code == 403
+
+            r_cross_site = client.patch(
+                f"/api/plans/{plan_id}/tasks/{t2_id}",
+                json={"title": "Hijacked"},
+                headers={"Sec-Fetch-Site": "cross-site"},
+            )
+            assert r_cross_site.status_code == 403
+
+            # Same-origin & localhost origins succeed
+            r_same_origin = client.post(
+                f"/api/plans/{plan_id}/auto-advance",
+                json={"auto_advance": False},
+                headers={"Origin": base, "Sec-Fetch-Site": "same-origin"},
+            )
+            assert r_same_origin.status_code == 200
+            r_localhost_origin = client.post(
+                f"/api/plans/{plan_id}/auto-advance",
+                json={"auto_advance": True},
+                headers={"Origin": f"http://localhost:{port}", "Sec-Fetch-Site": "same-site"},
+            )
+            assert r_localhost_origin.status_code == 200
+
+            # 2. Strict type & length validation (400 on non-strings and oversized fields)
+            assert client.post(
+                f"/api/plans/{plan_id}/tasks",
+                json={"title": {"nested": "bad"}, "prompt": "valid"},
+            ).status_code == 400
+            assert client.post(
+                f"/api/plans/{plan_id}/tasks",
+                json={"title": "valid", "prompt": ["not", "a", "str"]},
+            ).status_code == 400
+            assert client.post(
+                f"/api/plans/{plan_id}/tasks",
+                json={"title": "x" * 161, "prompt": "valid"},
+            ).status_code == 400
+            assert client.post(
+                f"/api/plans/{plan_id}/tasks",
+                json={"title": "valid", "prompt": "p" * 8001},
+            ).status_code == 400
+            assert client.post(
+                f"/api/plans/{plan_id}/tasks",
+                json={"title": "valid", "prompt": "valid", "rationale": "r" * 2001},
+            ).status_code == 400
+            assert client.post(
+                f"/api/plans/{plan_id}/tasks",
+                json={"title": "valid", "prompt": "valid", "rationale": 12345},
+            ).status_code == 400
+            assert client.post(
+                f"/api/plans/{plan_id}/tasks",
+                json={"title": "valid", "prompt": "valid", "depends_on": [123]},
+            ).status_code == 400
+            assert client.post(
+                f"/api/plans/{plan_id}/tasks",
+                json={"title": "valid", "prompt": "valid", "depends_on": [t1_id] * 21},
+            ).status_code == 400
+            assert client.patch(
+                f"/api/plans/{plan_id}/tasks/{t2_id}",
+                json={"title": ["bad"]},
+            ).status_code == 400
+            assert client.post(
+                f"/api/plans/{plan_id}/tasks/{t2_id}/abandon",
+                json={"reason": {"bad": True}},
+            ).status_code == 400
+            assert client.post(
+                f"/api/plans/{plan_id}/tasks/{t2_id}/abandon",
+                json={"reason": "z" * 2001},
+            ).status_code == 400
+            assert client.post(
+                f"/api/plans/{plan_id}/replan",
+                json={"feedback": ["bad"], "use_llm": False},
+            ).status_code == 400
+            assert client.post(
+                f"/api/plans/{plan_id}/replan",
+                json={"feedback": "f" * 2001, "use_llm": False},
+            ).status_code == 400
+            assert client.post(
+                f"/api/plans/{plan_id}/tasks/{t2_id}/run",
+                json={"force": "yes"},
+            ).status_code == 400
+
+            # 3. DAG dependency guard on /run: 409 on unmet deps, 409 on non-planned, 200 on force=True
+            r_unmet = client.post(f"/api/plans/{plan_id}/tasks/{t2_id}/run")
+            assert r_unmet.status_code == 409
+            u_body = r_unmet.json()
+            assert u_body["ok"] is False
+            assert len(u_body["unmet_dependencies"]) == 1
+            assert u_body["unmet_dependencies"][0]["task_id"] == t1_id
+
+            # Running already in_progress task returns 409 even with force=True
+            r_inprog = client.post(f"/api/plans/{plan_id}/tasks/{t1_id}/run", json={"force": True})
+            assert r_inprog.status_code == 409
+            assert r_inprog.json()["ok"] is False
+
+            # force=True on planned task with unmet deps succeeds
+            r_force = client.post(f"/api/plans/{plan_id}/tasks/{t2_id}/run", json={"force": True})
+            assert r_force.status_code == 200
+            assert r_force.json()["ok"] is True
+
+            # 4. Honest 409 Conflict on skipped mutations (PATCH on in_progress/done, abandon on done/abandoned)
+            r_patch_active = client.patch(
+                f"/api/plans/{plan_id}/tasks/{t1_id}",
+                json={"title": "Cannot Edit Running"},
+            )
+            assert r_patch_active.status_code == 409
+            assert r_patch_active.json()["ok"] is False
+
+            pm.sync_task_stage(t1_id, "done")
+            r_ab_done = client.post(f"/api/plans/{plan_id}/tasks/{t1_id}/abandon")
+            assert r_ab_done.status_code == 409
+            assert r_ab_done.json()["ok"] is False
+
+            # First abandon succeeds (200), second abandon on already-abandoned task returns 409
+            r_ab_ok = client.post(f"/api/plans/{plan_id}/tasks/{t3_id}/abandon", json={"reason": "Skip CSV"})
+            assert r_ab_ok.status_code == 200
+            r_ab_dup = client.post(f"/api/plans/{plan_id}/tasks/{t3_id}/abandon", json={"reason": "Skip again"})
+            assert r_ab_dup.status_code == 409
+            assert r_ab_dup.json()["ok"] is False
+
+            # Now t1 is done, so t2 can run without force=True
+            r_ready_run = client.post(f"/api/plans/{plan_id}/tasks/{t2_id}/run")
+            assert r_ready_run.status_code == 200
+            assert r_ready_run.json()["force"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # 5. Static HTML/CSS/JS polish & security contracts
+    assert ".stage-hdr { display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:nowrap; gap:8px; }" in DASHBOARD_HTML
+    assert ".stage-hdr .tag { white-space:nowrap; flex-shrink:0; }" in DASHBOARD_HTML
+    assert ".stage-hdr .dot { margin-top:5px; }" in DASHBOARD_HTML
+    assert 'id="add-task-deps-list"' in DASHBOARD_HTML
+    assert 'id="edit-task-deps-list"' in DASHBOARD_HTML
+    assert 'id="add-task-deps-input"' not in DASHBOARD_HTML
+    assert 'id="replan-status"' in DASHBOARD_HTML
+    assert "Re-planning..." in DASHBOARD_HTML
+    assert "function safeHttpUrl(" in DASHBOARD_HTML
+    assert "function safeHttpUrl(" in TASK_TRANSCRIPT_HTML
+
+    # Autofocus moved to primary input on form dialogs, kept on Cancel ONLY in archive-confirm-dialog
+    assert 'id="replan-feedback-input"' in DASHBOARD_HTML
+    assert 'autofocus required></textarea>' in DASHBOARD_HTML
+    assert 'id="edit-task-title-input" class="dlg-input" type="text" maxlength="160" autofocus required' in DASHBOARD_HTML
+    assert 'id="add-task-title-input" class="dlg-input" type="text" maxlength="160" placeholder="e.g. CSV Export &amp; Analytics" autofocus required' in DASHBOARD_HTML
+    assert DASHBOARD_HTML.count('value="cancel" autofocus') == 1
+
+    # Left-rail Planned group has no inline Run / Abandon buttons
+    assert 'onclick="runPlannedTask(event, this)">Run<' not in DASHBOARD_HTML
+    assert 'onclick="abandonPlannedTask(event, this)">Abandon</button>\n             </span>' not in DASHBOARD_HTML
+
+    # 6. Node JS verification of numeric stage ordering, unmet dep blocking, dep checklist, and safeHttpUrl
+    if shutil.which("node"):
+        script = re.search(r"<script>(.*?)</script>", DASHBOARD_HTML, re.S)
+        assert script is not None
+        fns = script.group(1).split("async function refresh()")[0]
+        probe = (
+            'const window = { location: { pathname: "/", search: "" } };\n'
+            + fns
+            + """
+// safeHttpUrl blocks javascript:/data: and allows http/https
+if (safeHttpUrl("javascript:alert(1)") !== "") throw new Error("safeHttpUrl must reject javascript:");
+if (safeHttpUrl("data:text/html,<h1>x</h1>") !== "") throw new Error("safeHttpUrl must reject data:");
+if (safeHttpUrl("https://github.com/org/repo/pull/1") !== "https://github.com/org/repo/pull/1") {
+  throw new Error("safeHttpUrl must allow https://");
+}
+const xssInsp = renderInspector({
+  task_id: "xss-1", title: "XSS Test", project: "demo", stage: "done", runner: "agy",
+  pr_url: "javascript:alert(1)", steps: [], events: [], screenshots: [],
+});
+if (xssInsp.includes("javascript:alert")) throw new Error("renderInspector rendered unsafe javascript: href");
+
+// Numeric Stage 1, 2, 3, 4 ordering even when Stage 4 has no dependencies (not root-first topoSort!)
+const fourStagePlan = {
+  plan_id: "plan-order-1234",
+  goal: "Four-stage rollout",
+  project: "demo",
+  status: "active",
+  auto_advance: true,
+  tasks: [
+    { task_id: "st-4", title: "Docs & Guide", prompt: "Write docs", stage: "planned", depends_on: [], order: 4 },
+    { task_id: "st-2", title: "Voting UI", prompt: "Add voting", stage: "planned", depends_on: ["st-1"], order: 2 },
+    { task_id: "st-1", title: "Core API", prompt: "Build API", stage: "in_progress", depends_on: [], order: 1 },
+    { task_id: "st-3", title: "Analytics", prompt: "Add charts", stage: "planned", depends_on: ["st-2"], order: 3 },
+  ],
+  revisions: [],
+};
+latestData = {
+  projects: [{ name: "demo", archived: false }],
+  all_projects: [{ name: "demo", archived: false }],
+  archived_projects: [],
+  archived_task_count: 0,
+  plans: [fourStagePlan],
+  tasks: fourStagePlan.tasks.map(t => ({
+    ...t, project: "demo", runner: "agy", plan_id: fourStagePlan.plan_id,
+    plan_goal: fourStagePlan.goal, plan_order: t.order, steps: [], events: [], screenshots: [],
+  })),
+};
+
+const cardHtml = renderPlanCard(fourStagePlan);
+const i1 = cardHtml.indexOf("Stage 1");
+const i2 = cardHtml.indexOf("Stage 2");
+const i3 = cardHtml.indexOf("Stage 3");
+const i4 = cardHtml.indexOf("Stage 4");
+if (!(i1 >= 0 && i1 < i2 && i2 < i3 && i3 < i4)) {
+  throw new Error(`Stages out of numeric order: ${i1}, ${i2}, ${i3}, ${i4}`);
+}
+
+// Blocked by Stage 1 pill + disabled Run Now on Stage 2 in BOTH plan card and Planned Task Inspector
+if (!cardHtml.includes("Blocked by Stage 1")) {
+  throw new Error("renderPlanCard missing Blocked by Stage 1 pill");
+}
+if (!cardHtml.includes('data-task-id="st-2" data-task-title="Voting UI" disabled title="Cannot run yet')) {
+  throw new Error("renderPlanCard did not disable Run Now with tooltip on blocked Stage 2");
+}
+const blockedInsp = renderInspector(latestData.tasks.find(t => t.task_id === "st-2"));
+if (!blockedInsp.includes("Blocked by Stage 1")) {
+  throw new Error("renderInspector missing Blocked by Stage 1 pill");
+}
+if (!blockedInsp.includes('disabled title="Cannot run yet')) {
+  throw new Error("renderInspector did not disable Run Now with tooltip on blocked Stage 2");
+}
+
+// Stage Dependency Checklist for Add (auto-checks latest non-abandoned stage: st-4) & Edit (excludes self)
+const addChecklist = renderStageDepsChecklist(fourStagePlan, { autoCheckLatest: true });
+if (!addChecklist.includes('type="checkbox" value="st-4" checked')) {
+  throw new Error("Add checklist did not auto-check latest non-abandoned stage st-4");
+}
+if (!addChecklist.includes("Stage 1:") || !addChecklist.includes("Stage 2:")) {
+  throw new Error("Add checklist missing Stage labels");
+}
+const editChecklist = renderStageDepsChecklist(fourStagePlan, { excludeTaskId: "st-2", checkedIds: ["st-1"] });
+if (editChecklist.includes('value="st-2"')) {
+  throw new Error("Edit checklist must exclude self task st-2");
+}
+if (!editChecklist.includes('type="checkbox" value="st-1" checked')) {
+  throw new Error("Edit checklist did not check existing dependency st-1");
+}
+"""
+        )
+        res = subprocess.run(["node", "-e", probe], capture_output=True, text=True)
+        assert res.returncode == 0, f"Node hardening UI check failed: {res.stderr}"
+
 
 
 

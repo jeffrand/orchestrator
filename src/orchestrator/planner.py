@@ -9,6 +9,7 @@ computes ready next stages for automatic advancement.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import subprocess
 import uuid
@@ -22,11 +23,20 @@ from orchestrator.clarify import is_greenfield_repo
 from orchestrator.ic1 import TASK_ID_RE, generate_task_id, infer_task_name
 from orchestrator.mention_router import _parse_json_object, build_agy_command, resolve_agy_bin
 
+logger = logging.getLogger(__name__)
+
 PLANS_REDIS_KEY = "discord:plans"
 TASK_PLANS_REDIS_KEY = "discord:task_plans"
 THREAD_PLANS_REDIS_KEY = "discord:thread_plans"
 PLAN_REVISIONS_PREFIX = "discord:plan_revisions:"
+PLAN_LOCK_PREFIX = "discord:plan_lock:"
 PLAN_ID_RE = re.compile(r"^plan-[a-z0-9][a-z0-9-]{1,36}-[a-f0-9]{4,8}$")
+
+MAX_PLAN_TASKS = 30
+MAX_TITLE_LEN = 160
+MAX_PROMPT_LEN = 8000
+MAX_TEXT_LEN = 2000
+MAX_DEPENDS_ON = 20
 
 VALID_TASK_STAGES: frozenset[str] = frozenset(
     {
@@ -100,6 +110,20 @@ _STAGE_EMOJI: dict[str, str] = {
     "abandoned": "🚫",
     "blocked": "❌",
     "killed": "❌",
+}
+
+_STAGE_LABEL: dict[str, str] = {
+    "planned": "Planned",
+    "pending": "Starting",
+    "in_progress": "In Progress",
+    "in_testing": "Testing",
+    "re_integrating": "Merging",
+    "in_review": "In Review",
+    "waiting_for_input": "Waiting for Input",
+    "done": "Done",
+    "blocked": "Blocked",
+    "killed": "Killed",
+    "abandoned": "Abandoned",
 }
 
 _FEEDBACK_CLAUSE_SPLIT_RE = re.compile(
@@ -272,17 +296,56 @@ def _build_ref_map(tasks: list[dict[str, Any]], extra_keys: dict[str, str] | Non
     return ref_map
 
 
+def _humanize_stage(stage: str) -> str:
+    key = str(stage or "planned").strip().lower()
+    if key in _STAGE_LABEL:
+        return _STAGE_LABEL[key]
+    return key.replace("_", " ").title() if key else "Planned"
+
+
+def _compute_unmet_dependencies(plan: dict[str, Any], task: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return dependency task summaries in `task['depends_on']` whose stage is not done/abandoned."""
+    tasks = list(plan.get("tasks") or [])
+    tasks_by_id = {str(t["task_id"]): t for t in tasks if isinstance(t, dict) and t.get("task_id")}
+    unmet: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for dep in task.get("depends_on") or []:
+        dep_id = str(dep).strip()
+        if not dep_id or dep_id in seen:
+            continue
+        seen.add(dep_id)
+        dep_task = tasks_by_id.get(dep_id)
+        if dep_task is None:
+            continue
+        dep_stage = str(dep_task.get("stage") or "planned").strip().lower()
+        if dep_stage not in {"done", "abandoned"}:
+            unmet.append(
+                {
+                    "task_id": dep_id,
+                    "title": str(dep_task.get("title") or dep_id),
+                    "order": int(dep_task.get("order") or 0),
+                    "stage": dep_stage,
+                }
+            )
+    unmet.sort(key=lambda item: (int(item.get("order") or 0), str(item.get("task_id") or "")))
+    return unmet
+
+
 def _resolve_dep_list(
     raw_deps: Any,
     *,
     self_id: str,
     ref_map: dict[str, str],
+    require_known: bool = True,
+    max_deps: int = MAX_DEPENDS_ON,
 ) -> list[str]:
     if not isinstance(raw_deps, list):
         return []
     resolved: list[str] = []
     seen: set[str] = set()
     for item in raw_deps:
+        if len(resolved) >= max_deps:
+            break
         if item is None:
             continue
         if isinstance(item, int):
@@ -292,7 +355,7 @@ def _resolve_dep_list(
         if not key:
             continue
         target = ref_map.get(key) or ref_map.get(key.lower())
-        if not target and TASK_ID_RE.match(key):
+        if not target and not require_known and TASK_ID_RE.match(key):
             target = key
         if not target or target == self_id or target in seen:
             continue
@@ -307,6 +370,13 @@ class PlanManager:
     def __init__(self, redis_url: str) -> None:
         self.redis_url = redis_url
         self._client = _redis_client(redis_url)
+
+    def _plan_lock(self, plan_id: str) -> Any:
+        return self._client.lock(
+            f"{PLAN_LOCK_PREFIX}{plan_id}",
+            timeout=10,
+            blocking_timeout=5,
+        )
 
     def _publish_event(self, payload: dict[str, Any]) -> None:
         try:
@@ -408,143 +478,155 @@ class PlanManager:
         auto_advance: bool = True,
         clarify_summary: str = "",
         plan_id: str | None = None,
+        mode: str | None = None,
+        fallback_reason: str | None = None,
     ) -> dict[str, Any]:
         """Create and persist a normalized Living Plan, its tasks, and initial v1 revision."""
         pid = str(plan_id).strip() if plan_id else generate_plan_id(goal)
         if not PLAN_ID_RE.match(pid):
             raise ValueError(f"Invalid plan_id {pid!r}; must match {PLAN_ID_RE.pattern}")
 
-        now = _now_iso()
-        used_ids: set[str] = set()
-        symbolic_keys: dict[str, str] = {}
-        raw_deps_by_tid: dict[str, Any] = {}
-        normalized_tasks: list[dict[str, Any]] = []
+        with self._plan_lock(pid):
+            now = _now_iso()
+            used_ids: set[str] = set()
+            symbolic_keys: dict[str, str] = {}
+            raw_deps_by_tid: dict[str, Any] = {}
+            normalized_tasks: list[dict[str, Any]] = []
 
-        # Pass 1: assign IDs, normalize scalar fields, collect symbolic keys
-        for idx, raw_task in enumerate(tasks, start=1):
-            if not isinstance(raw_task, dict):
-                continue
-            raw_prompt = str(raw_task.get("prompt") or "").strip()
-            raw_title = str(raw_task.get("title") or "").strip()
-            if not raw_title and raw_prompt:
-                _, raw_title = infer_task_name(raw_prompt)
-            elif not raw_title:
-                raw_title = f"Stage {idx}"
-            if not raw_prompt:
-                raw_prompt = raw_title
+            # Pass 1: assign IDs, normalize scalar fields, collect symbolic keys
+            for idx, raw_task in enumerate(tasks, start=1):
+                if len(normalized_tasks) >= MAX_PLAN_TASKS:
+                    break
+                if not isinstance(raw_task, dict):
+                    continue
+                raw_prompt = str(raw_task.get("prompt") or "").strip()[:MAX_PROMPT_LEN]
+                raw_title = str(raw_task.get("title") or "").strip()[:MAX_TITLE_LEN]
+                if not raw_title and raw_prompt:
+                    _, raw_title = infer_task_name(raw_prompt)
+                    raw_title = raw_title[:MAX_TITLE_LEN]
+                elif not raw_title:
+                    raw_title = f"Stage {idx}"
+                if not raw_prompt:
+                    raw_prompt = raw_title
 
-            tid = self._unique_task_id(raw_title or raw_prompt, used_ids, raw_task.get("task_id"))
-            order = int(raw_task.get("order") or idx)
-            stage = _normalize_stage(raw_task.get("stage"), default="planned")
-            mode = _normalize_mode(raw_task.get("mode"), default="auto")
-            browser_verify = _decode_optional_bool(raw_task.get("browser_verify"))
-            rationale = str(raw_task.get("rationale") or "").strip()
-            abandoned_reason = str(raw_task.get("abandoned_reason") or "").strip()
+                tid = self._unique_task_id(raw_title or raw_prompt, used_ids, raw_task.get("task_id"))
+                order = int(raw_task.get("order") or idx)
+                stage = _normalize_stage(raw_task.get("stage"), default="planned")
+                task_mode = _normalize_mode(raw_task.get("mode"), default="auto")
+                browser_verify = _decode_optional_bool(raw_task.get("browser_verify"))
+                rationale = str(raw_task.get("rationale") or "").strip()[:MAX_TEXT_LEN]
+                abandoned_reason = str(raw_task.get("abandoned_reason") or "").strip()[:MAX_TEXT_LEN]
 
-            task_entry: dict[str, Any] = {
-                "task_id": tid,
-                "title": raw_title,
-                "prompt": raw_prompt,
-                "stage": stage,
-                "depends_on": [],
-                "mode": mode,
-                "browser_verify": browser_verify,
-                "rationale": rationale,
-                "abandoned_reason": abandoned_reason,
-                "order": order,
-            }
-            if raw_task.get("pr_url"):
-                task_entry["pr_url"] = str(raw_task["pr_url"])
+                task_entry: dict[str, Any] = {
+                    "task_id": tid,
+                    "title": raw_title,
+                    "prompt": raw_prompt,
+                    "stage": stage,
+                    "depends_on": [],
+                    "mode": task_mode,
+                    "browser_verify": browser_verify,
+                    "rationale": rationale,
+                    "abandoned_reason": abandoned_reason,
+                    "order": order,
+                }
+                if raw_task.get("pr_url"):
+                    task_entry["pr_url"] = str(raw_task["pr_url"])
 
-            raw_key = str(raw_task.get("key") or "").strip()
-            if raw_key:
-                symbolic_keys[raw_key] = tid
-            raw_deps_by_tid[tid] = raw_task.get("depends_on") or []
-            normalized_tasks.append(task_entry)
+                raw_key = str(raw_task.get("key") or "").strip()
+                if raw_key:
+                    symbolic_keys[raw_key] = tid
+                raw_deps_by_tid[tid] = raw_task.get("depends_on") or []
+                normalized_tasks.append(task_entry)
 
-        # Normalize contiguous 1-based ordering
-        normalized_tasks.sort(key=lambda t: int(t.get("order") or 0))
-        for idx, t in enumerate(normalized_tasks, start=1):
-            t["order"] = idx
+            # Normalize contiguous 1-based ordering
+            normalized_tasks.sort(key=lambda t: int(t.get("order") or 0))
+            for idx, t in enumerate(normalized_tasks, start=1):
+                t["order"] = idx
 
-        # Pass 2: resolve symbolic dependency refs and enforce DAG acyclicity
-        ref_map = _build_ref_map(normalized_tasks, extra_keys=symbolic_keys)
-        for t in normalized_tasks:
-            tid = str(t["task_id"])
-            t["depends_on"] = _resolve_dep_list(
-                raw_deps_by_tid.get(tid),
-                self_id=tid,
-                ref_map=ref_map,
-            )
-        _break_dependency_cycles(normalized_tasks)
+            # Pass 2: resolve symbolic dependency refs and enforce DAG acyclicity
+            ref_map = _build_ref_map(normalized_tasks, extra_keys=symbolic_keys)
+            for t in normalized_tasks:
+                tid = str(t["task_id"])
+                t["depends_on"] = _resolve_dep_list(
+                    raw_deps_by_tid.get(tid),
+                    self_id=tid,
+                    ref_map=ref_map,
+                    require_known=True,
+                    max_deps=MAX_DEPENDS_ON,
+                )
+            _break_dependency_cycles(normalized_tasks)
 
-        _, inferred_title = infer_task_name(goal or "")
-        status = _compute_plan_status(normalized_tasks, auto_advance=bool(auto_advance))
-        thread_str = str(thread_id) if thread_id else None
+            _, inferred_title = infer_task_name(goal or "")
+            status = _compute_plan_status(normalized_tasks, auto_advance=bool(auto_advance))
+            thread_str = str(thread_id) if thread_id else None
 
-        plan: dict[str, Any] = {
-            "plan_id": pid,
-            "title": inferred_title,
-            "goal": str(goal or "").strip(),
-            "project": str(project or "").strip(),
-            "repo_root": str(repo_root),
-            "thread_id": thread_str,
-            "owner_id": str(owner_id) if owner_id else None,
-            "auto_advance": bool(auto_advance),
-            "clarify_summary": str(clarify_summary or ""),
-            "status": status,
-            "version": 1,
-            "created_at": now,
-            "updated_at": now,
-            "tasks": normalized_tasks,
-        }
-
-        self._save_plan_raw(plan)
-        if thread_str:
-            self._client.hset(THREAD_PLANS_REDIS_KEY, thread_str, pid)
-
-        for t in normalized_tasks:
-            self._write_task_redis_metadata(
-                plan_id=pid,
-                project=plan["project"],
-                repo_root=plan["repo_root"],
-                thread_id=thread_str,
-                task=t,
-                updated_at=now,
-            )
-
-        initial_mutations = [
-            {
-                "op": "add_task",
-                "task_id": t["task_id"],
-                "title": t["title"],
-                "depends_on": list(t["depends_on"]),
-                "mode": t["mode"],
-            }
-            for t in normalized_tasks
-        ]
-        initial_revision: dict[str, Any] = {
-            "version": 1,
-            "timestamp_utc": now,
-            "actor": "planner",
-            "reason": "Initial plan decomposed from goal",
-            "mutations": initial_mutations,
-            "applied_mutations": initial_mutations,
-        }
-        self._append_revision(pid, initial_revision)
-
-        self._publish_event(
-            {
-                "type": "plan_created",
+            plan: dict[str, Any] = {
                 "plan_id": pid,
-                "project": plan["project"],
-                "status": plan["status"],
+                "title": inferred_title,
+                "goal": str(goal or "").strip(),
+                "project": str(project or "").strip(),
+                "repo_root": str(repo_root),
+                "thread_id": thread_str,
+                "owner_id": str(owner_id) if owner_id else None,
+                "auto_advance": bool(auto_advance),
+                "clarify_summary": str(clarify_summary or ""),
+                "status": status,
                 "version": 1,
+                "created_at": now,
+                "updated_at": now,
+                "tasks": normalized_tasks,
             }
-        )
 
-        plan["revisions"] = [initial_revision]
-        return plan
+            self._save_plan_raw(plan)
+            if thread_str:
+                self._client.hset(THREAD_PLANS_REDIS_KEY, thread_str, pid)
+
+            for t in normalized_tasks:
+                self._write_task_redis_metadata(
+                    plan_id=pid,
+                    project=plan["project"],
+                    repo_root=plan["repo_root"],
+                    thread_id=thread_str,
+                    task=t,
+                    updated_at=now,
+                )
+
+            initial_mutations = [
+                {
+                    "op": "add_task",
+                    "task_id": t["task_id"],
+                    "title": t["title"],
+                    "depends_on": list(t["depends_on"]),
+                    "mode": t["mode"],
+                }
+                for t in normalized_tasks
+            ]
+            initial_revision: dict[str, Any] = {
+                "version": 1,
+                "timestamp_utc": now,
+                "actor": "planner",
+                "reason": "Initial plan decomposed from goal",
+                "mutations": initial_mutations,
+                "applied_mutations": initial_mutations,
+            }
+            if mode:
+                initial_revision["mode"] = str(mode).strip()
+            if fallback_reason:
+                initial_revision["fallback_reason"] = str(fallback_reason).strip()[:MAX_TEXT_LEN]
+            self._append_revision(pid, initial_revision)
+
+            self._publish_event(
+                {
+                    "type": "plan_created",
+                    "plan_id": pid,
+                    "project": plan["project"],
+                    "status": plan["status"],
+                    "version": 1,
+                }
+            )
+
+            plan["revisions"] = [initial_revision]
+            return plan
 
     def get_plan(self, plan_id: str) -> dict[str, Any] | None:
         plan = self._load_plan_raw(plan_id)
@@ -584,28 +666,29 @@ class PlanManager:
         return self.get_plan(str(plan_id))
 
     def bind_thread(self, plan_id: str, thread_id: str) -> dict[str, Any] | None:
-        plan = self._load_plan_raw(plan_id)
-        if plan is None:
-            return None
-        thread_str = str(thread_id)
-        now = _now_iso()
-        plan["thread_id"] = thread_str
-        plan["updated_at"] = now
-        self._save_plan_raw(plan)
-        self._client.hset(THREAD_PLANS_REDIS_KEY, thread_str, plan_id)
-        for task in plan.get("tasks") or []:
-            tid = str(task.get("task_id") or "")
-            if tid:
-                self._client.hset("discord:threads", tid, thread_str)
-        self._publish_event(
-            {
-                "type": "plan_thread_bound",
-                "plan_id": plan_id,
-                "thread_id": thread_str,
-            }
-        )
-        plan["revisions"] = self._load_revisions(plan_id)
-        return plan
+        with self._plan_lock(plan_id):
+            plan = self._load_plan_raw(plan_id)
+            if plan is None:
+                return None
+            thread_str = str(thread_id)
+            now = _now_iso()
+            plan["thread_id"] = thread_str
+            plan["updated_at"] = now
+            self._save_plan_raw(plan)
+            self._client.hset(THREAD_PLANS_REDIS_KEY, thread_str, plan_id)
+            for task in plan.get("tasks") or []:
+                tid = str(task.get("task_id") or "")
+                if tid:
+                    self._client.hset("discord:threads", tid, thread_str)
+            self._publish_event(
+                {
+                    "type": "plan_thread_bound",
+                    "plan_id": plan_id,
+                    "thread_id": thread_str,
+                }
+            )
+            plan["revisions"] = self._load_revisions(plan_id)
+            return plan
 
     def sync_task_stage(
         self,
@@ -617,70 +700,204 @@ class PlanManager:
         plan_id = self._client.hget(TASK_PLANS_REDIS_KEY, task_id)
         if not plan_id:
             return None
-        plan = self._load_plan_raw(str(plan_id))
-        if plan is None:
-            return None
+        pid = str(plan_id)
+        with self._plan_lock(pid):
+            plan = self._load_plan_raw(pid)
+            if plan is None:
+                return None
 
-        tasks = plan.get("tasks") or []
-        target: dict[str, Any] | None = None
-        for task in tasks:
-            if str(task.get("task_id")) == task_id:
-                target = task
-                break
-        if target is None:
-            return None
+            tasks = plan.get("tasks") or []
+            target: dict[str, Any] | None = None
+            for task in tasks:
+                if str(task.get("task_id")) == task_id:
+                    target = task
+                    break
+            if target is None:
+                return None
 
-        norm_stage = str(stage or "").strip().lower() or str(target.get("stage") or "planned")
-        now = _now_iso()
-        target["stage"] = norm_stage
-        if pr_url:
-            target["pr_url"] = str(pr_url)
+            # Preserve distinct stages such as `killed` (never collapse to `done`/`abandoned`)
+            norm_stage = str(stage or "").strip().lower() or str(target.get("stage") or "planned")
+            now = _now_iso()
+            target["stage"] = norm_stage
+            if pr_url:
+                target["pr_url"] = str(pr_url)
 
-        meta_updates: dict[str, str] = {"stage": norm_stage, "updated_at": now}
-        if pr_url:
-            meta_updates["pr_url"] = str(pr_url)
-        self._client.hset(f"discord:task_meta:{task_id}", mapping=meta_updates)
+            meta_updates: dict[str, str] = {"stage": norm_stage, "updated_at": now}
+            if pr_url:
+                meta_updates["pr_url"] = str(pr_url)
+            self._client.hset(f"discord:task_meta:{task_id}", mapping=meta_updates)
 
-        plan["status"] = _compute_plan_status(
-            tasks,
-            auto_advance=bool(plan.get("auto_advance", True)),
-        )
-        plan["updated_at"] = now
-        self._save_plan_raw(plan)
-        self._publish_event(
-            {
-                "type": "plan_task_stage",
-                "plan_id": str(plan_id),
-                "task_id": task_id,
-                "stage": norm_stage,
-                "status": plan["status"],
-            }
-        )
-        plan["revisions"] = self._load_revisions(str(plan_id))
-        return plan
+            plan["status"] = _compute_plan_status(
+                tasks,
+                auto_advance=bool(plan.get("auto_advance", True)),
+            )
+            plan["updated_at"] = now
+            self._save_plan_raw(plan)
+            self._publish_event(
+                {
+                    "type": "plan_task_stage",
+                    "plan_id": pid,
+                    "task_id": task_id,
+                    "stage": norm_stage,
+                    "status": plan["status"],
+                }
+            )
+            plan["revisions"] = self._load_revisions(pid)
+            return plan
 
     def set_auto_advance(self, plan_id: str, auto_advance: bool) -> dict[str, Any] | None:
+        with self._plan_lock(plan_id):
+            plan = self._load_plan_raw(plan_id)
+            if plan is None:
+                return None
+            now = _now_iso()
+            plan["auto_advance"] = bool(auto_advance)
+            plan["status"] = _compute_plan_status(
+                plan.get("tasks") or [],
+                auto_advance=bool(auto_advance),
+            )
+            plan["updated_at"] = now
+            self._save_plan_raw(plan)
+            self._publish_event(
+                {
+                    "type": "plan_auto_advance",
+                    "plan_id": plan_id,
+                    "auto_advance": bool(auto_advance),
+                    "status": plan["status"],
+                }
+            )
+            plan["revisions"] = self._load_revisions(plan_id)
+            return plan
+
+    def unmet_dependencies(self, plan_id: str, task_id: str) -> list[dict[str, Any]]:
+        """Return dependency task summaries whose stage is not `done` or `abandoned` (including `killed`)."""
         plan = self._load_plan_raw(plan_id)
         if plan is None:
-            return None
-        now = _now_iso()
-        plan["auto_advance"] = bool(auto_advance)
-        plan["status"] = _compute_plan_status(
-            plan.get("tasks") or [],
-            auto_advance=bool(auto_advance),
-        )
-        plan["updated_at"] = now
-        self._save_plan_raw(plan)
-        self._publish_event(
-            {
-                "type": "plan_auto_advance",
-                "plan_id": plan_id,
-                "auto_advance": bool(auto_advance),
-                "status": plan["status"],
+            return []
+        for task in plan.get("tasks") or []:
+            if isinstance(task, dict) and str(task.get("task_id")) == str(task_id):
+                return _compute_unmet_dependencies(plan, task)
+        return []
+
+    def claim_task_for_dispatch(
+        self,
+        plan_id: str,
+        task_id: str,
+        *,
+        force: bool = False,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+        """Atomically claim a `planned` task for dispatch under the per-plan lock."""
+        with self._plan_lock(plan_id):
+            plan = self._load_plan_raw(plan_id)
+            if plan is None:
+                return None, None, f"Plan not found: {plan_id}"
+
+            target: dict[str, Any] | None = None
+            for task in plan.get("tasks") or []:
+                if isinstance(task, dict) and str(task.get("task_id")) == str(task_id):
+                    target = task
+                    break
+
+            if target is None:
+                plan["revisions"] = self._load_revisions(plan_id)
+                return plan, None, "Task not found in plan"
+
+            stage = str(target.get("stage") or "planned").strip().lower()
+            if stage != "planned":
+                plan["revisions"] = self._load_revisions(plan_id)
+                return plan, target, f"Task is already '{stage}', not 'planned'"
+
+            unmet = _compute_unmet_dependencies(plan, target)
+            if unmet and not force:
+                dep_parts = [
+                    (
+                        f"Stage #{d['order']} {d['title']} ({d['stage']})"
+                        if d.get("order")
+                        else f"{d['title']} ({d['stage']})"
+                    )
+                    for d in unmet
+                ]
+                plan["revisions"] = self._load_revisions(plan_id)
+                return plan, target, f"Blocked by unmet dependencies: {', '.join(dep_parts)}"
+
+            now = _now_iso()
+            target["stage"] = "pending"
+            self._client.hset(
+                f"discord:task_meta:{task_id}",
+                mapping={"stage": "pending", "updated_at": now},
+            )
+            plan["status"] = _compute_plan_status(
+                plan.get("tasks") or [],
+                auto_advance=bool(plan.get("auto_advance", True)),
+            )
+            plan["updated_at"] = now
+            self._save_plan_raw(plan)
+            self._publish_event(
+                {
+                    "type": "plan_task_stage",
+                    "plan_id": plan_id,
+                    "task_id": str(task_id),
+                    "stage": "pending",
+                    "status": plan["status"],
+                    "claimed": True,
+                }
+            )
+            plan["revisions"] = self._load_revisions(plan_id)
+            return plan, target, None
+
+    def record_stage_handoff(
+        self,
+        plan_id: str,
+        task_id: str,
+        handoff: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Store structured stage handoff artifacts on a task inside the plan under lock."""
+        with self._plan_lock(plan_id):
+            plan = self._load_plan_raw(plan_id)
+            if plan is None:
+                return None
+
+            target: dict[str, Any] | None = None
+            for task in plan.get("tasks") or []:
+                if isinstance(task, dict) and str(task.get("task_id")) == str(task_id):
+                    target = task
+                    break
+            if target is None:
+                return None
+
+            raw = handoff if isinstance(handoff, dict) else {}
+            raw_files = raw.get("files_changed")
+            files_changed = [
+                str(f).strip()[:260]
+                for f in (raw_files if isinstance(raw_files, list) else [])
+                if str(f).strip()
+            ][:100]
+            now = _now_iso()
+            clean_handoff: dict[str, Any] = {
+                "diff_stat": str(raw.get("diff_stat") or "").strip()[:MAX_TEXT_LEN],
+                "files_changed": files_changed,
+                "summary": str(raw.get("summary") or "").strip()[:MAX_TEXT_LEN],
+                "preview_url": str(raw.get("preview_url") or "").strip()[:500],
+                "test_summary": str(raw.get("test_summary") or "").strip()[:MAX_TEXT_LEN],
+                "recorded_at": now,
             }
-        )
-        plan["revisions"] = self._load_revisions(plan_id)
-        return plan
+
+            target["handoff"] = clean_handoff
+            plan["updated_at"] = now
+            self._save_plan_raw(plan)
+            self._client.hset(
+                f"discord:task_meta:{task_id}",
+                mapping={"handoff": json.dumps(clean_handoff), "updated_at": now},
+            )
+            self._publish_event(
+                {
+                    "type": "plan_stage_handoff",
+                    "plan_id": plan_id,
+                    "task_id": str(task_id),
+                }
+            )
+            plan["revisions"] = self._load_revisions(plan_id)
+            return plan
 
     def _rewire_abandoned_dependency(
         self,
@@ -733,255 +950,255 @@ class PlanManager:
         *,
         actor: str = "planner",
         reason: str = "",
+        mode: str | None = None,
+        fallback_reason: str | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Apply structured mutations to a plan, persist revision, and emit SSE event."""
-        plan = self._load_plan_raw(plan_id)
-        if plan is None:
-            raise KeyError(f"Plan not found: {plan_id}")
+        with self._plan_lock(plan_id):
+            plan = self._load_plan_raw(plan_id)
+            if plan is None:
+                raise KeyError(f"Plan not found: {plan_id}")
 
-        now = _now_iso()
-        tasks: list[dict[str, Any]] = list(plan.get("tasks") or [])
-        used_ids = {str(t["task_id"]) for t in tasks if t.get("task_id")}
-        extra_keys: dict[str, str] = {}
-        applied: list[dict[str, Any]] = []
+            now = _now_iso()
+            tasks: list[dict[str, Any]] = list(plan.get("tasks") or [])
+            used_ids = {str(t["task_id"]) for t in tasks if t.get("task_id")}
+            extra_keys: dict[str, str] = {}
+            applied: list[dict[str, Any]] = []
 
-        def _find_task(ref: Any) -> dict[str, Any] | None:
-            if ref is None:
-                return None
-            key = str(ref).strip()
-            if not key:
-                return None
-            ref_map = _build_ref_map(tasks, extra_keys=extra_keys)
-            resolved_id = ref_map.get(key) or ref_map.get(key.lower()) or key
-            for t in tasks:
-                if str(t.get("task_id")) == resolved_id:
-                    return t
-            return None
-
-        for raw_mut in mutations or []:
-            if not isinstance(raw_mut, dict):
-                continue
-            op = str(raw_mut.get("op") or "").strip().lower()
-
-            if op == "add_task":
-                raw_prompt = str(raw_mut.get("prompt") or "").strip()
-                raw_title = str(raw_mut.get("title") or "").strip()
-                if not raw_title and raw_prompt:
-                    _, raw_title = infer_task_name(raw_prompt)
-                elif not raw_title:
-                    raw_title = f"Stage {len(tasks) + 1}"
-                if not raw_prompt:
-                    raw_prompt = raw_title
-
-                tid = self._unique_task_id(raw_title or raw_prompt, used_ids, raw_mut.get("task_id"))
+            def _find_task(ref: Any) -> dict[str, Any] | None:
+                if ref is None:
+                    return None
+                key = str(ref).strip()
+                if not key:
+                    return None
                 ref_map = _build_ref_map(tasks, extra_keys=extra_keys)
-                deps = _resolve_dep_list(
-                    raw_mut.get("depends_on") or [],
-                    self_id=tid,
-                    ref_map=ref_map,
-                )
-                mode = _normalize_mode(raw_mut.get("mode"), default="auto")
-                browser_verify = _decode_optional_bool(raw_mut.get("browser_verify"))
-                rationale = str(raw_mut.get("rationale") or "").strip()
-                after_ref = raw_mut.get("after_task_id")
+                resolved_id = ref_map.get(key) or ref_map.get(key.lower()) or key
+                for t in tasks:
+                    if str(t.get("task_id")) == resolved_id:
+                        return t
+                return None
 
-                new_task: dict[str, Any] = {
-                    "task_id": tid,
-                    "title": raw_title,
-                    "prompt": raw_prompt,
-                    "stage": "planned",
-                    "depends_on": deps,
-                    "mode": mode,
-                    "browser_verify": browser_verify,
-                    "rationale": rationale,
-                    "abandoned_reason": "",
-                    "order": len(tasks) + 1,
-                }
-
-                inserted = False
-                if after_ref:
-                    anchor = _find_task(after_ref)
-                    if anchor is not None:
-                        anchor_idx = tasks.index(anchor)
-                        tasks.insert(anchor_idx + 1, new_task)
-                        inserted = True
-                if not inserted:
-                    tasks.append(new_task)
-
-                for idx, t in enumerate(tasks, start=1):
-                    t["order"] = idx
-
-                raw_key = str(raw_mut.get("key") or "").strip()
-                if raw_key:
-                    extra_keys[raw_key] = tid
-
-                _break_dependency_cycles(tasks)
-                self._write_task_redis_metadata(
-                    plan_id=plan_id,
-                    project=str(plan.get("project") or ""),
-                    repo_root=str(plan.get("repo_root") or ""),
-                    thread_id=plan.get("thread_id"),
-                    task=new_task,
-                    updated_at=now,
-                )
-                applied.append(
-                    {
-                        "op": "add_task",
-                        "task_id": tid,
-                        "title": raw_title,
-                        "depends_on": list(new_task["depends_on"]),
-                        "mode": mode,
-                        "after_task_id": str(after_ref) if after_ref else None,
-                        "skipped": False,
-                    }
-                )
-
-            elif op == "update_task":
-                target = _find_task(raw_mut.get("task_id"))
-                if target is None:
-                    applied.append(
-                        {
-                            "op": "update_task",
-                            "task_id": str(raw_mut.get("task_id") or ""),
-                            "skipped": True,
-                            "reason": "Task not found in plan",
-                        }
-                    )
+            for raw_mut in mutations or []:
+                if not isinstance(raw_mut, dict):
                     continue
-                tid = str(target["task_id"])
-                stage = str(target.get("stage") or "planned")
-                if stage != "planned":
-                    applied.append(
-                        {
-                            "op": "update_task",
-                            "task_id": tid,
-                            "skipped": True,
-                            "reason": f"Cannot mutate task in stage '{stage}'",
-                        }
-                    )
-                    continue
+                op = str(raw_mut.get("op") or "").strip().lower()
 
-                updated_fields: list[str] = []
-                meta_updates: dict[str, str] = {"updated_at": now}
+                if op == "add_task":
+                    if len(tasks) >= MAX_PLAN_TASKS:
+                        applied.append(
+                            {
+                                "op": "add_task",
+                                "skipped": True,
+                                "reason": f"Plan reached maximum task limit ({MAX_PLAN_TASKS})",
+                            }
+                        )
+                        continue
+                    raw_prompt = str(raw_mut.get("prompt") or "").strip()[:MAX_PROMPT_LEN]
+                    raw_title = str(raw_mut.get("title") or "").strip()[:MAX_TITLE_LEN]
+                    if not raw_title and raw_prompt:
+                        _, raw_title = infer_task_name(raw_prompt)
+                        raw_title = raw_title[:MAX_TITLE_LEN]
+                    elif not raw_title:
+                        raw_title = f"Stage {len(tasks) + 1}"
+                    if not raw_prompt:
+                        raw_prompt = raw_title
 
-                if "title" in raw_mut and raw_mut["title"] is not None:
-                    new_title = str(raw_mut["title"]).strip()
-                    if new_title:
-                        target["title"] = new_title
-                        self._client.hset("discord:task_titles", tid, new_title)
-                        meta_updates["title"] = new_title
-                        updated_fields.append("title")
-
-                if "prompt" in raw_mut and raw_mut["prompt"] is not None:
-                    new_prompt = str(raw_mut["prompt"]).strip()
-                    if new_prompt:
-                        target["prompt"] = new_prompt
-                        meta_updates["original_prompt"] = new_prompt
-                        updated_fields.append("prompt")
-
-                if "mode" in raw_mut and raw_mut["mode"] is not None:
-                    new_mode = _normalize_mode(raw_mut["mode"], default=str(target.get("mode") or "auto"))
-                    target["mode"] = new_mode
-                    meta_updates["mode"] = new_mode
-                    updated_fields.append("mode")
-
-                if "browser_verify" in raw_mut:
-                    new_bv = _decode_optional_bool(raw_mut["browser_verify"])
-                    target["browser_verify"] = new_bv
-                    meta_updates["pending_browser_verify"] = _encode_optional_bool(new_bv)
-                    updated_fields.append("browser_verify")
-
-                if "depends_on" in raw_mut and raw_mut["depends_on"] is not None:
+                    tid = self._unique_task_id(raw_title or raw_prompt, used_ids, raw_mut.get("task_id"))
                     ref_map = _build_ref_map(tasks, extra_keys=extra_keys)
-                    target["depends_on"] = _resolve_dep_list(
-                        raw_mut["depends_on"],
+                    deps = _resolve_dep_list(
+                        raw_mut.get("depends_on") or [],
                         self_id=tid,
                         ref_map=ref_map,
+                        require_known=True,
+                        max_deps=MAX_DEPENDS_ON,
                     )
+                    task_mode = _normalize_mode(raw_mut.get("mode"), default="auto")
+                    browser_verify = _decode_optional_bool(raw_mut.get("browser_verify"))
+                    rationale = str(raw_mut.get("rationale") or "").strip()[:MAX_TEXT_LEN]
+                    after_ref = raw_mut.get("after_task_id")
+
+                    new_task: dict[str, Any] = {
+                        "task_id": tid,
+                        "title": raw_title,
+                        "prompt": raw_prompt,
+                        "stage": "planned",
+                        "depends_on": deps,
+                        "mode": task_mode,
+                        "browser_verify": browser_verify,
+                        "rationale": rationale,
+                        "abandoned_reason": "",
+                        "order": len(tasks) + 1,
+                    }
+
+                    inserted = False
+                    if after_ref:
+                        anchor = _find_task(after_ref)
+                        if anchor is not None:
+                            anchor_idx = tasks.index(anchor)
+                            tasks.insert(anchor_idx + 1, new_task)
+                            inserted = True
+                    if not inserted:
+                        tasks.append(new_task)
+
+                    for idx, t in enumerate(tasks, start=1):
+                        t["order"] = idx
+
+                    raw_key = str(raw_mut.get("key") or "").strip()
+                    if raw_key:
+                        extra_keys[raw_key] = tid
+
                     _break_dependency_cycles(tasks)
-                    meta_updates["depends_on"] = json.dumps(list(target["depends_on"]))
-                    updated_fields.append("depends_on")
-
-                if "rationale" in raw_mut and raw_mut["rationale"] is not None:
-                    target["rationale"] = str(raw_mut["rationale"]).strip()
-                    updated_fields.append("rationale")
-
-                self._client.hset(f"discord:task_meta:{tid}", mapping=meta_updates)
-                applied.append(
-                    {
-                        "op": "update_task",
-                        "task_id": tid,
-                        "updated_fields": updated_fields,
-                        "skipped": False,
-                    }
-                )
-
-            elif op == "abandon_task":
-                target = _find_task(raw_mut.get("task_id"))
-                if target is None:
-                    applied.append(
-                        {
-                            "op": "abandon_task",
-                            "task_id": str(raw_mut.get("task_id") or ""),
-                            "skipped": True,
-                            "reason": "Task not found in plan",
-                        }
+                    self._write_task_redis_metadata(
+                        plan_id=plan_id,
+                        project=str(plan.get("project") or ""),
+                        repo_root=str(plan.get("repo_root") or ""),
+                        thread_id=plan.get("thread_id"),
+                        task=new_task,
+                        updated_at=now,
                     )
-                    continue
-                tid = str(target["task_id"])
-                stage = str(target.get("stage") or "planned")
-                if stage == "done":
                     applied.append(
                         {
-                            "op": "abandon_task",
+                            "op": "add_task",
                             "task_id": tid,
-                            "skipped": True,
-                            "reason": "Cannot abandon task already in stage 'done'",
+                            "title": raw_title,
+                            "depends_on": list(new_task["depends_on"]),
+                            "mode": task_mode,
+                            "after_task_id": str(after_ref) if after_ref else None,
+                            "skipped": False,
                         }
                     )
-                    continue
-                if stage == "abandoned":
-                    applied.append(
-                        {
-                            "op": "abandon_task",
-                            "task_id": tid,
-                            "skipped": True,
-                            "reason": "Task is already abandoned",
-                        }
-                    )
-                    continue
 
-                abandon_reason = str(raw_mut.get("reason") or reason or "Abandoned").strip()
-                target["stage"] = "abandoned"
-                target["abandoned_reason"] = abandon_reason
-                self._client.hset(
-                    f"discord:task_meta:{tid}",
-                    mapping={
-                        "stage": "abandoned",
-                        "abandoned_reason": abandon_reason,
-                        "updated_at": now,
-                    },
-                )
-                rewired_ids = self._rewire_abandoned_dependency(tasks, target, now)
-                applied.append(
-                    {
-                        "op": "abandon_task",
-                        "task_id": tid,
-                        "reason": abandon_reason,
-                        "rewired_task_ids": rewired_ids,
-                        "skipped": False,
-                    }
-                )
-
-            elif op == "abandon_remaining":
-                abandon_reason = str(raw_mut.get("reason") or reason or "Remaining stages abandoned").strip()
-                abandoned_ids: list[str] = []
-                for t in tasks:
-                    if str(t.get("stage") or "planned") != "planned":
+                elif op == "update_task":
+                    target = _find_task(raw_mut.get("task_id"))
+                    if target is None:
+                        applied.append(
+                            {
+                                "op": "update_task",
+                                "task_id": str(raw_mut.get("task_id") or ""),
+                                "skipped": True,
+                                "reason": "Task not found in plan",
+                            }
+                        )
                         continue
-                    tid = str(t["task_id"])
-                    t["stage"] = "abandoned"
-                    t["abandoned_reason"] = abandon_reason
+                    tid = str(target["task_id"])
+                    stage = str(target.get("stage") or "planned")
+                    if stage != "planned":
+                        applied.append(
+                            {
+                                "op": "update_task",
+                                "task_id": tid,
+                                "skipped": True,
+                                "reason": f"Cannot mutate task in stage '{stage}'",
+                            }
+                        )
+                        continue
+
+                    updated_fields: list[str] = []
+                    meta_updates: dict[str, str] = {"updated_at": now}
+
+                    if "title" in raw_mut and raw_mut["title"] is not None:
+                        new_title = str(raw_mut["title"]).strip()[:MAX_TITLE_LEN]
+                        if new_title:
+                            target["title"] = new_title
+                            self._client.hset("discord:task_titles", tid, new_title)
+                            meta_updates["title"] = new_title
+                            updated_fields.append("title")
+
+                    if "prompt" in raw_mut and raw_mut["prompt"] is not None:
+                        new_prompt = str(raw_mut["prompt"]).strip()[:MAX_PROMPT_LEN]
+                        if new_prompt:
+                            target["prompt"] = new_prompt
+                            meta_updates["original_prompt"] = new_prompt
+                            updated_fields.append("prompt")
+
+                    if "mode" in raw_mut and raw_mut["mode"] is not None:
+                        new_mode = _normalize_mode(raw_mut["mode"], default=str(target.get("mode") or "auto"))
+                        target["mode"] = new_mode
+                        meta_updates["mode"] = new_mode
+                        updated_fields.append("mode")
+
+                    if "browser_verify" in raw_mut:
+                        new_bv = _decode_optional_bool(raw_mut["browser_verify"])
+                        target["browser_verify"] = new_bv
+                        meta_updates["pending_browser_verify"] = _encode_optional_bool(new_bv)
+                        updated_fields.append("browser_verify")
+
+                    if "depends_on" in raw_mut and raw_mut["depends_on"] is not None:
+                        ref_map = _build_ref_map(tasks, extra_keys=extra_keys)
+                        target["depends_on"] = _resolve_dep_list(
+                            raw_mut["depends_on"],
+                            self_id=tid,
+                            ref_map=ref_map,
+                            require_known=True,
+                            max_deps=MAX_DEPENDS_ON,
+                        )
+                        _break_dependency_cycles(tasks)
+                        meta_updates["depends_on"] = json.dumps(list(target["depends_on"]))
+                        updated_fields.append("depends_on")
+
+                    if "rationale" in raw_mut and raw_mut["rationale"] is not None:
+                        target["rationale"] = str(raw_mut["rationale"]).strip()[:MAX_TEXT_LEN]
+                        updated_fields.append("rationale")
+
+                    if not updated_fields:
+                        applied.append(
+                            {
+                                "op": "update_task",
+                                "task_id": tid,
+                                "skipped": True,
+                                "reason": "No valid fields to update",
+                            }
+                        )
+                        continue
+
+                    self._client.hset(f"discord:task_meta:{tid}", mapping=meta_updates)
+                    applied.append(
+                        {
+                            "op": "update_task",
+                            "task_id": tid,
+                            "updated_fields": updated_fields,
+                            "skipped": False,
+                        }
+                    )
+
+                elif op == "abandon_task":
+                    target = _find_task(raw_mut.get("task_id"))
+                    if target is None:
+                        applied.append(
+                            {
+                                "op": "abandon_task",
+                                "task_id": str(raw_mut.get("task_id") or ""),
+                                "skipped": True,
+                                "reason": "Task not found in plan",
+                            }
+                        )
+                        continue
+                    tid = str(target["task_id"])
+                    stage = str(target.get("stage") or "planned")
+                    if stage == "done":
+                        applied.append(
+                            {
+                                "op": "abandon_task",
+                                "task_id": tid,
+                                "skipped": True,
+                                "reason": "Cannot abandon task already in stage 'done'",
+                            }
+                        )
+                        continue
+                    if stage == "abandoned":
+                        applied.append(
+                            {
+                                "op": "abandon_task",
+                                "task_id": tid,
+                                "skipped": True,
+                                "reason": "Task is already abandoned",
+                            }
+                        )
+                        continue
+
+                    abandon_reason = str(raw_mut.get("reason") or reason or "Abandoned").strip()[:MAX_TEXT_LEN]
+                    target["stage"] = "abandoned"
+                    target["abandoned_reason"] = abandon_reason
                     self._client.hset(
                         f"discord:task_meta:{tid}",
                         mapping={
@@ -990,55 +1207,163 @@ class PlanManager:
                             "updated_at": now,
                         },
                     )
-                    self._rewire_abandoned_dependency(tasks, t, now)
-                    abandoned_ids.append(tid)
-                applied.append(
-                    {
-                        "op": "abandon_remaining",
-                        "abandoned_task_ids": abandoned_ids,
-                        "reason": abandon_reason,
-                        "skipped": False,
-                    }
-                )
+                    rewired_ids = self._rewire_abandoned_dependency(tasks, target, now)
+                    applied.append(
+                        {
+                            "op": "abandon_task",
+                            "task_id": tid,
+                            "reason": abandon_reason,
+                            "rewired_task_ids": rewired_ids,
+                            "skipped": False,
+                        }
+                    )
 
-            else:
-                applied.append(
-                    {
-                        "op": op or "unknown",
-                        "skipped": True,
-                        "reason": f"Unsupported mutation op: {op!r}",
-                    }
-                )
+                elif op == "abandon_remaining":
+                    abandon_reason = str(
+                        raw_mut.get("reason") or reason or "Remaining stages abandoned"
+                    ).strip()[:MAX_TEXT_LEN]
+                    abandoned_ids: list[str] = []
+                    for t in tasks:
+                        if str(t.get("stage") or "planned") != "planned":
+                            continue
+                        tid = str(t["task_id"])
+                        t["stage"] = "abandoned"
+                        t["abandoned_reason"] = abandon_reason
+                        self._client.hset(
+                            f"discord:task_meta:{tid}",
+                            mapping={
+                                "stage": "abandoned",
+                                "abandoned_reason": abandon_reason,
+                                "updated_at": now,
+                            },
+                        )
+                        self._rewire_abandoned_dependency(tasks, t, now)
+                        abandoned_ids.append(tid)
+                    if not abandoned_ids:
+                        applied.append(
+                            {
+                                "op": "abandon_remaining",
+                                "abandoned_task_ids": [],
+                                "reason": "No planned tasks remaining to abandon",
+                                "skipped": True,
+                            }
+                        )
+                        continue
+                    applied.append(
+                        {
+                            "op": "abandon_remaining",
+                            "abandoned_task_ids": abandoned_ids,
+                            "reason": abandon_reason,
+                            "skipped": False,
+                        }
+                    )
 
-        plan["tasks"] = tasks
-        plan["status"] = _compute_plan_status(
-            tasks,
-            auto_advance=bool(plan.get("auto_advance", True)),
-        )
-        plan["version"] = int(plan.get("version") or 1) + 1
-        plan["updated_at"] = now
+                elif op == "reorder_tasks":
+                    raw_order = raw_mut.get("order")
+                    if not isinstance(raw_order, list) or not raw_order:
+                        applied.append(
+                            {
+                                "op": "reorder_tasks",
+                                "skipped": True,
+                                "reason": "Missing or empty 'order' list",
+                            }
+                        )
+                        continue
+                    old_ids = [str(t["task_id"]) for t in tasks]
+                    reordered: list[dict[str, Any]] = []
+                    seen_tids: set[str] = set()
+                    for ref in raw_order:
+                        matched = _find_task(ref)
+                        if matched is None:
+                            continue
+                        mtid = str(matched["task_id"])
+                        if mtid in seen_tids:
+                            continue
+                        seen_tids.add(mtid)
+                        reordered.append(matched)
+                    if not reordered:
+                        applied.append(
+                            {
+                                "op": "reorder_tasks",
+                                "skipped": True,
+                                "reason": "No matching tasks found in 'order'",
+                            }
+                        )
+                        continue
+                    for t in tasks:
+                        mtid = str(t["task_id"])
+                        if mtid not in seen_tids:
+                            seen_tids.add(mtid)
+                            reordered.append(t)
+                    new_ids = [str(t["task_id"]) for t in reordered]
+                    if new_ids == old_ids:
+                        applied.append(
+                            {
+                                "op": "reorder_tasks",
+                                "order": new_ids,
+                                "skipped": True,
+                                "reason": "Task order unchanged",
+                            }
+                        )
+                        continue
+                    tasks[:] = reordered
+                    for idx, t in enumerate(tasks, start=1):
+                        t["order"] = idx
+                    applied.append(
+                        {
+                            "op": "reorder_tasks",
+                            "order": new_ids,
+                            "skipped": False,
+                        }
+                    )
 
-        revision: dict[str, Any] = {
-            "version": plan["version"],
-            "timestamp_utc": now,
-            "actor": str(actor or "planner"),
-            "reason": str(reason or "").strip(),
-            "mutations": applied,
-            "applied_mutations": applied,
-        }
-        self._append_revision(plan_id, revision)
-        self._save_plan_raw(plan)
-        self._publish_event(
-            {
-                "type": "plan_mutated",
-                "plan_id": plan_id,
+                else:
+                    applied.append(
+                        {
+                            "op": op or "unknown",
+                            "skipped": True,
+                            "reason": f"Unsupported mutation op: {op!r}",
+                        }
+                    )
+
+            effective = [m for m in applied if not m.get("skipped")]
+            if not effective:
+                plan["revisions"] = self._load_revisions(plan_id)
+                return plan, []
+
+            plan["tasks"] = tasks
+            plan["status"] = _compute_plan_status(
+                tasks,
+                auto_advance=bool(plan.get("auto_advance", True)),
+            )
+            plan["version"] = int(plan.get("version") or 1) + 1
+            plan["updated_at"] = now
+
+            revision: dict[str, Any] = {
                 "version": plan["version"],
-                "status": plan["status"],
-                "actor": revision["actor"],
+                "timestamp_utc": now,
+                "actor": str(actor or "planner"),
+                "reason": str(reason or "").strip()[:MAX_TEXT_LEN],
+                "mutations": applied,
+                "applied_mutations": applied,
             }
-        )
-        plan["revisions"] = self._load_revisions(plan_id)
-        return plan, applied
+            if mode:
+                revision["mode"] = str(mode).strip()
+            if fallback_reason:
+                revision["fallback_reason"] = str(fallback_reason).strip()[:MAX_TEXT_LEN]
+            self._append_revision(plan_id, revision)
+            self._save_plan_raw(plan)
+            self._publish_event(
+                {
+                    "type": "plan_mutated",
+                    "plan_id": plan_id,
+                    "version": plan["version"],
+                    "status": plan["status"],
+                    "actor": revision["actor"],
+                }
+            )
+            plan["revisions"] = self._load_revisions(plan_id)
+            return plan, applied
 
     def next_ready_tasks(self, plan_id: str) -> list[dict[str, Any]]:
         """Return ordered `planned` tasks whose dependencies are all done/abandoned/external."""
@@ -1380,6 +1705,7 @@ def _validate_decompose_payload(
         "rationale": rationale,
         "tasks": normalized,
         "mode": "llm",
+        "fallback_reason": "",
     }
 
 
@@ -1395,9 +1721,13 @@ def decompose_goal_to_plan(
 ) -> dict[str, Any]:
     """Decompose a goal into a dependency-linked stage plan (LLM + heuristic fallback)."""
     root = Path(repo_root)
+    fallback_reason = ""
     if use_llm:
         agy_bin = resolve_agy_bin()
-        if agy_bin:
+        if not agy_bin:
+            fallback_reason = "agy binary not found"
+            logger.warning("decompose_goal_to_plan falling back to heuristic: %s", fallback_reason)
+        else:
             prompt = _build_decompose_llm_prompt(
                 goal,
                 clarify_answers=clarify_answers,
@@ -1421,26 +1751,47 @@ def decompose_goal_to_plan(
                     timeout=timeout_sec,
                     check=False,
                 )
-                if proc.returncode == 0 and proc.stdout:
+                if proc.returncode != 0:
+                    stderr_snip = (proc.stderr or "").strip()[:200]
+                    fallback_reason = f"LLM exited with code {proc.returncode}" + (
+                        f": {stderr_snip}" if stderr_snip else ""
+                    )
+                    logger.warning("decompose_goal_to_plan falling back to heuristic: %s", fallback_reason)
+                elif not proc.stdout:
+                    fallback_reason = "LLM returned empty stdout"
+                    logger.warning("decompose_goal_to_plan falling back to heuristic: %s", fallback_reason)
+                else:
                     parsed = _extract_llm_json(proc.stdout, "tasks")
-                    if parsed:
+                    if not parsed:
+                        fallback_reason = "LLM output failed JSON extraction"
+                        logger.warning("decompose_goal_to_plan falling back to heuristic: %s", fallback_reason)
+                    else:
                         validated = _validate_decompose_payload(
                             parsed,
                             goal,
                             max_tasks=max_tasks,
                         )
                         if validated is not None:
+                            validated["fallback_reason"] = ""
                             return validated
-            except (subprocess.TimeoutExpired, OSError, ValueError):
-                pass
+                        fallback_reason = "LLM output failed schema validation"
+                        logger.warning("decompose_goal_to_plan falling back to heuristic: %s", fallback_reason)
+            except subprocess.TimeoutExpired:
+                fallback_reason = f"LLM timed out after {timeout_sec}s"
+                logger.warning("decompose_goal_to_plan falling back to heuristic: %s", fallback_reason)
+            except (OSError, ValueError) as exc:
+                fallback_reason = f"LLM invocation error: {exc}"
+                logger.warning("decompose_goal_to_plan falling back to heuristic: %s", fallback_reason)
 
-    return _heuristic_decompose_goal(
+    res = _heuristic_decompose_goal(
         goal,
         root,
         clarify_answers=clarify_answers,
         project=project,
         max_tasks=max_tasks,
     )
+    res["fallback_reason"] = fallback_reason
+    return res
 
 
 def _tokenize_meaningful(text: str) -> set[str]:
@@ -1619,16 +1970,44 @@ def _heuristic_replan_remaining_tasks(
     }
 
 
+def _compact_handoff_for_prompt(handoff: Any) -> dict[str, Any] | None:
+    if not isinstance(handoff, dict):
+        return None
+    diff_stat = str(handoff.get("diff_stat") or "").strip()[:800]
+    summary = str(handoff.get("summary") or "").strip()[:800]
+    test_summary = str(handoff.get("test_summary") or "").strip()[:400]
+    raw_files = handoff.get("files_changed")
+    files_changed = [
+        str(f).strip()
+        for f in (raw_files if isinstance(raw_files, list) else [])
+        if str(f).strip()
+    ][:40]
+    if not (diff_stat or summary or files_changed or test_summary):
+        return None
+    out: dict[str, Any] = {}
+    if summary:
+        out["summary"] = summary
+    if files_changed:
+        out["files_changed"] = files_changed
+    if diff_stat:
+        out["diff_stat"] = diff_stat
+    if test_summary:
+        out["test_summary"] = test_summary
+    return out
+
+
 def _build_replan_llm_prompt(
     plan: dict[str, Any],
     *,
     trigger_reason: str = "",
     completed_task_summary: str = "",
+    completed_handoff: dict[str, Any] | None = None,
     user_feedback: str = "",
     repo_files: list[str] | None = None,
 ) -> str:
-    compact_tasks = [
-        {
+    compact_tasks: list[dict[str, Any]] = []
+    for t in (plan.get("tasks") or []):
+        entry: dict[str, Any] = {
             "task_id": t.get("task_id"),
             "order": t.get("order"),
             "title": t.get("title"),
@@ -1637,21 +2016,24 @@ def _build_replan_llm_prompt(
             "mode": t.get("mode"),
             "prompt": str(t.get("prompt") or "")[:400],
         }
-        for t in (plan.get("tasks") or [])
-    ]
-    payload = json.dumps(
-        {
-            "plan_id": plan.get("plan_id"),
-            "goal": plan.get("goal"),
-            "project": plan.get("project"),
-            "tasks": compact_tasks,
-            "trigger_reason": (trigger_reason or "").strip() or None,
-            "completed_task_summary": (completed_task_summary or "").strip() or None,
-            "user_feedback": (user_feedback or "").strip() or None,
-            "repo_files": list(repo_files)[:60] if repo_files else None,
-        },
-        ensure_ascii=False,
-    )
+        compact_ho = _compact_handoff_for_prompt(t.get("handoff"))
+        if compact_ho:
+            entry["handoff"] = compact_ho
+        compact_tasks.append(entry)
+
+    payload_obj: dict[str, Any] = {
+        "plan_id": plan.get("plan_id"),
+        "goal": plan.get("goal"),
+        "project": plan.get("project"),
+        "clarify_summary": str(plan.get("clarify_summary") or "").strip()[:1200] or None,
+        "tasks": compact_tasks,
+        "trigger_reason": (trigger_reason or "").strip() or None,
+        "completed_task_summary": (completed_task_summary or "").strip() or None,
+        "completed_handoff": _compact_handoff_for_prompt(completed_handoff),
+        "user_feedback": (user_feedback or "").strip() or None,
+        "repo_files": list(repo_files)[:60] if repo_files else None,
+    }
+    payload = json.dumps(payload_obj, ensure_ascii=False)
     return (
         "You are a staff technical lead reviewing a Living Plan after a milestone or user feedback.\n"
         "Do NOT run tools, edit files, or execute commands. Output ONLY one strict JSON object.\n\n"
@@ -1662,11 +2044,13 @@ def _build_replan_llm_prompt(
         '    {"op": "abandon_task", "task_id": "<planned task_id>", "reason": "<why>"},\n'
         '    {"op": "update_task", "task_id": "<planned task_id>", "title": "...", "prompt": "...", "mode": "single|experiment|auto", "depends_on": [...], "rationale": "..."},\n'
         '    {"op": "add_task", "title": "...", "prompt": "...", "depends_on": ["<task_id>"], "mode": "single|experiment|auto", "browser_verify": null, "rationale": "...", "after_task_id": null},\n'
+        '    {"op": "reorder_tasks", "order": ["<task_id_1>", "<task_id_2>"]},\n'
         '    {"op": "abandon_remaining", "reason": "<why>"}\n'
         "  ]\n"
         "}\n\n"
         "Rules:\n"
         "- ONLY target `planned` tasks with `update_task` or `abandon_task`; NEVER mutate `done` or `in_progress` tasks.\n"
+        "- Inspect completed stages' `handoff` (`files_changed`, `diff_stat`, `summary`) when refining remaining prompts so upcoming stages align with actual implemented files and contracts.\n"
         "- If the remaining plan is already sound and no changes are needed, return `mutations: []`.\n"
         "- Keep mutations minimal, surgical, and aligned with user feedback.\n\n"
         f"Input:\n{payload}\n"
@@ -1677,7 +2061,7 @@ def _validate_replan_payload(data: dict[str, Any]) -> dict[str, Any] | None:
     raw_muts = data.get("mutations")
     if not isinstance(raw_muts, list):
         return None
-    valid_ops = {"add_task", "update_task", "abandon_task", "abandon_remaining"}
+    valid_ops = {"add_task", "update_task", "abandon_task", "abandon_remaining", "reorder_tasks"}
     cleaned: list[dict[str, Any]] = []
     for item in raw_muts:
         if not isinstance(item, dict):
@@ -1693,12 +2077,14 @@ def _validate_replan_payload(data: dict[str, Any]) -> dict[str, Any] | None:
             cleaned.append(
                 {
                     "op": "add_task",
-                    "title": title or infer_task_name(prompt)[1],
-                    "prompt": prompt or title,
-                    "depends_on": list(item.get("depends_on") or []) if isinstance(item.get("depends_on"), list) else [],
+                    "title": (title or infer_task_name(prompt)[1])[:MAX_TITLE_LEN],
+                    "prompt": (prompt or title)[:MAX_PROMPT_LEN],
+                    "depends_on": list(item.get("depends_on") or [])[:MAX_DEPENDS_ON]
+                    if isinstance(item.get("depends_on"), list)
+                    else [],
                     "mode": _normalize_mode(item.get("mode"), default="auto"),
                     "browser_verify": _decode_optional_bool(item.get("browser_verify")),
-                    "rationale": str(item.get("rationale") or "").strip(),
+                    "rationale": str(item.get("rationale") or "").strip()[:MAX_TEXT_LEN],
                     "after_task_id": str(item.get("after_task_id")).strip() if item.get("after_task_id") else None,
                 }
             )
@@ -1719,16 +2105,27 @@ def _validate_replan_payload(data: dict[str, Any]) -> dict[str, Any] | None:
                 {
                     "op": "abandon_task",
                     "task_id": tid,
-                    "reason": str(item.get("reason") or "Abandoned during replan").strip(),
+                    "reason": str(item.get("reason") or "Abandoned during replan").strip()[:MAX_TEXT_LEN],
                 }
             )
         elif op == "abandon_remaining":
             cleaned.append(
                 {
                     "op": "abandon_remaining",
-                    "reason": str(item.get("reason") or "Remaining stages abandoned").strip(),
+                    "reason": str(item.get("reason") or "Remaining stages abandoned").strip()[:MAX_TEXT_LEN],
                 }
             )
+        elif op == "reorder_tasks":
+            raw_order = item.get("order")
+            if isinstance(raw_order, list):
+                order_ids = [str(x).strip() for x in raw_order if str(x).strip()]
+                if order_ids:
+                    cleaned.append(
+                        {
+                            "op": "reorder_tasks",
+                            "order": order_ids,
+                        }
+                    )
 
     summary = str(data.get("summary") or "").strip() or (
         f"Proposed {len(cleaned)} plan mutation(s)." if cleaned else "No replanning changes needed."
@@ -1737,6 +2134,7 @@ def _validate_replan_payload(data: dict[str, Any]) -> dict[str, Any] | None:
         "summary": summary,
         "mutations": cleaned,
         "mode": "llm",
+        "fallback_reason": "",
     }
 
 
@@ -1745,19 +2143,25 @@ def replan_remaining_tasks(
     *,
     trigger_reason: str = "",
     completed_task_summary: str = "",
+    completed_handoff: dict[str, Any] | None = None,
     user_feedback: str = "",
     repo_files: list[str] | None = None,
     use_llm: bool = True,
     timeout_sec: float = 25.0,
 ) -> dict[str, Any]:
     """Evaluate completed work / user feedback and return structured plan mutations."""
+    fallback_reason = ""
     if use_llm:
         agy_bin = resolve_agy_bin()
-        if agy_bin:
+        if not agy_bin:
+            fallback_reason = "agy binary not found"
+            logger.warning("replan_remaining_tasks falling back to heuristic: %s", fallback_reason)
+        else:
             prompt = _build_replan_llm_prompt(
                 plan,
                 trigger_reason=trigger_reason,
                 completed_task_summary=completed_task_summary,
+                completed_handoff=completed_handoff,
                 user_feedback=user_feedback,
                 repo_files=repo_files,
             )
@@ -1777,20 +2181,41 @@ def replan_remaining_tasks(
                     timeout=timeout_sec,
                     check=False,
                 )
-                if proc.returncode == 0 and proc.stdout:
+                if proc.returncode != 0:
+                    stderr_snip = (proc.stderr or "").strip()[:200]
+                    fallback_reason = f"LLM exited with code {proc.returncode}" + (
+                        f": {stderr_snip}" if stderr_snip else ""
+                    )
+                    logger.warning("replan_remaining_tasks falling back to heuristic: %s", fallback_reason)
+                elif not proc.stdout:
+                    fallback_reason = "LLM returned empty stdout"
+                    logger.warning("replan_remaining_tasks falling back to heuristic: %s", fallback_reason)
+                else:
                     parsed = _extract_llm_json(proc.stdout, "mutations")
-                    if parsed:
+                    if not parsed:
+                        fallback_reason = "LLM output failed JSON extraction"
+                        logger.warning("replan_remaining_tasks falling back to heuristic: %s", fallback_reason)
+                    else:
                         validated = _validate_replan_payload(parsed)
                         if validated is not None:
+                            validated["fallback_reason"] = ""
                             return validated
-            except (subprocess.TimeoutExpired, OSError, ValueError):
-                pass
+                        fallback_reason = "LLM output failed schema validation"
+                        logger.warning("replan_remaining_tasks falling back to heuristic: %s", fallback_reason)
+            except subprocess.TimeoutExpired:
+                fallback_reason = f"LLM timed out after {timeout_sec}s"
+                logger.warning("replan_remaining_tasks falling back to heuristic: %s", fallback_reason)
+            except (OSError, ValueError) as exc:
+                fallback_reason = f"LLM invocation error: {exc}"
+                logger.warning("replan_remaining_tasks falling back to heuristic: %s", fallback_reason)
 
-    return _heuristic_replan_remaining_tasks(
+    res = _heuristic_replan_remaining_tasks(
         plan,
         completed_task_summary=completed_task_summary,
         user_feedback=user_feedback,
     )
+    res["fallback_reason"] = fallback_reason
+    return res
 
 
 def format_plan_card_markdown(plan: dict[str, Any]) -> str:
@@ -1798,6 +2223,7 @@ def format_plan_card_markdown(plan: dict[str, Any]) -> str:
     plan_id = str(plan.get("plan_id") or "")
     title = str(plan.get("title") or plan.get("goal") or plan_id).strip()
     status = str(plan.get("status") or "active").strip()
+    status_label = status.replace("_", " ").title() if status else "Active"
     tasks = sorted(list(plan.get("tasks") or []), key=lambda t: int(t.get("order") or 0))
 
     non_abandoned = [t for t in tasks if str(t.get("stage") or "planned") != "abandoned"]
@@ -1812,36 +2238,34 @@ def format_plan_card_markdown(plan: dict[str, Any]) -> str:
     order_by_id = {str(t.get("task_id")): int(t.get("order") or idx) for idx, t in enumerate(tasks, start=1)}
 
     lines: list[str] = [
-        f"**Living Plan:** {title} (`{plan_id}`)",
-        f"**Status:** `{status}` · **Progress:** {progress_text}",
+        f"**{title}** — {status_label} · {progress_text}",
         "",
     ]
 
     for idx, t in enumerate(tasks, start=1):
-        stage = str(t.get("stage") or "planned")
+        stage = str(t.get("stage") or "planned").strip().lower()
         emoji = _STAGE_EMOJI.get(stage, "📋")
+        stage_label = _humanize_stage(stage)
         order = int(t.get("order") or idx)
         tid = str(t.get("task_id") or "")
         t_title = str(t.get("title") or tid)
         deps = [str(d) for d in (t.get("depends_on") or [])]
 
-        extras: list[str] = []
-        if deps:
-            dep_labels = [f"#{order_by_id[d]}" if d in order_by_id else f"`{d}`" for d in deps]
-            extras.append(f"deps: {', '.join(dep_labels)}")
-        mode = str(t.get("mode") or "auto")
-        if mode == "experiment":
-            extras.append("experiment")
-        if t.get("pr_url"):
-            extras.append(f"[PR]({t['pr_url']})")
-
-        suffix = f" ({' · '.join(extras)})" if extras else ""
         if stage == "abandoned":
             reason = str(t.get("abandoned_reason") or "").strip()
             reason_note = f" — _{reason}_" if reason else ""
-            lines.append(f"{emoji} **#{order}** ~~{t_title}~~ `{tid}`{reason_note}")
+            lines.append(f"{emoji} **#{order}** ~~{t_title}~~ · {stage_label}{reason_note}")
         else:
-            lines.append(f"{emoji} **#{order}** {t_title} (`{tid}`, `{stage}`){suffix}")
+            extras: list[str] = [stage_label]
+            if deps:
+                dep_labels = [f"#{order_by_id[d]}" if d in order_by_id else f"`{d}`" for d in deps]
+                extras.append(f"after {', '.join(dep_labels)}")
+            mode = str(t.get("mode") or "auto")
+            if mode == "experiment":
+                extras.append("experiment")
+            if t.get("pr_url"):
+                extras.append(f"[PR]({t['pr_url']})")
+            lines.append(f"{emoji} **#{order}** {t_title} — {' · '.join(extras)}")
 
     revisions = plan.get("revisions") or []
     if isinstance(revisions, list) and revisions:

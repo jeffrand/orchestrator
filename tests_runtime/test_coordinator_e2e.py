@@ -1746,3 +1746,295 @@ async def test_kill_on_plan_task_syncs_killed_and_replans_without_auto_advance(
         assert await bus.client.xlen(bus.discord_inbound_stream("kill-stg2-4002")) == 0
     finally:
         await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_plan_run_task_blocks_unmet_deps_supports_force_and_rejects_double_claim(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.planner import PlanManager
+
+    (temp_git_repo / "app.py").write_text("APP = 1\n", encoding="utf-8")
+    pm = PlanManager(redis_url)
+    plan = pm.create_plan(
+        goal="DAG dependency enforcement test",
+        project="dag-app",
+        repo_root=str(temp_git_repo),
+        thread_id="thread_dag_1",
+        owner_id="u1",
+        auto_advance=False,
+        tasks=[
+            {"task_id": "dag-s1-6001", "title": "Stage 1 Schema", "prompt": "Schema", "stage": "in_review", "depends_on": []},
+            {"task_id": "dag-s2-6002", "title": "Stage 2 API", "prompt": "API", "stage": "planned", "depends_on": ["dag-s1-6001"], "mode": "single"},
+            {"task_id": "dag-s3-6003", "title": "Stage 3 UI", "prompt": "UI", "stage": "planned", "depends_on": ["dag-s2-6002"], "mode": "single"},
+        ],
+    )
+    plan_id = plan["plan_id"]
+    executed: list[str] = []
+
+    async def fake_agy(
+        self: HostCoordinator,
+        prompt: str,
+        worktree: Any,
+        task_id: str,
+        track: str,
+        resume_session_id: str | None = None,
+    ) -> tuple[int, str, str]:
+        executed.append(task_id)
+        (worktree.path / f"{task_id}.py").write_text("OK = True\n", encoding="utf-8")
+        return 0, f"Done {task_id}", f"agy-{task_id}"
+
+    async def fake_draft_pr(self: HostCoordinator, *_a: Any, **_kw: Any) -> dict[str, str]:
+        return {"url": "https://github.com/org/repo/pull/601"}
+
+    monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: "/bin/agy"))
+    monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: None))
+    monkeypatch.setattr(HostCoordinator, "run_antigravity_streaming", fake_agy)
+    monkeypatch.setattr(HostCoordinator, "run_repo_tests", lambda self, _r, _w: None)
+    monkeypatch.setattr(HostCoordinator, "_ensure_draft_pr", fake_draft_pr)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    try:
+        # 1) Stage 2 blocked while Stage 1 is still in_review (not done)
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id="dag-s2-6002",
+                track="coordinator",
+                source="swarm",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Run Stage 2 early",
+                    command="plan_run_task",
+                    plan_id=plan_id,
+                    target_task_id="dag-s2-6002",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        await coord.drain_background_tasks()
+        assert executed == []
+        s2_out = await bus.client.xrange(bus.discord_outbound_stream("dag-s2-6002"), "-", "+")
+        blocked_env = TaskEventEnvelope.from_json(s2_out[-1][1]["envelope"])
+        assert blocked_env.kind == "blocked"
+        assert "Stage 1 Schema" in blocked_env.payload.summary
+
+        # 2) Mark Stage 1 done -> Stage 2 claims & executes once
+        pm.sync_task_stage("dag-s1-6001", "done")
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id="dag-s2-6002",
+                track="coordinator",
+                source="swarm",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Run Stage 2 now",
+                    command="plan_run_task",
+                    plan_id=plan_id,
+                    target_task_id="dag-s2-6002",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        await coord.drain_background_tasks()
+        assert executed == ["dag-s2-6002"]
+
+        # 3) Double-claim on Stage 2 rejected without launching duplicate agent
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id="dag-s2-6002",
+                track="coordinator",
+                source="swarm",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Run Stage 2 again",
+                    command="plan_run_task",
+                    plan_id=plan_id,
+                    target_task_id="dag-s2-6002",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        await coord.drain_background_tasks()
+        assert executed == ["dag-s2-6002"]
+        s2_out_after = await bus.client.xrange(bus.discord_outbound_stream("dag-s2-6002"), "-", "+")
+        dup_env = TaskEventEnvelope.from_json(s2_out_after[-1][1]["envelope"])
+        assert dup_env.kind == "status"
+        assert "already" in dup_env.payload.summary.lower()
+
+        # 4) Stage 3 with force=True bypasses unmet dependency on Stage 2 (still in_review)
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id="dag-s3-6003",
+                track="coordinator",
+                source="swarm",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Force Stage 3",
+                    command="plan_run_task",
+                    plan_id=plan_id,
+                    target_task_id="dag-s3-6003",
+                    force=True,
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        await coord.drain_background_tasks()
+        assert executed == ["dag-s2-6002", "dag-s3-6003"]
+    finally:
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_clarify_double_resume_guard_and_stage_handoff_context_injection(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.planner import PlanManager
+
+    tid = "clarify-guard-6101"
+    fake_clarify = {
+        "goal_summary": "Fullstack prompt directory with voting and admin moderation",
+        "questions": [
+            {
+                "id": 1,
+                "topic": "Storage",
+                "question": "SQLite or Postgres?",
+                "default": "SQLite with automatic schema migration.",
+            },
+            {
+                "id": 2,
+                "topic": "Auth",
+                "question": "Anonymous or OAuth?",
+                "default": "Anonymous voting with cookie dedupe.",
+            },
+        ],
+        "mode": "heuristic",
+    }
+    fake_decomp = {
+        "should_decompose": True,
+        "tasks": [
+            {"key": "s1", "title": "Stage 1 Core API", "prompt": "Build SQLite schema and REST API", "depends_on": [], "mode": "single"},
+            {"key": "s2", "title": "Stage 2 Voting UI", "prompt": "Build voting UI on top of REST API", "depends_on": ["s1"], "mode": "single"},
+        ],
+        "mode": "heuristic",
+    }
+    runner_prompts: list[str] = []
+
+    async def fake_agy(
+        self: HostCoordinator,
+        prompt: str,
+        worktree: Any,
+        task_id: str,
+        track: str,
+        resume_session_id: str | None = None,
+    ) -> tuple[int, str, str]:
+        runner_prompts.append(prompt)
+        (worktree.path / "api_server.py").write_text("ROUTES = ['/api/prompts']\n", encoding="utf-8")
+        return 0, "Built SQLite schema and /api/prompts endpoints.", "agy-clarify-s1"
+
+    async def fake_draft_pr(self: HostCoordinator, *_a: Any, **_kw: Any) -> dict[str, str]:
+        return {"url": "https://github.com/org/repo/pull/611"}
+
+    monkeypatch.setattr("orchestrator.coordinator.generate_clarifying_questions", lambda goal, **_kw: fake_clarify)
+    monkeypatch.setattr("orchestrator.coordinator.should_decompose_goal", lambda goal, repo: True)
+    monkeypatch.setattr("orchestrator.coordinator.decompose_goal_to_plan", lambda goal, repo, **_kw: fake_decomp)
+    monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: "/bin/agy"))
+    monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: None))
+    monkeypatch.setattr(HostCoordinator, "run_antigravity_streaming", fake_agy)
+    monkeypatch.setattr(HostCoordinator, "run_repo_tests", lambda self, _r, _w: None)
+    monkeypatch.setattr(HostCoordinator, "_ensure_draft_pr", fake_draft_pr)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    try:
+        # 1) Trigger clarify gate on greenfield repo
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Build a fullstack prompt directory with voting backend and frontend UI",
+                    command="task",
+                    mode="single",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        assert len(runner_prompts) == 0
+
+        # 2) First click on Build with Defaults -> decomposes into Living Plan with resolved clarify_summary + multi_stage=True
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Build with Defaults",
+                    command="clarify_build_defaults",
+                    raw_action="clarify_defaults",
+                ),
+            )
+        )
+        assert len(runner_prompts) == 1
+        assert "implement and test the full V1 end-to-end" not in runner_prompts[0]
+        assert "assigned stage's scope" in runner_prompts[0]
+
+        pm = PlanManager(redis_url)
+        plan = pm.find_plan_for_task(tid)
+        assert plan is not None
+        assert plan["clarify_summary"].strip() != "Build with Defaults"
+        assert "SQLite with automatic schema migration." in plan["clarify_summary"]
+        assert "Anonymous voting with cookie dedupe." in plan["clarify_summary"]
+
+        # Verify Stage 1 recorded handoff on in_review
+        s1_task = next(t for t in plan["tasks"] if t["task_id"] == tid)
+        s2_task = next(t for t in plan["tasks"] if t["task_id"] != tid)
+        assert isinstance(s1_task.get("handoff"), dict)
+        assert "api_server.py" in s1_task["handoff"].get("files_changed", [])
+
+        # 3) Second click on Build with Defaults MUST NOT double-resume even though original_prompt exists
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Build with Defaults",
+                    command="clarify_build_defaults",
+                    raw_action="clarify_defaults",
+                ),
+            )
+        )
+        assert len(runner_prompts) == 1
+        out_entries = await bus.client.xrange(bus.discord_outbound_stream(tid), "-", "+")
+        last_env = TaskEventEnvelope.from_json(out_entries[-1][1]["envelope"])
+        assert last_env.kind == "status"
+        assert "already resolved or not pending" in last_env.payload.summary
+
+        # 4) Verify Stage 2 prompt receives Stage 1's handoff (files_changed, diff_stat, summary) + plan clarify_summary
+        pm.sync_task_stage(tid, "done")
+        done_plan = pm.get_plan(plan["plan_id"])
+        assert done_plan is not None
+        s2_prompt = HostCoordinator._build_stage_execution_prompt(done_plan, s2_task)
+        assert "api_server.py" in s2_prompt
+        assert "Built SQLite schema and /api/prompts endpoints." in s2_prompt
+        assert "SQLite with automatic schema migration." in s2_prompt
+    finally:
+        await bus.close()

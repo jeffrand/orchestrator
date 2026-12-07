@@ -1243,10 +1243,10 @@ async def test_rich_status_embed_fields_and_visual_changelog_on_done(redis_url: 
             ],
         )
         fields_by_name = {f["name"]: f["value"] for f in embed["fields"]}
-        assert fields_by_name["Project Dashboard"] == "[Mission\u00a0Control\u00a0↗](https://demo.trycloudflare.com/projects/chirp)"
-        assert fields_by_name["Full Steps / Responses"] == f"[Transcript\u00a0↗](https://demo.trycloudflare.com/tasks/{tid})"
-        assert fields_by_name["Review PR"] == "[Open\u00a0PR\u00a0↗](https://github.com/org/repo/pull/99)"
-        assert fields_by_name["Live Preview"] == "[Live\u00a0Preview\u00a0↗](https://demo.trycloudflare.com/preview/rich-embed-1234/)"
+        assert fields_by_name["Project Dashboard"] == "[Mission Control ↗](https://demo.trycloudflare.com/projects/chirp)"
+        assert fields_by_name["Full Steps / Responses"] == f"[Transcript ↗](https://demo.trycloudflare.com/tasks/{tid})"
+        assert fields_by_name["Review PR"] == "[Open PR ↗](https://github.com/org/repo/pull/99)"
+        assert fields_by_name["Live Preview"] == "[Live Preview ↗](https://demo.trycloudflare.com/preview/rich-embed-1234/)"
         assert "Auto-repaired on Attempt 2" in fields_by_name["Self-Heal"]
         assert "Visual 9/10 · Layout 9/10 · Spec 9/10 (3 Personas)" in fields_by_name["UX & Persona Audit"]
         assert "track-a" in fields_by_name["Decision Brief"]
@@ -2334,6 +2334,218 @@ async def test_multi_task_thread_sync_picks_up_stage2_in_same_thread(redis_url: 
         assert gw.task_titles["stage2-2222"] == "Stage 2 Voting UI"
         assert posted_paths[-1] == "/api/v10/channels/thread_shared_42/messages"
         assert "Stage 2 Voting UI" in posted_bodies[-1]["embeds"][0]["title"]  # type: ignore[index]
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_discord_hardening_plan_routing_disabled_button_ascii_links_titles_and_clarify_ux(
+    redis_url: str,
+    tmp_path: Path,
+) -> None:
+    posted_bodies: list[dict[str, object]] = []
+    patched_msgs: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/callback"):
+            return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if "@original" in request.url.path:
+            return httpx.Response(200, json={"id": "msg_orig"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.method == "PATCH" and "/messages/" in request.url.path:
+            patched_msgs.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"id": "msg_patched"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.url.path.endswith("/messages"):
+            posted_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"id": f"msg_h_{len(posted_bodies) + 1}"},
+            headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"},
+        )
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="https://demo.trycloudflare.com",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest)
+
+    try:
+        # 1) _select_plan_active_task_id strict priority & never falls back to unstarted `planned` stage
+        assert DiscordGatewayClient._select_plan_active_task_id(
+            {
+                "tasks": [
+                    {"task_id": "t-done", "order": 1, "stage": "done"},
+                    {"task_id": "t-prog", "order": 2, "stage": "in_progress"},
+                    {"task_id": "t-rev", "order": 3, "stage": "in_review"},
+                    {"task_id": "t-wait", "order": 4, "stage": "waiting_for_input"},
+                    {"task_id": "t-plan", "order": 5, "stage": "planned"},
+                ]
+            }
+        ) == "t-wait"
+        assert DiscordGatewayClient._select_plan_active_task_id(
+            {
+                "tasks": [
+                    {"task_id": "t-done", "order": 1, "stage": "done"},
+                    {"task_id": "t-prog", "order": 2, "stage": "in_progress"},
+                    {"task_id": "t-rev", "order": 3, "stage": "in_review"},
+                    {"task_id": "t-plan", "order": 4, "stage": "planned"},
+                ]
+            }
+        ) == "t-rev"
+        assert DiscordGatewayClient._select_plan_active_task_id(
+            {
+                "tasks": [
+                    {"task_id": "t-done", "order": 1, "stage": "done"},
+                    {"task_id": "t-blk", "order": 2, "stage": "blocked"},
+                    {"task_id": "t-pend", "order": 3, "stage": "pending"},
+                    {"task_id": "t-plan", "order": 4, "stage": "planned"},
+                ]
+            }
+        ) == "t-pend"
+        assert DiscordGatewayClient._select_plan_active_task_id(
+            {
+                "tasks": [
+                    {"task_id": "t-done", "order": 1, "stage": "done"},
+                    {"task_id": "t-blk", "order": 2, "stage": "blocked"},
+                    {"task_id": "t-plan", "order": 3, "stage": "planned"},
+                ]
+            }
+        ) == "t-blk"
+        assert DiscordGatewayClient._select_plan_active_task_id(
+            {
+                "tasks": [
+                    {"task_id": "t-done-1", "order": 1, "stage": "done"},
+                    {"task_id": "t-done-2", "order": 2, "stage": "done"},
+                    {"task_id": "t-plan", "order": 3, "stage": "planned"},
+                ]
+            }
+        ) == "t-done-2"
+        assert DiscordGatewayClient._select_plan_active_task_id(
+            {
+                "tasks": [
+                    {"task_id": "t-plan-1", "order": 1, "stage": "planned"},
+                    {"task_id": "t-plan-2", "order": 2, "stage": "planned"},
+                ]
+            }
+        ) is None
+
+        # 2) _build_plan_embed disables Run Next Stage when ready_count == 0, enables when ready > 0, and uses ASCII space links
+        blocked_plan = {
+            "plan_id": "plan-ui-1111",
+            "project": "beacon",
+            "auto_advance": True,
+            "tasks": [
+                {"task_id": "s1", "order": 1, "title": "Core API", "stage": "in_progress", "depends_on": []},
+                {"task_id": "s2", "order": 2, "title": "Frontend", "stage": "planned", "depends_on": ["s1"]},
+            ],
+        }
+        embed_blocked, rows_blocked = gw._build_plan_embed(blocked_plan)
+        assert embed_blocked["fields"][0]["value"] == "[Mission Control ↗](https://demo.trycloudflare.com/projects/beacon)"
+        assert "\u00a0" not in json.dumps(embed_blocked)
+        assert rows_blocked[0]["components"][0]["label"] == "Run Next Stage"
+        assert rows_blocked[0]["components"][0]["disabled"] is True
+
+        ready_plan = {
+            "plan_id": "plan-ui-1111",
+            "project": "beacon",
+            "auto_advance": True,
+            "tasks": [
+                {"task_id": "s1", "order": 1, "title": "Core API", "stage": "done", "depends_on": []},
+                {"task_id": "s2", "order": 2, "title": "Frontend", "stage": "planned", "depends_on": ["s1"]},
+            ],
+        }
+        _, rows_ready = gw._build_plan_embed(ready_plan)
+        assert rows_ready[0]["components"][0]["disabled"] is False
+
+        # 3) sync_tracked_threads_from_redis unconditionally refreshes existing task_titles AND pump_outbound_once refreshes from plan_snapshot
+        gw.task_threads["stage1-9999"] = "thread_title_1"
+        gw.tracked_threads["thread_title_1"] = "stage1-9999"
+        gw.task_titles["stage1-9999"] = "Generic Old Title"
+        await bus.client.hset("discord:threads", "stage1-9999", "thread_title_1")
+        await bus.client.hset("discord:task_titles", "stage1-9999", "Decomposed Stage 1 API")
+        await gw.sync_tracked_threads_from_redis()
+        assert gw.task_titles["stage1-9999"] == "Decomposed Stage 1 API"
+
+        await bus.publish(
+            bus.discord_outbound_stream("stage1-9999"),
+            TaskEventEnvelope(
+                task_id="stage1-9999",
+                track="coordinator",
+                source="swarm",
+                kind="status",
+                actor=EventActor(type="agent", id="coordinator:planner"),
+                payload=EventPayload(
+                    summary="Plan updated",
+                    plan_id="plan-ui-1111",
+                    plan_snapshot={
+                        "plan_id": "plan-ui-1111",
+                        "project": "beacon",
+                        "tasks": [
+                            {"task_id": "stage1-9999", "order": 1, "title": "Snapshot Real Stage 1 Title", "stage": "in_progress", "depends_on": []},
+                        ],
+                    },
+                ),
+            ),
+        )
+        await gw.pump_outbound_once("stage1-9999")
+        assert gw.task_titles["stage1-9999"] == "Snapshot Real Stage 1 Title"
+
+        # 4) Clarify card puts <@owner_id> on the card message itself (no redundant second ping!) and tightens spacing
+        posted_bodies.clear()
+        clarify_tid = "clarify-ux-8888"
+        gw.task_threads[clarify_tid] = "thread_cux"
+        gw.tracked_threads["thread_cux"] = clarify_tid
+        gw.task_owners[clarify_tid] = "owner_cux"
+        gw.task_projects[clarify_tid] = "beacon"
+        await bus.publish(
+            bus.discord_outbound_stream(clarify_tid),
+            TaskEventEnvelope(
+                task_id=clarify_tid,
+                track="coordinator",
+                source="swarm",
+                kind="question",
+                actor=EventActor(type="agent", id="coordinator:clarifier"),
+                payload=EventPayload(
+                    summary="Clarify",
+                    workflow_status="waiting_for_input",
+                    clarify_plan={
+                        "goal_summary": "Beacon app",
+                        "questions": [
+                            {"id": 1, "topic": "DB", "question": "SQLite?", "default": "SQLite"},
+                            {"id": 2, "topic": "UI", "question": "Dark mode?", "default": "Yes"},
+                        ],
+                    },
+                ),
+            ),
+        )
+        assert await gw.pump_outbound_once(clarify_tid) == 1
+        assert len(posted_bodies) == 1  # No redundant second ping message!
+        assert posted_bodies[0]["content"] == "<@owner_cux>"
+        assert (posted_bodies[0].get("allowed_mentions") or {}).get("users") == ["owner_cux"]  # type: ignore[union-attr]
+        desc = posted_bodies[0]["embeds"][0]["description"]  # type: ignore[index]
+        assert "\n\n" not in desc
+        assert "\u00a0" not in json.dumps(posted_bodies[0])
+
+        # 5) Clicking Build with Defaults clears button row on clicked message
+        patched_msgs.clear()
+        await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_cdef_clear",
+                "token": "tok_cdef_clear",
+                "type": 3,
+                "channel_id": "thread_cux",
+                "message": {"id": "msg_clarify_8888"},
+                "member": {"user": {"id": "owner_cux"}},
+                "data": {"custom_id": f"orch_clarify_defaults:{clarify_tid}"},
+            },
+        )
+        assert patched_msgs and patched_msgs[-1].get("components") == []
     finally:
         await rest.close()
         await bus.close()

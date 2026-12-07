@@ -27,6 +27,7 @@ from orchestrator.agent_mcp import (
 from orchestrator.changelog import generate_visual_changelog
 from orchestrator.clarify import (
     format_clarify_card_text,
+    format_resolved_clarification_summary,
     generate_clarifying_questions,
     merge_clarification_into_prompt,
     needs_clarification,
@@ -350,11 +351,35 @@ class HostCoordinator:
         goal = str(plan.get("goal") or "").strip()
         clarify_summary = str(plan.get("clarify_summary") or "").strip()
 
-        done_stages = [
-            f"- Stage {t.get('order', '?')}: {t.get('title', t.get('task_id'))} (`{t.get('task_id')}`)"
-            for t in tasks
-            if t.get("stage") == "done" and t.get("task_id") != stage_task.get("task_id")
-        ]
+        done_stages: list[str] = []
+        for t in sorted(tasks, key=lambda item: int(item.get("order") or 0)):
+            if t.get("stage") != "done" or t.get("task_id") == stage_task.get("task_id"):
+                continue
+            entry_lines = [
+                f"- Stage {t.get('order', '?')}: {t.get('title', t.get('task_id'))} (`{t.get('task_id')}`)"
+            ]
+            handoff = t.get("handoff")
+            if isinstance(handoff, dict):
+                files_changed = [
+                    str(f).strip() for f in (handoff.get("files_changed") or []) if str(f).strip()
+                ]
+                diff_stat = str(handoff.get("diff_stat") or "").strip()
+                h_summary = str(handoff.get("summary") or "").strip()
+                h_tests = str(handoff.get("test_summary") or "").strip()
+                h_preview = str(handoff.get("preview_url") or "").strip()
+                if files_changed:
+                    files_str = ", ".join(f"`{f}`" for f in files_changed[:25])
+                    entry_lines.append(f"  - Files changed: {files_str}")
+                if diff_stat:
+                    compact_stat = " | ".join(ln.strip() for ln in diff_stat.splitlines() if ln.strip())
+                    entry_lines.append(f"  - Diff stat: {compact_stat[:350]}")
+                if h_summary:
+                    entry_lines.append(f"  - Summary: {h_summary[:500]}")
+                if h_tests:
+                    entry_lines.append(f"  - Tests: {h_tests[:200]}")
+                if h_preview:
+                    entry_lines.append(f"  - Preview: {h_preview}")
+            done_stages.append("\n".join(entry_lines))
         upcoming_stages = [
             f"- Stage {t.get('order', '?')}: {t.get('title', t.get('task_id'))} (`{t.get('task_id')}`)"
             for t in tasks
@@ -535,7 +560,7 @@ class HostCoordinator:
                 thread_id=resolved_thread_id,
                 owner_id=resolved_owner_id,
                 auto_advance=auto_advance,
-                clarify_summary=clarify_answers[:1500] if clarify_answers else "",
+                clarify_summary=clarify_answers[:2500] if clarify_answers else "",
             )
         except Exception:
             return None, None
@@ -574,16 +599,237 @@ class HostCoordinator:
         )
         return plan, plan["tasks"][0]
 
+    def _collect_worktree_changed_files(self, wt_path: Path) -> tuple[list[str], str]:
+        """Collect repo-relative changed/untracked files and diff_stat for a stage worktree."""
+        if not wt_path.is_dir():
+            return [], ""
+        skip_prefixes = (".artifacts/", ".worktrees/", ".git/", ".venv/", "__pycache__/", "node_modules/")
+        base_branch = self.config.github_base_branch or "main"
+
+        base_ref = ""
+        for cand in (f"origin/{base_branch}", base_branch, "HEAD~1"):
+            mb = self._run_subprocess_timeout(
+                ["git", "merge-base", "HEAD", cand],
+                cwd=wt_path,
+                timeout=15,
+            )
+            if mb.returncode == 0 and mb.stdout.strip():
+                base_ref = mb.stdout.strip()
+                break
+
+        files: list[str] = []
+        seen: set[str] = set()
+        if base_ref:
+            names_proc = self._run_subprocess_timeout(
+                ["git", "diff", "--name-only", base_ref],
+                cwd=wt_path,
+                timeout=30,
+            )
+            stat_proc = self._run_subprocess_timeout(
+                ["git", "diff", "--stat", base_ref],
+                cwd=wt_path,
+                timeout=30,
+            )
+        else:
+            names_proc = self._run_subprocess_timeout(
+                ["git", "diff", "--name-only"],
+                cwd=wt_path,
+                timeout=30,
+            )
+            stat_proc = self._run_subprocess_timeout(
+                ["git", "diff", "--stat"],
+                cwd=wt_path,
+                timeout=30,
+            )
+        for raw in (names_proc.stdout or "").splitlines():
+            rel = raw.strip()
+            if not rel or rel.startswith(skip_prefixes) or rel in seen:
+                continue
+            seen.add(rel)
+            files.append(rel)
+
+        untracked = self._run_subprocess_timeout(
+            ["git", "ls-files", "--others", "--exclude-standard"],
+            cwd=wt_path,
+            timeout=15,
+        )
+        for raw in (untracked.stdout or "").splitlines():
+            rel = raw.strip()
+            if not rel or rel.startswith(skip_prefixes) or rel in seen:
+                continue
+            seen.add(rel)
+            files.append(rel)
+
+        return files[:40], (stat_proc.stdout or "").strip()[:600]
+
+    @staticmethod
+    def _format_test_summary(test_proc: subprocess.CompletedProcess[str] | None) -> str:
+        if test_proc is None:
+            return ""
+        test_label = "npm test" if "npm" in str(test_proc.args) else "pytest -q"
+        tail = (test_proc.stdout or test_proc.stderr or "").strip()
+        last_line = tail.splitlines()[-1].strip() if tail else ""
+        base = f"{test_label}: exit {test_proc.returncode}"
+        return f"{base} ({last_line[:180]})" if last_line else base
+
+    async def _build_stage_handoff_dict(
+        self,
+        *,
+        wt_path: Path | None,
+        summary: str = "",
+        preview_url: str | None = None,
+        test_proc: subprocess.CompletedProcess[str] | None = None,
+        diff_stat_fallback: str = "",
+        test_summary_fallback: str = "",
+    ) -> dict[str, Any]:
+        files_changed: list[str] = []
+        branch_diff_stat = ""
+        if wt_path is not None and wt_path.is_dir():
+            try:
+                files_changed, branch_diff_stat = await asyncio.to_thread(
+                    self._collect_worktree_changed_files, wt_path
+                )
+            except Exception:
+                files_changed, branch_diff_stat = [], ""
+        test_summary = self._format_test_summary(test_proc) or str(test_summary_fallback or "").strip()
+        return {
+            "diff_stat": (branch_diff_stat or diff_stat_fallback or "").strip()[:600],
+            "files_changed": files_changed[:40],
+            "summary": self._strip_untrusted_tags(summary)[:1000],
+            "preview_url": str(preview_url or "").strip() or None,
+            "test_summary": test_summary[:400],
+        }
+
+    async def _record_stage_handoff(
+        self,
+        tid: str,
+        plan_id: str | None,
+        *,
+        wt_path: Path | None = None,
+        summary: str = "",
+        preview_url: str | None = None,
+        test_proc: subprocess.CompletedProcess[str] | None = None,
+        diff_stat_fallback: str = "",
+        test_summary_fallback: str = "",
+        prebuilt_handoff: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Persist a compact Stage Handoff dict onto the Living Plan task for downstream stages."""
+        pid = (plan_id or "").strip() or await self._get_task_plan_id(tid)
+        if not pid:
+            return None
+        try:
+            handoff = (
+                dict(prebuilt_handoff)
+                if isinstance(prebuilt_handoff, dict)
+                else await self._build_stage_handoff_dict(
+                    wt_path=wt_path,
+                    summary=summary,
+                    preview_url=preview_url,
+                    test_proc=test_proc,
+                    diff_stat_fallback=diff_stat_fallback,
+                    test_summary_fallback=test_summary_fallback,
+                )
+            )
+            if preview_url and not handoff.get("preview_url"):
+                handoff["preview_url"] = str(preview_url).strip()
+            pm = PlanManager(self.config.redis_url)
+            return await asyncio.to_thread(pm.record_stage_handoff, pid, tid, handoff)
+        except Exception:
+            return None
+
+    def _merge_branch_locally(
+        self,
+        repo_root: Path,
+        branch: str,
+        tid: str,
+        title: str = "",
+    ) -> tuple[bool, str]:
+        """Merge a task worktree branch cleanly into local base branch for local-only repos."""
+        base_branch = self.config.github_base_branch or "main"
+        status_proc = self._run_subprocess_timeout(
+            ["git", "-C", str(repo_root), "status", "--porcelain"],
+            cwd=repo_root,
+            timeout=15,
+        )
+        if status_proc.returncode != 0:
+            detail = (status_proc.stderr or status_proc.stdout).strip()[:200]
+            return False, f"git status failed: {detail}"
+
+        dirty_files: list[str] = []
+        for ln in status_proc.stdout.splitlines():
+            if not ln.strip():
+                continue
+            rel = ln[3:].strip().strip('"')
+            if " -> " in rel:
+                rel = rel.split(" -> ", 1)[1].strip().strip('"')
+            if rel.startswith((".orchestrator", ".worktrees", ".artifacts")):
+                continue
+            dirty_files.append(rel)
+        if dirty_files:
+            return (
+                False,
+                f"Base repo has uncommitted changes ({', '.join(dirty_files[:5])}); clean or commit them before approving.",
+            )
+
+        cur_proc = self._run_subprocess_timeout(
+            ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=repo_root,
+            timeout=15,
+        )
+        cur_branch = (cur_proc.stdout or "").strip()
+        if cur_branch != base_branch:
+            co_proc = self._run_subprocess_timeout(
+                ["git", "-C", str(repo_root), "checkout", base_branch],
+                cwd=repo_root,
+                timeout=30,
+            )
+            if co_proc.returncode != 0:
+                detail = (co_proc.stderr or co_proc.stdout).strip()[:240]
+                return False, f"Failed to checkout `{base_branch}`: {detail}"
+
+        clean_title = " ".join(self._strip_untrusted_tags(title or tid).splitlines()).strip()[:100]
+        merge_msg = f"Merge {tid}: {clean_title}" if clean_title and clean_title != tid else f"Merge {tid}"
+        merge_proc = self._run_subprocess_timeout(
+            ["git", "-C", str(repo_root), "merge", "--no-ff", branch, "-m", merge_msg],
+            cwd=repo_root,
+            timeout=60,
+        )
+        if merge_proc.returncode != 0:
+            detail = (merge_proc.stderr or merge_proc.stdout).strip()[:300]
+            self._run_subprocess_timeout(
+                ["git", "-C", str(repo_root), "merge", "--abort"],
+                cwd=repo_root,
+                timeout=15,
+            )
+            return False, f"Merge conflict or failure on `{base_branch}` (aborted cleanly): {detail}"
+        return True, base_branch
+
     async def _dispatch_planned_task(
         self,
         plan: dict[str, Any],
         next_task: dict[str, Any],
         *,
         actor_id: str = "coordinator:planner",
-    ) -> TaskEventEnvelope:
-        """Bind thread/meta for a planned stage, publish its IC-1 directive, and launch execution."""
+        force: bool = False,
+        already_claimed: bool = False,
+    ) -> TaskEventEnvelope | None:
+        """Atomically claim a planned stage, bind thread/meta, publish its IC-1 directive, and launch execution."""
         plan_id = str(plan["plan_id"])
         next_tid = str(next_task["task_id"])
+        if not already_claimed:
+            pm = PlanManager(self.config.redis_url)
+            claimed_plan, claimed_task, claim_err = await asyncio.to_thread(
+                pm.claim_task_for_dispatch,
+                plan_id,
+                next_tid,
+                force=force,
+            )
+            if claim_err or not claimed_task:
+                return None
+            if claimed_plan:
+                plan = claimed_plan
+            next_task = claimed_task
+
         proj_name = str(plan.get("project") or "")
         proj_repo_root = str(plan.get("repo_root") or self.config.repo_root)
         thread_id = str(plan.get("thread_id") or "").strip()
@@ -619,7 +865,8 @@ class HostCoordinator:
                 "pending_runner": stage_runner,
             },
         )
-        await self._sync_plan_stage(next_tid, "pending")
+        if str(next_task.get("stage") or "").strip().lower() != "pending":
+            await self._sync_plan_stage(next_tid, "pending")
 
         stage_prompt = self._build_stage_execution_prompt(plan, next_task)
         directive_env = TaskEventEnvelope(
@@ -723,13 +970,14 @@ class HostCoordinator:
                 ready = []
             if ready:
                 next_task = ready[0]
-                await self._dispatch_planned_task(updated_plan, next_task, actor_id=actor_id)
-                refreshed = await asyncio.to_thread(pm.get_plan, plan_id)
-                if refreshed:
-                    updated_plan = refreshed
-                notes.append(
-                    f"Auto-advancing to Stage {next_task.get('order', '?')}: **{next_task.get('title', next_task['task_id'])}** (`{next_task['task_id']}`)."
-                )
+                dispatched = await self._dispatch_planned_task(updated_plan, next_task, actor_id=actor_id)
+                if dispatched is not None:
+                    refreshed = await asyncio.to_thread(pm.get_plan, plan_id)
+                    if refreshed:
+                        updated_plan = refreshed
+                    notes.append(
+                        f"Auto-advancing to Stage {next_task.get('order', '?')}: **{next_task.get('title', next_task['task_id'])}** (`{next_task['task_id']}`)."
+                    )
 
         card_md = format_plan_card_markdown(updated_plan)
         summary_text = ("\n".join(notes) + "\n\n" + card_md) if notes else card_md
@@ -1534,7 +1782,7 @@ class HostCoordinator:
                 "--head",
                 branch,
                 "--base",
-                "main",
+                self.config.github_base_branch or "main",
                 "--title",
                 title[:72],
                 "--body",
@@ -2682,6 +2930,14 @@ class HostCoordinator:
             await self.bus.client.hset(f"discord:task_meta:{tid}", mapping=meta_mapping)
             wf_status = "in_review"
             kind = "verdict"
+            await self._record_stage_handoff(
+                tid,
+                task_plan_id,
+                wt_path=winner_wt,
+                summary=clean_summary,
+                preview_url=preview_url,
+                diff_stat_fallback=winner_out.diff_stat or "",
+            )
 
         await self._sync_plan_stage(
             tid,
@@ -2769,48 +3025,67 @@ class HostCoordinator:
                 )
                 return
             plan_id = str(plan["plan_id"])
-            target_task = next(
-                (t for t in (plan.get("tasks") or []) if isinstance(t, dict) and t.get("task_id") == target_tid),
-                None,
-            )
-            if not target_task:
-                await self.bus.publish(
-                    self.bus.discord_outbound_stream(tid),
-                    TaskEventEnvelope(
-                        task_id=tid,
-                        track="coordinator",
-                        source="swarm",
-                        kind="blocked",
-                        actor=EventActor(type="agent", id="coordinator:planner"),
-                        payload=EventPayload(
-                            summary=f"Task `{target_tid}` not found in Living Plan `{plan_id}`.",
-                            plan_id=plan_id,
-                            plan_snapshot=plan,
-                        ),
-                    ),
-                )
-                return
-            if target_task.get("stage") != "planned":
-                await self.bus.publish(
-                    self.bus.discord_outbound_stream(tid),
-                    TaskEventEnvelope(
-                        task_id=tid,
-                        track="coordinator",
-                        source="swarm",
-                        kind="status",
-                        actor=EventActor(type="agent", id="coordinator:planner"),
-                        payload=EventPayload(
-                            summary=f"Task `{target_tid}` is already `{target_task.get('stage')}` (not `planned`).\n\n{format_plan_card_markdown(plan)}",
-                            plan_id=plan_id,
-                            plan_snapshot=plan,
-                            project=plan.get("project"),
-                        ),
-                    ),
-                )
-                return
-            await self._dispatch_planned_task(plan, target_task, actor_id=env.actor.id or "coordinator:plan-run")
+            force_run = bool(extra.get("force") or opts_dict.get("force"))
             pm = PlanManager(self.config.redis_url)
-            refreshed = await asyncio.to_thread(pm.get_plan, plan_id) or plan
+            claimed_plan, claimed_task, claim_err = await asyncio.to_thread(
+                pm.claim_task_for_dispatch,
+                plan_id,
+                target_tid,
+                force=force_run,
+            )
+            if claim_err or not claimed_task:
+                latest_plan = claimed_plan or (await asyncio.to_thread(pm.get_plan, plan_id)) or plan
+                existing_task = next(
+                    (t for t in (latest_plan.get("tasks") or []) if isinstance(t, dict) and t.get("task_id") == target_tid),
+                    None,
+                )
+                unmet: list[dict[str, Any]] = []
+                if existing_task is not None and not force_run:
+                    try:
+                        unmet = await asyncio.to_thread(pm.unmet_dependencies, plan_id, target_tid)
+                    except Exception:
+                        unmet = []
+                if unmet:
+                    unmet_labels = ", ".join(
+                        f"Stage {u.get('order', '?')}: {u.get('title') or u.get('task_id')} (`{u.get('task_id')}`, `{u.get('stage', 'planned')}`)"
+                        for u in unmet
+                    )
+                    notice = (
+                        f"Cannot start `{target_tid}` yet — upstream dependencies must complete first: {unmet_labels}."
+                        + (f" ({claim_err})" if claim_err and claim_err not in unmet_labels else "")
+                    )
+                    notice_kind = "blocked"
+                elif existing_task is not None and str(existing_task.get("stage") or "") != "planned":
+                    notice = claim_err or f"Task `{target_tid}` is already `{existing_task.get('stage')}` (not `planned`)."
+                    notice_kind = "status"
+                else:
+                    notice = claim_err or f"Task `{target_tid}` not found or cannot be claimed in Living Plan `{plan_id}`."
+                    notice_kind = "blocked"
+                await self.bus.publish(
+                    self.bus.discord_outbound_stream(tid),
+                    TaskEventEnvelope(
+                        task_id=tid,
+                        track="coordinator",
+                        source="swarm",
+                        kind=notice_kind,
+                        actor=EventActor(type="agent", id="coordinator:planner"),
+                        payload=EventPayload(
+                            summary=f"{notice}\n\n{format_plan_card_markdown(latest_plan)}",
+                            plan_id=plan_id,
+                            plan_snapshot=latest_plan,
+                            project=latest_plan.get("project"),
+                        ),
+                    ),
+                )
+                return
+            await self._dispatch_planned_task(
+                claimed_plan or plan,
+                claimed_task,
+                actor_id=env.actor.id or "coordinator:plan-run",
+                force=force_run,
+                already_claimed=True,
+            )
+            refreshed = await asyncio.to_thread(pm.get_plan, plan_id) or claimed_plan or plan
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
                 TaskEventEnvelope(
@@ -2821,7 +3096,7 @@ class HostCoordinator:
                     actor=EventActor(type="agent", id="coordinator:planner"),
                     payload=EventPayload(
                         summary=(
-                            f"Launching Stage {target_task.get('order', '?')}: **{target_task.get('title', target_tid)}** (`{target_tid}`).\n\n"
+                            f"Launching Stage {claimed_task.get('order', '?')}: **{claimed_task.get('title', target_tid)}** (`{target_tid}`).\n\n"
                             f"{format_plan_card_markdown(refreshed)}"
                         ),
                         workflow_status="in_progress",
@@ -2870,8 +3145,29 @@ class HostCoordinator:
                 )
                 return
             next_task = ready[0]
-            await self._dispatch_planned_task(plan, next_task, actor_id=env.actor.id or "coordinator:plan-advance")
+            dispatched = await self._dispatch_planned_task(plan, next_task, actor_id=env.actor.id or "coordinator:plan-advance")
             refreshed = await asyncio.to_thread(pm.get_plan, plan_id) or plan
+            if dispatched is None:
+                await self.bus.publish(
+                    self.bus.discord_outbound_stream(tid),
+                    TaskEventEnvelope(
+                        task_id=tid,
+                        track="coordinator",
+                        source="swarm",
+                        kind="status",
+                        actor=EventActor(type="agent", id="coordinator:planner"),
+                        payload=EventPayload(
+                            summary=(
+                                f"Stage `{next_task['task_id']}` could not be claimed (already running or blocked).\n\n"
+                                f"{format_plan_card_markdown(refreshed)}"
+                            ),
+                            plan_id=plan_id,
+                            plan_snapshot=refreshed,
+                            project=refreshed.get("project"),
+                        ),
+                    ),
+                )
+                return
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
                 TaskEventEnvelope(
@@ -3006,10 +3302,16 @@ class HostCoordinator:
             return
 
         # Resolve Pre-Build Clarify Gate (either Build with Defaults button OR thread reply / steer)
+        clarified_already = bool(extra.get("clarified")) or str(meta.get("clarified") or "") == "1"
         is_clarify_defaults = cmd == "clarify_build_defaults" or raw_action == "clarify_defaults"
         is_clarify_resume = (
-            (is_clarify_defaults and (clarify_pending or bool(meta.get("original_prompt"))))
-            or (clarify_pending and (cmd in {"steer", "thread_reply"} or raw_action == "thread_reply"))
+            clarify_pending
+            and not clarified_already
+            and (
+                is_clarify_defaults
+                or cmd in {"steer", "thread_reply"}
+                or raw_action == "thread_reply"
+            )
         )
         if is_clarify_defaults and not is_clarify_resume:
             await self.bus.publish(
@@ -3036,7 +3338,6 @@ class HostCoordinator:
         task_parent_id = str(extra.get("parent_task_id") or "")
         task_depends_on = extra.get("depends_on") if isinstance(extra.get("depends_on"), list) else []
         task_project = str(extra.get("project") or "")
-        clarified_already = bool(extra.get("clarified")) or str(meta.get("clarified") or "") == "1"
         is_feedback = bool(extra.get("feedback_mode"))
 
         if is_clarify_resume:
@@ -3068,21 +3369,19 @@ class HostCoordinator:
 
             if is_clarify_defaults:
                 user_answers: str | None = None
+                clean_user_answers: str | None = None
             else:
                 raw_reply = (env.payload.summary or "").strip()
                 clean_reply = self._strip_untrusted_tags(raw_reply)
                 user_answers = raw_reply if clean_reply else None
+                clean_user_answers = clean_reply or None
 
-            user_prompt = merge_clarification_into_prompt(
-                original_prompt_to_persist,
-                saved_plan,
-                user_answers,
-            )
             cmd = "task"
             clarified_already = True
             is_feedback = False
 
             # Post-Clarify dynamic decomposition into a Living Plan when goal warrants multi-stage work
+            decomposed_stage1 = False
             if not task_plan_id:
                 clean_orig_for_plan = self._strip_untrusted_tags(original_prompt_to_persist)
                 try:
@@ -3095,10 +3394,9 @@ class HostCoordinator:
                         or (await self.bus.client.hget("discord:task_projects", tid))
                         or repo_root.name
                     )
-                    clarify_answers_txt = (
-                        self._strip_untrusted_tags(user_answers)
-                        if isinstance(user_answers, str) and user_answers.strip()
-                        else "Build with Defaults"
+                    resolved_clarify_summary = format_resolved_clarification_summary(
+                        saved_plan,
+                        clean_user_answers,
                     )
                     living_plan, stage1 = await self._create_and_start_living_plan(
                         tid,
@@ -3107,24 +3405,38 @@ class HostCoordinator:
                         proj_repo_root=repo_root,
                         thread_id=str(extra.get("thread_id") or "") or None,
                         owner_id=env.actor.id if env.actor.type == "human" else None,
-                        clarify_answers=clarify_answers_txt,
+                        clarify_answers=resolved_clarify_summary,
                         auto_advance=True,
                         explicit_plan=False,
                         runner=task_runner,
                         explicit_bv=explicit_bv,
                     )
                     if living_plan and stage1:
+                        decomposed_stage1 = True
                         task_plan_id = str(living_plan["plan_id"])
                         meta["plan_id"] = task_plan_id
+                        stage1_base_context = merge_clarification_into_prompt(
+                            original_prompt_to_persist,
+                            saved_plan,
+                            user_answers,
+                            multi_stage=True,
+                        )
                         user_prompt = self._build_stage_execution_prompt(
                             living_plan,
                             stage1,
-                            base_context=user_prompt,
+                            base_context=stage1_base_context,
                         )
                         if task_mode == "auto" and stage1.get("mode"):
                             task_mode = str(stage1["mode"])
                         if explicit_bv is None and stage1.get("browser_verify") is not None:
                             explicit_bv = stage1.get("browser_verify")
+
+            if not decomposed_stage1:
+                user_prompt = merge_clarification_into_prompt(
+                    original_prompt_to_persist,
+                    saved_plan,
+                    user_answers,
+                )
 
         if cmd == "plan":
             plan_goal = self._strip_untrusted_tags(str(opts_dict.get("goal") or env.payload.summary or ""))
@@ -3473,11 +3785,24 @@ class HostCoordinator:
                 "last_summary": self._strip_untrusted_tags(output_text or clean_prompt)[:1500],
                 "diff_stat": diff_stat.stdout.strip()[:400],
             }
+            if test_proc is not None:
+                meta_mapping["test_summary"] = self._format_test_summary(test_proc)[:400]
             if applied_learnings:
                 meta_mapping["applied_learnings"] = json.dumps(applied_learnings)
             if incident_id:
                 meta_mapping["incident_id"] = incident_id
             await self.bus.client.hset(f"discord:task_meta:{tid}", mapping=meta_mapping)
+
+            if wf_status == "in_review":
+                await self._record_stage_handoff(
+                    tid,
+                    task_plan_id,
+                    wt_path=handle.path,
+                    summary=output_text or clean_prompt,
+                    preview_url=preview_url,
+                    test_proc=test_proc,
+                    diff_stat_fallback=diff_stat.stdout.strip(),
+                )
 
             if cmd == "heal" and incident_id:
                 try:
@@ -3690,101 +4015,194 @@ class HostCoordinator:
                 )
                 return
             branch = wt_mgr.branch_name(tid, track)
+            base_branch = self.config.github_base_branch or "main"
             pr_note = ""
             pr_url = ""
             pr_merged = False
+            local_merged = False
             preview_url: str | None = None
-            gh_bin = shutil.which("gh")
-            if pushed and gh_bin:
-                view_proc = await asyncio.to_thread(
-                    self._run_subprocess_timeout,
-                    [gh_bin, "pr", "view", branch, "--json", "url,isDraft,state"],
-                    cwd=wt_path,
-                    timeout=60,
-                )
-                is_draft = False
-                pr_state = ""
-                if view_proc.returncode == 0 and view_proc.stdout.strip():
-                    try:
-                        info = json.loads(view_proc.stdout)
-                        pr_url = str(info.get("url") or "")
-                        is_draft = bool(info.get("isDraft"))
-                        pr_state = str(info.get("state") or "").upper()
-                    except json.JSONDecodeError:
-                        pass
-                if not pr_url:
-                    pr_proc = await asyncio.to_thread(
-                        self._run_subprocess_timeout,
-                        [
-                            gh_bin,
-                            "pr",
-                            "create",
-                            "--head",
-                            branch,
-                            "--base",
-                            "main",
-                            "--title",
-                            f"[{tid}] Automated PR",
-                            "--body",
-                            f"Approved via Discord for `{tid}`.",
-                        ],
-                        cwd=wt_path,
-                        timeout=90,
-                    )
-                    if pr_proc.returncode == 0 and pr_proc.stdout.strip():
-                        pr_url = pr_proc.stdout.strip().splitlines()[-1]
-                if pr_url:
-                    if pr_state == "MERGED":
-                        pr_merged = True
-                        pr_note = f"\nPR already merged: {pr_url}"
-                    else:
-                        if is_draft:
-                            await asyncio.to_thread(
-                                self._run_subprocess_timeout,
-                                [gh_bin, "pr", "ready", branch],
-                                cwd=wt_path,
-                                timeout=90,
-                            )
-                        merge_proc = await asyncio.to_thread(
-                            self._run_subprocess_timeout,
-                            [gh_bin, "pr", "merge", branch, "--squash", "--delete-branch"],
-                            cwd=wt_path,
-                            timeout=90,
-                        )
-                        if merge_proc.returncode == 0:
-                            pr_merged = True
-                            await asyncio.to_thread(self._sync_and_resolve_base_ref, repo_root)
-                            project_name = str(
-                                extra.get("project")
-                                or (await self.bus.client.hget("discord:task_projects", tid))
-                                or repo_root.name
-                            )
-                            preview_url = await self._best_effort_start_preview(
-                                project_name, repo_root, project_name=project_name, restart=True
-                            )
-                            pr_note = f"\nPR merged: {pr_url}"
-                        else:
-                            pr_note = f"\nPR ready: {pr_url} (auto-merge skipped: {(merge_proc.stderr or merge_proc.stdout).strip()[:160]})"
-            elif pushed:
-                pr_note = f"\nBranch pushed: `{branch}` (install/auth `gh` for auto-PR creation)"
-
-            await self._best_effort_stop_preview(tid)
-            if pr_merged:
-                await self._update_task_incident_status(tid, "resolved", pr_url=pr_url or None)
-
             changelog_entry: dict[str, Any] | None = None
-            if pushed:
+            gh_bin = shutil.which("gh")
+
+            has_origin = pushed
+            if not has_origin:
+                remote_proc = await asyncio.to_thread(
+                    self._run_subprocess_timeout,
+                    ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
+                    cwd=repo_root,
+                    timeout=15,
+                )
+                has_origin = remote_proc.returncode == 0 and bool(remote_proc.stdout.strip())
+
+            pre_merge_handoff: dict[str, Any] | None = None
+            if task_plan_id:
+                pre_merge_handoff = await self._build_stage_handoff_dict(
+                    wt_path=wt_path,
+                    summary=str(meta.get("last_summary") or "") or f"Approved `{tid}` (commit `{sha}`).",
+                    preview_url=None,
+                    diff_stat_fallback=str(meta.get("diff_stat") or ""),
+                    test_summary_fallback=str(meta.get("test_summary") or ""),
+                )
+
+            if not has_origin:
+                saved_title = await self.bus.client.hget("discord:task_titles", tid)
+                local_merge_title = self._strip_untrusted_tags(
+                    str(saved_title or meta.get("title") or tid)
+                )
                 changelog_entry = await self._build_approval_changelog(
                     repo_root,
                     wt_path,
                     tid,
                     track,
-                    sha=sha,
+                    sha=sha or "",
+                    pr_url=None,
+                    preview_url=None,
+                )
+                ok_merge, merge_detail = await asyncio.to_thread(
+                    self._merge_branch_locally,
+                    repo_root,
+                    branch,
+                    tid,
+                    local_merge_title,
+                )
+                if not ok_merge:
+                    await self._sync_plan_stage(tid, "blocked")
+                    await self.bus.publish(
+                        self.bus.discord_outbound_stream(tid),
+                        TaskEventEnvelope(
+                            task_id=tid,
+                            track=track,
+                            source="swarm",
+                            kind="blocked",
+                            actor=EventActor(type="agent", id="coordinator"),
+                            payload=EventPayload(
+                                summary=f"Cannot merge `{tid}` locally into `{base_branch}`: {merge_detail}",
+                                workflow_status="blocked",
+                                plan_id=task_plan_id,
+                            ),
+                        ),
+                    )
+                    return
+                local_merged = True
+                try:
+                    await asyncio.to_thread(wt_mgr.remove_worktree, tid, track, True)
+                except Exception:
+                    try:
+                        await asyncio.to_thread(wt_mgr.park_task_worktrees, tid)
+                    except Exception:
+                        pass
+                await self._best_effort_stop_preview(tid)
+                project_name = str(
+                    extra.get("project")
+                    or (await self.bus.client.hget("discord:task_projects", tid))
+                    or repo_root.name
+                )
+                preview_url = await self._best_effort_start_preview(
+                    project_name, repo_root, project_name=project_name, restart=True
+                )
+                if preview_url and isinstance(changelog_entry, dict):
+                    changelog_entry["preview_url"] = preview_url
+                await self._update_task_incident_status(tid, "resolved", pr_url=None)
+                pr_note = f"\nMerged locally into `{merge_detail}` (local-only repo)."
+            else:
+                if pushed and gh_bin:
+                    view_proc = await asyncio.to_thread(
+                        self._run_subprocess_timeout,
+                        [gh_bin, "pr", "view", branch, "--json", "url,isDraft,state"],
+                        cwd=wt_path,
+                        timeout=60,
+                    )
+                    is_draft = False
+                    pr_state = ""
+                    if view_proc.returncode == 0 and view_proc.stdout.strip():
+                        try:
+                            info = json.loads(view_proc.stdout)
+                            pr_url = str(info.get("url") or "")
+                            is_draft = bool(info.get("isDraft"))
+                            pr_state = str(info.get("state") or "").upper()
+                        except json.JSONDecodeError:
+                            pass
+                    if not pr_url:
+                        pr_proc = await asyncio.to_thread(
+                            self._run_subprocess_timeout,
+                            [
+                                gh_bin,
+                                "pr",
+                                "create",
+                                "--head",
+                                branch,
+                                "--base",
+                                base_branch,
+                                "--title",
+                                f"[{tid}] Automated PR",
+                                "--body",
+                                f"Approved via Discord for `{tid}`.",
+                            ],
+                            cwd=wt_path,
+                            timeout=90,
+                        )
+                        if pr_proc.returncode == 0 and pr_proc.stdout.strip():
+                            pr_url = pr_proc.stdout.strip().splitlines()[-1]
+                    if pr_url:
+                        if pr_state == "MERGED":
+                            pr_merged = True
+                            pr_note = f"\nPR already merged: {pr_url}"
+                        else:
+                            if is_draft:
+                                await asyncio.to_thread(
+                                    self._run_subprocess_timeout,
+                                    [gh_bin, "pr", "ready", branch],
+                                    cwd=wt_path,
+                                    timeout=90,
+                                )
+                            merge_proc = await asyncio.to_thread(
+                                self._run_subprocess_timeout,
+                                [gh_bin, "pr", "merge", branch, "--squash", "--delete-branch"],
+                                cwd=wt_path,
+                                timeout=90,
+                            )
+                            if merge_proc.returncode == 0:
+                                pr_merged = True
+                                await asyncio.to_thread(self._sync_and_resolve_base_ref, repo_root)
+                                project_name = str(
+                                    extra.get("project")
+                                    or (await self.bus.client.hget("discord:task_projects", tid))
+                                    or repo_root.name
+                                )
+                                preview_url = await self._best_effort_start_preview(
+                                    project_name, repo_root, project_name=project_name, restart=True
+                                )
+                                pr_note = f"\nPR merged: {pr_url}"
+                            else:
+                                pr_note = f"\nPR ready: {pr_url} (auto-merge skipped: {(merge_proc.stderr or merge_proc.stdout).strip()[:160]})"
+                elif pushed:
+                    pr_note = f"\nBranch pushed: `{branch}` (install/auth `gh` for auto-PR creation)"
+
+                await self._best_effort_stop_preview(tid)
+                if pr_merged:
+                    await self._update_task_incident_status(tid, "resolved", pr_url=pr_url or None)
+
+            merged_or_complete = bool(local_merged or (pushed and (pr_merged or not gh_bin)))
+            if merged_or_complete and changelog_entry is None:
+                changelog_entry = await self._build_approval_changelog(
+                    repo_root,
+                    wt_path,
+                    tid,
+                    track,
+                    sha=sha or "",
                     pr_url=pr_url or None,
                     preview_url=preview_url,
                 )
 
-            approve_wf_status = "done" if pushed else "re_integrating"
+            if merged_or_complete and task_plan_id and pre_merge_handoff is not None:
+                await self._record_stage_handoff(
+                    tid,
+                    task_plan_id,
+                    preview_url=preview_url,
+                    prebuilt_handoff=pre_merge_handoff,
+                )
+
+            approve_wf_status = "done" if merged_or_complete else "re_integrating"
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
                 TaskEventEnvelope(
@@ -3804,7 +4222,7 @@ class HostCoordinator:
                     ),
                 ),
             )
-            if pushed and (pr_merged or not gh_bin):
+            if merged_or_complete:
                 completed_summary = (
                     self._strip_untrusted_tags(str(meta.get("last_summary") or ""))
                     or f"Approved `{tid}` (commit `{sha}`)."
@@ -3989,6 +4407,15 @@ class HostCoordinator:
                 if shot not in artifacts:
                     artifacts.insert(0, shot)
             artifacts = artifacts[:10]
+            if wf_status == "in_review":
+                await self._record_stage_handoff(
+                    tid,
+                    task_plan_id,
+                    wt_path=handle.path,
+                    summary=output_text or env.payload.summary,
+                    preview_url=preview_url,
+                    test_proc=test_proc,
+                )
             await self._sync_plan_stage(
                 tid,
                 wf_status,

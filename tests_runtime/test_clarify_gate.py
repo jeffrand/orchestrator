@@ -11,6 +11,7 @@ import pytest
 
 from orchestrator.clarify import (
     format_clarify_card_text,
+    format_resolved_clarification_summary,
     generate_clarifying_questions,
     has_spec_artifact,
     is_greenfield_repo,
@@ -264,6 +265,7 @@ def test_generate_clarifying_questions_llm_and_security_invariants(monkeypatch: 
     assert kwargs["timeout"] == 12.5
 
     assert plan["mode"] == "llm"
+    assert plan["fallback_reason"] == ""
     assert plan["goal_summary"] == "Build a local coffee shop voting directory"
     assert len(plan["questions"]) == 2
     assert [q["id"] for q in plan["questions"]] == [1, 2]
@@ -279,6 +281,7 @@ def test_generate_clarifying_questions_llm_failures_fallback_cleanly(monkeypatch
     monkeypatch.setattr("orchestrator.clarify.subprocess.run", raise_timeout)
     plan1 = generate_clarifying_questions("Build a marketplace website", use_llm=True)
     assert plan1["mode"] == "heuristic"
+    assert "timed out" in plan1["fallback_reason"].lower()
     assert len(plan1["questions"]) == 3
 
     # 2. Invalid question count (only 1 question) -> heuristic fallback
@@ -320,6 +323,7 @@ def test_generate_clarifying_questions_llm_failures_fallback_cleanly(monkeypatch
     monkeypatch.setattr("orchestrator.clarify.resolve_agy_bin", lambda: None)
     plan4 = generate_clarifying_questions("Build a REST API", use_llm=True)
     assert plan4["mode"] == "heuristic"
+    assert "not found" in plan4["fallback_reason"].lower()
     assert len(plan4["questions"]) == 3
 
 
@@ -351,3 +355,40 @@ def test_format_clarify_card_text_and_merge_prompt() -> None:
     assert "User chose Build with Defaults" not in merged_custom
     assert "unanswered items" in merged_custom
     assert "SPEC.md" in merged_custom
+    assert "implement and test the full V1 end-to-end" in merged_custom
+
+
+def test_merge_clarification_multi_stage_and_resolved_summary() -> None:
+    plan = generate_clarifying_questions("Build a neighborhood voting board", project="votebox", use_llm=False)
+
+    # 1. multi_stage=True writes SPEC.md and scopes strictly to the assigned stage (no full-V1 conflict!)
+    merged_ms = merge_clarification_into_prompt(
+        "Stage 1: Core Data Model & API for voting board",
+        plan,
+        "__USE_DEFAULTS__",
+        multi_stage=True,
+    )
+    assert "SPEC.md" in merged_ms
+    assert "Focus ONLY on your assigned stage" in merged_ms
+    assert "implement and test the full V1 end-to-end" not in merged_ms
+
+    # 2. format_resolved_clarification_summary expands defaults & never emits bare "Build with Defaults"
+    for sentinel in (None, "", "   ", "__USE_DEFAULTS__", "Build with Defaults"):
+        resolved_defaults = format_resolved_clarification_summary(plan, sentinel)
+        assert "Build with Defaults" not in resolved_defaults
+        assert plan["goal_summary"] in resolved_defaults
+        for q in plan["questions"]:
+            assert q["topic"] in resolved_defaults
+            assert q["question"] in resolved_defaults
+            assert q["default"] in resolved_defaults
+
+    # 3. format_resolved_clarification_summary preserves both baseline defaults and custom user overrides
+    resolved_custom = format_resolved_clarification_summary(
+        plan,
+        "1. Allow 3 votes per user. 2. Require email login.",
+    )
+    assert "Build with Defaults" not in resolved_custom
+    assert "Allow 3 votes per user." in resolved_custom
+    assert "Require email login." in resolved_custom
+    for q in plan["questions"]:
+        assert q["default"] in resolved_custom

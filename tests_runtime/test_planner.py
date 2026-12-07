@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -12,6 +13,11 @@ import pytest
 import redis as sync_redis
 
 from orchestrator.planner import (
+    MAX_DEPENDS_ON,
+    MAX_PLAN_TASKS,
+    MAX_PROMPT_LEN,
+    MAX_TEXT_LEN,
+    MAX_TITLE_LEN,
     PLAN_ID_RE,
     PLAN_REVISIONS_PREFIX,
     PLANS_REDIS_KEY,
@@ -679,10 +685,11 @@ def test_format_plan_card_markdown(redis_url: str, tmp_path: Path) -> None:
             {"key": "stage-1", "title": "Core API", "prompt": "API"},
             {"key": "stage-2", "title": "Voting", "prompt": "Voting", "depends_on": ["stage-1"]},
             {"key": "stage-3", "title": "UI Polish", "prompt": "UI", "depends_on": ["stage-2"], "mode": "experiment"},
+            {"key": "stage-4", "title": "Deploy Check", "prompt": "Deploy", "depends_on": ["stage-3"]},
         ],
     )
     pid = plan["plan_id"]
-    t1, t2, t3 = plan["tasks"]
+    t1, t2, t3, t4 = plan["tasks"]
     mgr.sync_task_stage(t1["task_id"], "done", pr_url="https://github.com/org/repo/pull/7")
     updated, _ = mgr.apply_mutations(
         pid,
@@ -691,14 +698,340 @@ def test_format_plan_card_markdown(redis_url: str, tmp_path: Path) -> None:
         reason="Drop voting stage",
     )
     updated = mgr.sync_task_stage(t3["task_id"], "in_review")
+    updated = mgr.sync_task_stage(t4["task_id"], "waiting_for_input")
 
     card = format_plan_card_markdown(updated)
-    assert pid in card
-    assert "1/2 done" in card
+    # plan_id is shown in the embed footer, not duplicated in card body
+    assert pid not in card
+    assert "1/3 done" in card
     assert "1 abandoned" in card
     assert "✅" in card
     assert "🚫" in card
     assert "👀" in card
+    assert "Done" in card
+    assert "Abandoned" in card
+    assert "In Review" in card
+    assert "Waiting for Input" in card
+    assert "in_review" not in card
+    assert "waiting_for_input" not in card
     assert "Skipped voting" in card
     assert "https://github.com/org/repo/pull/7" in card
     assert "Drop voting stage" in card
+
+    # Also verify pending -> Starting, in_progress -> In Progress, killed -> Killed
+    plan2 = mgr.create_plan(
+        goal="Status labels",
+        project="demo",
+        repo_root=str(tmp_path),
+        tasks=[
+            {"title": "T1", "prompt": "p1", "stage": "pending"},
+            {"title": "T2", "prompt": "p2", "stage": "in_progress"},
+            {"title": "T3", "prompt": "p3", "stage": "killed"},
+            {"title": "T4", "prompt": "p4", "stage": "planned"},
+        ],
+    )
+    card2 = format_plan_card_markdown(plan2)
+    assert "Starting" in card2
+    assert "In Progress" in card2
+    assert "Killed" in card2
+    assert "Planned" in card2
+
+
+def test_unmet_dependencies_killed_upstream_and_atomic_claim_for_dispatch(
+    redis_url: str,
+    tmp_path: Path,
+) -> None:
+    mgr = PlanManager(redis_url)
+    client = sync_redis.Redis.from_url(redis_url, decode_responses=True)
+
+    plan = mgr.create_plan(
+        goal="Guarded multi-stage build",
+        project="guarded",
+        repo_root=str(tmp_path),
+        tasks=[
+            {"key": "stage-1", "title": "Core API", "prompt": "Build API"},
+            {"key": "stage-2", "title": "Frontend UI", "prompt": "Build UI", "depends_on": ["stage-1"]},
+            {"key": "stage-3", "title": "E2E Tests", "prompt": "Run E2E", "depends_on": ["stage-2"]},
+        ],
+    )
+    pid = plan["plan_id"]
+    t1, t2, t3 = plan["tasks"]
+
+    # 1. Stage 2 has unmet dep Stage 1 (planned)
+    unmet2 = mgr.unmet_dependencies(pid, t2["task_id"])
+    assert unmet2 == [
+        {"task_id": t1["task_id"], "title": "Core API", "order": 1, "stage": "planned"}
+    ]
+
+    # Claiming Stage 2 without force is blocked
+    p_res, task_res, err = mgr.claim_task_for_dispatch(pid, t2["task_id"])
+    assert p_res is not None
+    assert task_res is not None and task_res["stage"] == "planned"
+    assert err is not None and "Blocked by unmet dependencies" in err
+    assert "Core API" in err
+
+    # Missing task returns clear error
+    p_missing, t_missing, err_missing = mgr.claim_task_for_dispatch(pid, "no-such-task-9999")
+    assert p_missing is not None
+    assert t_missing is None
+    assert err_missing == "Task not found in plan"
+
+    # 2. Atomic claim of Stage 1 succeeds once and rejects concurrent/subsequent double-claim!
+    barrier = threading.Barrier(4)
+    results: list[tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]] = []
+    lock = threading.Lock()
+
+    def _worker_claim() -> None:
+        barrier.wait()
+        res = mgr.claim_task_for_dispatch(pid, t1["task_id"])
+        with lock:
+            results.append(res)
+
+    threads = [threading.Thread(target=_worker_claim) for _ in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=10)
+
+    winners = [r for r in results if r[2] is None]
+    losers = [r for r in results if r[2] is not None]
+    assert len(winners) == 1
+    assert len(losers) == 3
+    assert winners[0][1] is not None and winners[0][1]["stage"] == "pending"
+    assert client.hget(f"discord:task_meta:{t1['task_id']}", "stage") == "pending"
+    for loser in losers:
+        assert "not 'planned'" in str(loser[2])
+
+    # 3. Killed upstream dep stays distinct from done/abandoned and still blocks Stage 2
+    killed_plan = mgr.sync_task_stage(t1["task_id"], "killed")
+    assert killed_plan is not None
+    assert killed_plan["tasks"][0]["stage"] == "killed"
+    assert killed_plan["status"] == "active"
+    assert mgr.next_ready_tasks(pid) == []
+    unmet_killed = mgr.unmet_dependencies(pid, t2["task_id"])
+    assert unmet_killed == [
+        {"task_id": t1["task_id"], "title": "Core API", "order": 1, "stage": "killed"}
+    ]
+    _, _, err_killed = mgr.claim_task_for_dispatch(pid, t2["task_id"])
+    assert err_killed is not None and "killed" in err_killed
+
+    # 4. force=True bypasses unmet dependency block and flips Stage 2 to pending
+    forced_plan, forced_task, err_force = mgr.claim_task_for_dispatch(pid, t2["task_id"], force=True)
+    assert err_force is None
+    assert forced_plan is not None
+    assert forced_task is not None and forced_task["stage"] == "pending"
+    assert client.hget(f"discord:task_meta:{t2['task_id']}", "stage") == "pending"
+
+    # Second claim on Stage 2 (even with force=True) is rejected because stage is now pending
+    _, _, err_double = mgr.claim_task_for_dispatch(pid, t2["task_id"], force=True)
+    assert err_double is not None and "already 'pending'" in err_double
+
+
+def test_reorder_tasks_bounds_and_all_skipped_no_version_bump(
+    redis_url: str,
+    tmp_path: Path,
+) -> None:
+    mgr = PlanManager(redis_url)
+    client = sync_redis.Redis.from_url(redis_url, decode_responses=True)
+
+    plan = mgr.create_plan(
+        goal="Reorder and bounds test",
+        project="bounds-demo",
+        repo_root=str(tmp_path),
+        tasks=[
+            {"key": "stage-1", "title": "Stage One", "prompt": "One"},
+            {"key": "stage-2", "title": "Stage Two", "prompt": "Two"},
+            {"key": "stage-3", "title": "Stage Three", "prompt": "Three"},
+        ],
+    )
+    pid = plan["plan_id"]
+    t1, t2, t3 = plan["tasks"]
+    mgr.sync_task_stage(t1["task_id"], "done")
+
+    # 1. All-skipped mutations do NOT bump version and do NOT append a bogus revision
+    same_plan, applied_empty = mgr.apply_mutations(
+        pid,
+        [
+            {"op": "update_task", "task_id": t1["task_id"], "title": "Cannot edit done"},
+            {"op": "abandon_task", "task_id": t1["task_id"], "reason": "Cannot abandon done"},
+            {"op": "unknown_op"},
+        ],
+        actor="user-1",
+        reason="Should be ignored",
+    )
+    assert applied_empty == []
+    assert same_plan["version"] == 1
+    assert len(same_plan["revisions"]) == 1
+    assert client.llen(f"{PLAN_REVISIONS_PREFIX}{pid}") == 1
+
+    # Empty mutations list also does not bump version
+    same_plan2, applied_none = mgr.apply_mutations(pid, [], actor="user-1", reason="Empty")
+    assert applied_none == []
+    assert same_plan2["version"] == 1
+    assert client.llen(f"{PLAN_REVISIONS_PREFIX}{pid}") == 1
+
+    # 2. reorder_tasks reorders tasks cleanly, preserves unlisted tasks, updates order 1..N, and stores mode/fallback_reason
+    reordered_plan, reorder_applied = mgr.apply_mutations(
+        pid,
+        [{"op": "reorder_tasks", "order": [t3["task_id"], t1["task_id"]]}],
+        actor="planner",
+        reason="Prioritize Stage Three",
+        mode="heuristic",
+        fallback_reason="LLM timed out after 25.0s",
+    )
+    assert reordered_plan["version"] == 2
+    assert len(reordered_plan["revisions"]) == 2
+    assert reordered_plan["revisions"][-1]["mode"] == "heuristic"
+    assert reordered_plan["revisions"][-1]["fallback_reason"] == "LLM timed out after 25.0s"
+    assert [t["task_id"] for t in reordered_plan["tasks"]] == [t3["task_id"], t1["task_id"], t2["task_id"]]
+    assert [t["order"] for t in reordered_plan["tasks"]] == [1, 2, 3]
+    assert reorder_applied[0]["op"] == "reorder_tasks"
+    assert reorder_applied[0]["skipped"] is False
+
+    # Reordering to the exact same order is a no-op (no version bump)
+    noop_reorder, noop_applied = mgr.apply_mutations(
+        pid,
+        [{"op": "reorder_tasks", "order": [t3["task_id"], t1["task_id"], t2["task_id"]]}],
+        actor="planner",
+        reason="Same order",
+    )
+    assert noop_applied == []
+    assert noop_reorder["version"] == 2
+
+    # 3. Bounds enforcement & unknown depends_on filtering
+    long_title = "T" * (MAX_TITLE_LEN + 50)
+    long_prompt = "P" * (MAX_PROMPT_LEN + 500)
+    long_rationale = "R" * (MAX_TEXT_LEN + 300)
+    bounded_plan, bounded_applied = mgr.apply_mutations(
+        pid,
+        [
+            {
+                "op": "add_task",
+                "title": long_title,
+                "prompt": long_prompt,
+                "rationale": long_rationale,
+                "depends_on": [t1["task_id"], "ghost-task-9999", "not-real"],
+            }
+        ],
+        actor="user-1",
+        reason="Check bounds",
+    )
+    added_tid = bounded_applied[0]["task_id"]
+    added_task = next(t for t in bounded_plan["tasks"] if t["task_id"] == added_tid)
+    assert len(added_task["title"]) == MAX_TITLE_LEN
+    assert len(added_task["prompt"]) == MAX_PROMPT_LEN
+    assert len(added_task["rationale"]) == MAX_TEXT_LEN
+    # Unknown task IDs matching TASK_ID_RE are ignored cleanly
+    assert added_task["depends_on"] == [t1["task_id"]]
+
+    # Max 30 tasks cap
+    bulk_adds = [{"op": "add_task", "title": f"Extra {i}", "prompt": f"Do {i}"} for i in range(MAX_PLAN_TASKS + 5)]
+    capped_plan, capped_applied = mgr.apply_mutations(pid, bulk_adds, actor="user-1", reason="Bulk add")
+    assert len(capped_plan["tasks"]) == MAX_PLAN_TASKS
+    assert any(m.get("skipped") is True and "maximum task limit" in str(m.get("reason")) for m in capped_applied)
+
+    # Max 20 depends_on cap
+    all_tids = [t["task_id"] for t in capped_plan["tasks"]]
+    target_tid = all_tids[-1]
+    dep_plan, _ = mgr.apply_mutations(
+        pid,
+        [{"op": "update_task", "task_id": target_tid, "depends_on": all_tids[:-1]}],
+        actor="user-1",
+        reason="Many deps",
+    )
+    updated_target = next(t for t in dep_plan["tasks"] if t["task_id"] == target_tid)
+    assert len(updated_target["depends_on"]) == MAX_DEPENDS_ON
+
+
+def test_record_stage_handoff_and_replan_telemetry(
+    redis_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr = PlanManager(redis_url)
+    plan = mgr.create_plan(
+        goal="Build cafe finder with voting and UI",
+        project="cafe",
+        repo_root=str(tmp_path),
+        tasks=[
+            {"key": "stage-1", "title": "Core API", "prompt": "Build API"},
+            {"key": "stage-2", "title": "Voting", "prompt": "Build voting", "depends_on": ["stage-1"]},
+            {"key": "stage-3", "title": "Polish", "prompt": "Polish UI", "depends_on": ["stage-2"]},
+        ],
+    )
+    pid = plan["plan_id"]
+    t1, t2, t3 = plan["tasks"]
+    mgr.sync_task_stage(t1["task_id"], "done")
+
+    # 1. Record structured handoff on Stage 1
+    with_handoff = mgr.record_stage_handoff(
+        pid,
+        t1["task_id"],
+        {
+            "diff_stat": "src/api.py | 120 ++++\n3 files changed, 180 insertions(+)",
+            "files_changed": ["src/api.py", "src/db.py", "tests/test_api.py"],
+            "summary": "Implemented SQLite schema and /api/cafes CRUD endpoints.",
+            "preview_url": "http://127.0.0.1:4123",
+            "test_summary": "12 passed in 0.4s",
+        },
+    )
+    assert with_handoff is not None
+    stored_ho = with_handoff["tasks"][0]["handoff"]
+    assert stored_ho["files_changed"] == ["src/api.py", "src/db.py", "tests/test_api.py"]
+    assert "SQLite schema" in stored_ho["summary"]
+    assert stored_ho["preview_url"] == "http://127.0.0.1:4123"
+    assert stored_ho["test_summary"] == "12 passed in 0.4s"
+
+    # Re-fetch from Redis to verify persistence
+    reloaded = mgr.get_plan(pid)
+    assert reloaded is not None
+    assert reloaded["tasks"][0]["handoff"]["files_changed"] == ["src/api.py", "src/db.py", "tests/test_api.py"]
+
+    # 2. Verify replan_remaining_tasks passes handoff into LLM prompt and accepts reorder_tasks
+    captured_prompts: list[str] = []
+
+    def _fake_replan_with_reorder(cmd: list[str], **kwargs: Any) -> MagicMock:
+        captured_prompts.append(" ".join(cmd))
+        proc = MagicMock()
+        proc.returncode = 0
+        proc.stdout = json.dumps(
+            {
+                "summary": "Reorder remaining stages based on API handoff.",
+                "mutations": [
+                    {"op": "reorder_tasks", "order": [t1["task_id"], t3["task_id"], t2["task_id"]]}
+                ],
+            }
+        )
+        return proc
+
+    monkeypatch.setattr("orchestrator.planner.resolve_agy_bin", lambda: "/usr/local/bin/agy")
+    monkeypatch.setattr("orchestrator.planner.subprocess.run", _fake_replan_with_reorder)
+
+    replan_res = replan_remaining_tasks(
+        reloaded,
+        trigger_reason="stage_completed",
+        completed_task_summary="Stage 1 done",
+        use_llm=True,
+    )
+    assert replan_res["mode"] == "llm"
+    assert replan_res["fallback_reason"] == ""
+    assert replan_res["mutations"] == [
+        {"op": "reorder_tasks", "order": [t1["task_id"], t3["task_id"], t2["task_id"]]}
+    ]
+    assert captured_prompts
+    assert "src/api.py" in captured_prompts[0]
+    assert "180 insertions" in captured_prompts[0]
+    assert "SQLite schema" in captured_prompts[0]
+
+    # 3. Verify fallback_reason is populated on timeout in both decompose and replan
+    def _timeout_run(cmd: list[str], **kwargs: Any) -> MagicMock:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
+
+    monkeypatch.setattr("orchestrator.planner.subprocess.run", _timeout_run)
+    fb_replan = replan_remaining_tasks(reloaded, user_feedback="add dark mode", use_llm=True, timeout_sec=3.0)
+    assert fb_replan["mode"] == "heuristic"
+    assert "timed out" in fb_replan["fallback_reason"].lower()
+
+    fb_decomp = decompose_goal_to_plan("Build a cafe finder with voting", tmp_path, use_llm=True, timeout_sec=4.0)
+    assert fb_decomp["mode"] == "heuristic"
+    assert "timed out" in fb_decomp["fallback_reason"].lower()

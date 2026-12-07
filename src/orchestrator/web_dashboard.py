@@ -7,6 +7,7 @@ import json
 import mimetypes
 import re
 import struct
+import threading
 import time
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -14,7 +15,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import httpx
 import redis as sync_redis
@@ -947,7 +948,9 @@ DASHBOARD_HTML = """<!doctype html>
   .stage-card.is-abandoned { border:1px dashed #3d4859; opacity:.72; }
   .stage-card.is-done { border-color:#3fb95055; }
   .stage-card.is-active { border-color:#d2992288; }
-  .stage-hdr { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+  .stage-hdr { display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:nowrap; gap:8px; }
+  .stage-hdr .tag { white-space:nowrap; flex-shrink:0; }
+  .stage-hdr .dot { margin-top:5px; }
   .stage-actions { display:flex; gap:6px; flex-wrap:wrap; margin-top:auto; padding-top:8px; border-top:1px solid #1f2b40; }
   .plan-crumb { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; background:#6366f114; border:1px solid #6366f144; border-radius:8px; padding:7px 11px; margin-bottom:12px; font-size:12px; color:#c7d2fe; }
   .planned-prompt-box { background:#0b101b; border:1px dashed #6366f155; border-radius:8px; padding:12px 14px; font-size:12.5px; line-height:1.55; margin-bottom:12px; }
@@ -957,6 +960,13 @@ DASHBOARD_HTML = """<!doctype html>
   .dlg-input, .dlg-textarea, .dlg-select { background:#0b101b; color:var(--text); border:1px solid var(--border); border-radius:7px; padding:8px 10px; font-size:12.5px; font-family:inherit; width:100%; }
   .dlg-textarea { resize:vertical; min-height:84px; line-height:1.45; }
   .dlg-input:focus, .dlg-textarea:focus, .dlg-select:focus { border-color:var(--accent); outline:none; }
+  .dep-checklist { display:flex; flex-direction:column; gap:6px; max-height:170px; overflow-y:auto; background:#0b101b; border:1px solid var(--border); border-radius:7px; padding:8px 10px; }
+  .dep-check-item { display:flex; align-items:center; gap:8px; font-size:12px; color:var(--text); cursor:pointer; padding:4px 6px; border-radius:5px; }
+  .dep-check-item:hover { background:#141c2b; }
+  .dep-check-item input[type="checkbox"] { accent-color:var(--indigo); flex-shrink:0; margin:0; }
+  .dep-check-item .tag { margin-left:auto; flex-shrink:0; white-space:nowrap; }
+  .dlg-status { margin-top:8px; padding:8px 10px; border-radius:7px; font-size:12px; line-height:1.45; border:1px solid #d2992266; background:#d2992218; color:#f2cc60; }
+  .dlg-status.is-error { border-color:#f8514966; background:#f8514918; color:#ffa198; }
   @keyframes flow { to { stroke-dashoffset:-18; } }
   .edge-active { stroke-dasharray:6 3; animation:flow .8s linear infinite; }
 </style>
@@ -1013,10 +1023,11 @@ DASHBOARD_HTML = """<!doctype html>
   <form id="replan-form" onsubmit="submitReplanDialog(event)">
     <label class="dlg-field">
       <span>Direction / Scope Feedback</span>
-      <textarea id="replan-feedback-input" class="dlg-textarea" rows="4" placeholder='e.g. "Drop voting and add CSV export"' required></textarea>
+      <textarea id="replan-feedback-input" class="dlg-textarea" rows="4" placeholder='e.g. "Drop voting and add CSV export"' autofocus required></textarea>
     </label>
+    <div id="replan-status" class="dlg-status" role="status" aria-live="polite" style="display:none"></div>
     <div class="dlg-actions">
-      <button type="button" class="pill" value="cancel" autofocus onclick="document.getElementById('replan-dialog').close()">Cancel</button>
+      <button type="button" class="pill" value="cancel" onclick="document.getElementById('replan-dialog').close()">Cancel</button>
       <button type="submit" class="pill btn-indigo" id="replan-submit-btn">Re-plan with AI</button>
     </div>
   </form>
@@ -1029,12 +1040,16 @@ DASHBOARD_HTML = """<!doctype html>
   <form id="edit-plan-task-form" onsubmit="submitEditPlanTaskDialog(event)">
     <label class="dlg-field">
       <span>Stage Title</span>
-      <input id="edit-task-title-input" class="dlg-input" type="text" required />
+      <input id="edit-task-title-input" class="dlg-input" type="text" maxlength="160" autofocus required />
     </label>
     <label class="dlg-field">
       <span>Prompt / Scope</span>
-      <textarea id="edit-task-prompt-input" class="dlg-textarea" rows="5" required></textarea>
+      <textarea id="edit-task-prompt-input" class="dlg-textarea" rows="5" maxlength="8000" required></textarea>
     </label>
+    <fieldset class="dlg-field" style="border:none;padding:0;margin:0 0 11px">
+      <legend style="padding:0;margin-bottom:5px;font-size:12px;color:var(--muted)">Depends On (upstream stages)</legend>
+      <div id="edit-task-deps-list" class="dep-checklist"></div>
+    </fieldset>
     <label class="dlg-field">
       <span>Execution Mode</span>
       <select id="edit-task-mode-input" class="dlg-select">
@@ -1045,10 +1060,10 @@ DASHBOARD_HTML = """<!doctype html>
     </label>
     <label class="dlg-field">
       <span>Rationale (optional)</span>
-      <input id="edit-task-rationale-input" class="dlg-input" type="text" />
+      <input id="edit-task-rationale-input" class="dlg-input" type="text" maxlength="2000" />
     </label>
     <div class="dlg-actions">
-      <button type="button" class="pill" value="cancel" autofocus onclick="document.getElementById('edit-plan-task-dialog').close()">Cancel</button>
+      <button type="button" class="pill" value="cancel" onclick="document.getElementById('edit-plan-task-dialog').close()">Cancel</button>
       <button type="submit" class="pill active" id="edit-task-submit-btn">Save Changes</button>
     </div>
   </form>
@@ -1061,16 +1076,16 @@ DASHBOARD_HTML = """<!doctype html>
   <form id="add-plan-task-form" onsubmit="submitAddPlanTaskDialog(event)">
     <label class="dlg-field">
       <span>Stage Title</span>
-      <input id="add-task-title-input" class="dlg-input" type="text" placeholder="e.g. CSV Export &amp; Analytics" required />
+      <input id="add-task-title-input" class="dlg-input" type="text" maxlength="160" placeholder="e.g. CSV Export &amp; Analytics" autofocus required />
     </label>
     <label class="dlg-field">
       <span>Prompt / Scope</span>
-      <textarea id="add-task-prompt-input" class="dlg-textarea" rows="4" placeholder="Describe what this stage should build and verify..." required></textarea>
+      <textarea id="add-task-prompt-input" class="dlg-textarea" rows="4" maxlength="8000" placeholder="Describe what this stage should build and verify..." required></textarea>
     </label>
-    <label class="dlg-field">
-      <span>Depends On (optional task IDs, comma-separated)</span>
-      <input id="add-task-deps-input" class="dlg-input" type="text" placeholder="Leave blank or enter upstream task IDs" />
-    </label>
+    <fieldset class="dlg-field" style="border:none;padding:0;margin:0 0 11px">
+      <legend style="padding:0;margin-bottom:5px;font-size:12px;color:var(--muted)">Depends On (upstream stages)</legend>
+      <div id="add-task-deps-list" class="dep-checklist"></div>
+    </fieldset>
     <label class="dlg-field">
       <span>Execution Mode</span>
       <select id="add-task-mode-input" class="dlg-select">
@@ -1081,10 +1096,10 @@ DASHBOARD_HTML = """<!doctype html>
     </label>
     <label class="dlg-field">
       <span>Rationale (optional)</span>
-      <input id="add-task-rationale-input" class="dlg-input" type="text" placeholder="Why this stage matters" />
+      <input id="add-task-rationale-input" class="dlg-input" type="text" maxlength="2000" placeholder="Why this stage matters" />
     </label>
     <div class="dlg-actions">
-      <button type="button" class="pill" value="cancel" autofocus onclick="document.getElementById('add-plan-task-dialog').close()">Cancel</button>
+      <button type="button" class="pill" value="cancel" onclick="document.getElementById('add-plan-task-dialog').close()">Cancel</button>
       <button type="submit" class="pill btn-primary" id="add-task-submit-btn">Add Stage</button>
     </div>
   </form>
@@ -1122,6 +1137,100 @@ const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov
 
 function esc(s) {
   return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
+function safeHttpUrl(u) {
+  const s = String(u || '').trim();
+  if (!s) return '';
+  return /^https?:\\/\\//i.test(s) ? s : '';
+}
+
+function safeHref(u) {
+  const s = String(u || '').trim();
+  if (!s) return '';
+  if (/^https?:\\/\\//i.test(s)) return s;
+  if (s.startsWith('/') && !s.startsWith('//')) return s;
+  return '';
+}
+
+function sortPlanTasksByOrder(planTasks) {
+  const list = Array.isArray(planTasks) ? [...planTasks] : [];
+  return list.sort((a, b) => {
+    const oa = Number(a.order || 999);
+    const ob = Number(b.order || 999);
+    if (oa !== ob) return oa - ob;
+    return String(a.task_id || '').localeCompare(String(b.task_id || ''));
+  });
+}
+
+function getUnmetDeps(task, scopeTasks) {
+  const deps = Array.isArray(task && task.depends_on) ? task.depends_on : [];
+  if (!deps.length) return [];
+  const byId = {};
+  (Array.isArray(scopeTasks) ? scopeTasks : []).forEach(t => {
+    if (t && t.task_id) byId[t.task_id] = t;
+  });
+  const unmet = [];
+  deps.forEach(depId => {
+    const up = byId[depId];
+    if (!up) return;
+    const st = String(up.stage || 'planned').toLowerCase();
+    if (st !== 'done' && st !== 'abandoned') {
+      unmet.push({
+        task_id: up.task_id,
+        title: up.title || up.task_id,
+        order: up.order || up.plan_order || null,
+        stage: st,
+      });
+    }
+  });
+  return unmet;
+}
+
+function formatBlockedByLabel(unmetDeps) {
+  if (!Array.isArray(unmetDeps) || !unmetDeps.length) return '';
+  const parts = unmetDeps.map(d => (d.order ? `Stage ${d.order}` : (d.title || d.task_id)));
+  return `Blocked by ${parts.join(', ')}`;
+}
+
+function formatBlockedTooltip(unmetDeps) {
+  if (!Array.isArray(unmetDeps) || !unmetDeps.length) return '';
+  const parts = unmetDeps.map(d => {
+    const st = stageBadgeMeta(d.stage).label;
+    return d.order ? `Stage ${d.order}: ${d.title || d.task_id} (${st})` : `${d.title || d.task_id} (${st})`;
+  });
+  return `Cannot run yet — upstream stage must ship first: ${parts.join('; ')}`;
+}
+
+function renderStageDepsChecklist(plan, opts) {
+  const options = opts || {};
+  const excludeTaskId = options.excludeTaskId || '';
+  const checkedSet = new Set(Array.isArray(options.checkedIds) ? options.checkedIds : []);
+  const ordered = sortPlanTasksByOrder((plan && plan.tasks) || []);
+  const candidates = ordered.filter(t => {
+    if (!t || !t.task_id || t.task_id === excludeTaskId) return false;
+    const st = String(t.stage || 'planned').toLowerCase();
+    return st !== 'abandoned' || checkedSet.has(t.task_id);
+  });
+  if (options.autoCheckLatest && checkedSet.size === 0) {
+    const nonAbandoned = candidates.filter(t => String(t.stage || 'planned').toLowerCase() !== 'abandoned');
+    if (nonAbandoned.length) {
+      checkedSet.add(nonAbandoned[nonAbandoned.length - 1].task_id);
+    }
+  }
+  if (!candidates.length) {
+    return '<div style="font-size:12px;color:var(--muted)">No existing stages in this plan yet.</div>';
+  }
+  return candidates.map((t, idx) => {
+    const st = String(t.stage || 'planned').toLowerCase();
+    const meta = stageBadgeMeta(st);
+    const isChecked = checkedSet.has(t.task_id);
+    return `<label class="dep-check-item">
+      <input type="checkbox" value="${esc(t.task_id)}"${isChecked ? ' checked' : ''} />
+      <span><strong>Stage ${esc(t.order || (idx + 1))}:</strong> ${esc(t.title || t.task_id)}</span>
+      <span class="tag ${meta.cls}">${esc(meta.label)}</span>
+    </label>`;
+  }).join('');
 }
 
 function truncateText(text, maxLen = 260) {
@@ -1270,7 +1379,7 @@ function defaultInspectorTab(t) {
 function evalShotSrc(taskId, rawPath) {
   const s = String(rawPath || '').trim();
   if (!s) return '';
-  if (s.startsWith('/api/') || s.startsWith('http://') || s.startsWith('https://')) return s;
+  if (s.startsWith('/api/') || safeHttpUrl(s)) return s;
   const base = s.split('/').pop();
   return `/api/eval-screenshots/${encodeURIComponent(taskId)}/${encodeURIComponent(base)}`;
 }
@@ -1463,6 +1572,7 @@ function inspectTaskFromPlan(btn) {
 
 async function runPlannedTask(ev, btn) {
   if (ev) ev.stopPropagation();
+  if (btn && btn.disabled) return;
   const planId = btn.getAttribute('data-plan-id') || '';
   const tid = btn.getAttribute('data-task-id') || '';
   const label = btn.getAttribute('data-task-title') || tid;
@@ -1472,8 +1582,9 @@ async function runPlannedTask(ev, btn) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({}),
   });
+  const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    showToast(`Failed to launch "${label}".`);
+    showToast(data.error || `Failed to launch "${label}".`);
     return;
   }
   await refresh();
@@ -1496,23 +1607,38 @@ async function advancePlan(btn) {
   showToast('Dispatched next ready stage.');
 }
 
-async function abandonPlannedTask(ev, btn) {
+function abandonPlannedTask(ev, btn) {
   if (ev) ev.stopPropagation();
   const planId = btn.getAttribute('data-plan-id') || '';
   const tid = btn.getAttribute('data-task-id') || '';
   const label = btn.getAttribute('data-task-title') || tid;
   if (!planId || !tid) return;
-  const resp = await fetch(`/api/plans/${encodeURIComponent(planId)}/tasks/${encodeURIComponent(tid)}/abandon`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ reason: 'Abandoned from Mission Control' }),
-  });
-  if (!resp.ok) {
-    showToast(`Failed to abandon "${label}".`);
+  const execute = async () => {
+    const resp = await fetch(`/api/plans/${encodeURIComponent(planId)}/tasks/${encodeURIComponent(tid)}/abandon`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Abandoned from Mission Control' }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      showToast(data.error || `Failed to abandon "${label}".`);
+      return;
+    }
+    await refresh();
+    showToast(`Abandoned stage "${label}" and rewired downstream dependencies.`);
+  };
+  const dlg = document.getElementById('archive-confirm-dialog');
+  if (!dlg || typeof dlg.showModal !== 'function') {
+    execute();
     return;
   }
-  await refresh();
-  showToast(`Abandoned stage "${label}" and rewired downstream dependencies.`);
+  document.getElementById('archive-confirm-title').textContent = `Abandon stage "${label}"?`;
+  document.getElementById('archive-confirm-desc').textContent =
+    `Marks "${label}" as Abandoned and rewires any downstream stages that depend on it to its upstream dependencies.`;
+  document.getElementById('archive-confirm-submit').textContent = 'Abandon Stage';
+  pendingConfirmAction = execute;
+  dlg.returnValue = '';
+  dlg.showModal();
 }
 
 function confirmAbandonRemaining(btn) {
@@ -1573,7 +1699,14 @@ function openReplanDialog(btn) {
   if (goalEl) goalEl.textContent = `Initiative: ${goal}`;
   const inputEl = document.getElementById('replan-feedback-input');
   if (inputEl) inputEl.value = '';
+  const statusEl = document.getElementById('replan-status');
+  if (statusEl) {
+    statusEl.style.display = 'none';
+    statusEl.textContent = '';
+    statusEl.classList.remove('is-error');
+  }
   if (typeof dlg.showModal === 'function') dlg.showModal();
+  if (inputEl && typeof inputEl.focus === 'function') inputEl.focus();
 }
 
 async function submitReplanDialog(ev) {
@@ -1582,9 +1715,19 @@ async function submitReplanDialog(ev) {
   const dlg = document.getElementById('replan-dialog');
   const inputEl = document.getElementById('replan-feedback-input');
   const submitBtn = document.getElementById('replan-submit-btn');
+  const statusEl = document.getElementById('replan-status');
   const feedback = inputEl ? inputEl.value.trim() : '';
   if (!planId || !feedback) return;
-  if (submitBtn) submitBtn.disabled = true;
+  const prevLabel = submitBtn ? submitBtn.textContent : 'Re-plan with AI';
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Re-planning...';
+  }
+  if (statusEl) {
+    statusEl.style.display = 'none';
+    statusEl.textContent = '';
+    statusEl.classList.remove('is-error');
+  }
   try {
     const resp = await fetch(`/api/plans/${encodeURIComponent(planId)}/replan`, {
       method: 'POST',
@@ -1593,15 +1736,41 @@ async function submitReplanDialog(ev) {
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || !data.ok) {
-      showToast(data.error || 'AI re-plan failed.');
+      const errMsg = data.error || 'AI re-plan failed.';
+      if (statusEl) {
+        statusEl.textContent = errMsg;
+        statusEl.classList.add('is-error');
+        statusEl.style.display = 'block';
+      } else {
+        showToast(errMsg);
+      }
+      return;
+    }
+    const appliedList = Array.isArray(data.applied_mutations)
+      ? data.applied_mutations.filter(m => !m || !m.skipped)
+      : [];
+    const mutCount = appliedList.length;
+    if (mutCount === 0) {
+      const noMatchMsg = data.summary
+        ? `${data.summary} No plan mutations matched — refine your instruction and try again.`
+        : 'No plan mutations matched your feedback. Try naming a specific stage or action (e.g. "Drop Stage 2" or "Add CSV export").';
+      if (statusEl) {
+        statusEl.textContent = noMatchMsg;
+        statusEl.classList.remove('is-error');
+        statusEl.style.display = 'block';
+      } else {
+        showToast(noMatchMsg);
+      }
       return;
     }
     if (dlg) dlg.close();
     await refresh();
-    const mutCount = Array.isArray(data.applied_mutations) ? data.applied_mutations.length : 0;
     showToast(data.summary || `Re-planned initiative (${mutCount} change${mutCount === 1 ? '' : 's'}).`);
   } finally {
-    if (submitBtn) submitBtn.disabled = false;
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = prevLabel || 'Re-plan with AI';
+    }
   }
 }
 
@@ -1615,11 +1784,21 @@ function openEditPlanTaskDialog(ev, btn) {
   const fallbackTask = (latestData.tasks || []).find(t => t.task_id === tid);
   const t = found.task || fallbackTask || {};
   activeEditPlanRef = { planId, taskId: tid };
-  document.getElementById('edit-task-title-input').value = t.title || '';
+  const titleEl = document.getElementById('edit-task-title-input');
+  titleEl.value = t.title || '';
   document.getElementById('edit-task-prompt-input').value = t.prompt || '';
   document.getElementById('edit-task-mode-input').value = t.mode || 'auto';
   document.getElementById('edit-task-rationale-input').value = t.rationale || '';
+  const depsListEl = document.getElementById('edit-task-deps-list');
+  if (depsListEl) {
+    depsListEl.innerHTML = renderStageDepsChecklist(found.plan, {
+      excludeTaskId: tid,
+      checkedIds: Array.isArray(t.depends_on) ? t.depends_on : [],
+      autoCheckLatest: false,
+    });
+  }
   if (typeof dlg.showModal === 'function') dlg.showModal();
+  if (titleEl && typeof titleEl.focus === 'function') titleEl.focus();
 }
 
 async function submitEditPlanTaskDialog(ev) {
@@ -1627,9 +1806,14 @@ async function submitEditPlanTaskDialog(ev) {
   if (!activeEditPlanRef) return;
   const { planId, taskId } = activeEditPlanRef;
   const dlg = document.getElementById('edit-plan-task-dialog');
+  const depsListEl = document.getElementById('edit-task-deps-list');
+  const deps = depsListEl
+    ? Array.from(depsListEl.querySelectorAll('input[type="checkbox"]:checked')).map(el => el.value)
+    : [];
   const payload = {
     title: document.getElementById('edit-task-title-input').value.trim(),
     prompt: document.getElementById('edit-task-prompt-input').value.trim(),
+    depends_on: deps,
     mode: document.getElementById('edit-task-mode-input').value,
     rationale: document.getElementById('edit-task-rationale-input').value.trim(),
   };
@@ -1638,8 +1822,9 @@ async function submitEditPlanTaskDialog(ev) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
+  const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    showToast('Failed to update planned stage.');
+    showToast(data.error || 'Failed to update planned stage.');
     return;
   }
   if (dlg) dlg.close();
@@ -1652,12 +1837,18 @@ function openAddPlanTaskDialog(btn) {
   const dlg = document.getElementById('add-plan-task-dialog');
   if (!planId || !dlg) return;
   activeAddPlanId = planId;
-  document.getElementById('add-task-title-input').value = '';
+  const plan = (latestData.plans || []).find(p => p.plan_id === planId) || null;
+  const titleEl = document.getElementById('add-task-title-input');
+  titleEl.value = '';
   document.getElementById('add-task-prompt-input').value = '';
-  document.getElementById('add-task-deps-input').value = '';
   document.getElementById('add-task-mode-input').value = 'auto';
   document.getElementById('add-task-rationale-input').value = '';
+  const depsListEl = document.getElementById('add-task-deps-list');
+  if (depsListEl) {
+    depsListEl.innerHTML = renderStageDepsChecklist(plan, { autoCheckLatest: true });
+  }
   if (typeof dlg.showModal === 'function') dlg.showModal();
+  if (titleEl && typeof titleEl.focus === 'function') titleEl.focus();
 }
 
 async function submitAddPlanTaskDialog(ev) {
@@ -1665,8 +1856,10 @@ async function submitAddPlanTaskDialog(ev) {
   const planId = activeAddPlanId;
   const dlg = document.getElementById('add-plan-task-dialog');
   if (!planId) return;
-  const rawDeps = document.getElementById('add-task-deps-input').value.trim();
-  const deps = rawDeps ? rawDeps.split(',').map(s => s.trim()).filter(Boolean) : [];
+  const depsListEl = document.getElementById('add-task-deps-list');
+  const deps = depsListEl
+    ? Array.from(depsListEl.querySelectorAll('input[type="checkbox"]:checked')).map(el => el.value)
+    : [];
   const payload = {
     title: document.getElementById('add-task-title-input').value.trim(),
     prompt: document.getElementById('add-task-prompt-input').value.trim(),
@@ -1679,8 +1872,9 @@ async function submitAddPlanTaskDialog(ev) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
+  const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    showToast('Failed to add planned stage.');
+    showToast(data.error || 'Failed to add planned stage.');
     return;
   }
   if (dlg) dlg.close();
@@ -2096,14 +2290,16 @@ function renderVisualProof(task) {
   const cl = task.changelog;
   if (cl && typeof cl === 'object') {
     const bullets = Array.isArray(cl.bullets) ? cl.bullets : [];
+    const safePrUrl = safeHttpUrl(cl.pr_url);
+    const safePreviewUrl = safeHttpUrl(cl.preview_url);
     parts.push(`
       <div class="section-card">
         <div class="section-title"><span>📢 Visual Changelog</span>${cl.diff_stat ? `<span class="tag">${esc(cl.diff_stat)}</span>` : ''}</div>
         <div style="font-size:13.5px;font-weight:600;margin-bottom:6px">${esc(cl.headline || cl.title || task.title)}</div>
         ${bullets.length ? `<ul style="margin:6px 0 8px 18px;padding:0;font-size:12.5px;line-height:1.5">${bullets.map(b => `<li>${esc(b)}</li>`).join('')}</ul>` : ''}
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          ${cl.pr_url ? `<a class="pill active" href="${esc(cl.pr_url)}" target="_blank" rel="noopener">PR ↗</a>` : ''}
-          ${cl.preview_url ? `<a class="pill active" href="${esc(cl.preview_url)}" target="_blank" rel="noopener">Live App ↗</a>` : ''}
+          ${safePrUrl ? `<a class="pill active" href="${esc(safePrUrl)}" target="_blank" rel="noopener">PR ↗</a>` : ''}
+          ${safePreviewUrl ? `<a class="pill active" href="${esc(safePreviewUrl)}" target="_blank" rel="noopener">Live App ↗</a>` : ''}
         </div>
       </div>`);
   }
@@ -2124,7 +2320,30 @@ function renderInspector(task) {
 
   if (task.stage === 'planned') {
     const deps = Array.isArray(task.depends_on) ? task.depends_on : [];
-    const taskById = Object.fromEntries((latestData.tasks || []).map(x => [x.task_id, x]));
+    const matchingPlan = task.plan_id ? (latestData.plans || []).find(p => p.plan_id === task.plan_id) : null;
+    const scopeTasks = [];
+    const seenScope = new Set();
+    if (matchingPlan && Array.isArray(matchingPlan.tasks)) {
+      matchingPlan.tasks.forEach(pt => {
+        if (pt && pt.task_id && !seenScope.has(pt.task_id)) {
+          seenScope.add(pt.task_id);
+          scopeTasks.push(pt);
+        }
+      });
+    }
+    (latestData.tasks || []).forEach(dt => {
+      if (dt && dt.task_id && !seenScope.has(dt.task_id)) {
+        seenScope.add(dt.task_id);
+        scopeTasks.push(dt);
+      }
+    });
+    const taskById = Object.fromEntries(scopeTasks.map(x => [x.task_id, x]));
+    const unmetDeps = getUnmetDeps(task, scopeTasks);
+    const blockedLabel = formatBlockedByLabel(unmetDeps);
+    const blockedTip = formatBlockedTooltip(unmetDeps);
+    const blockedPill = unmetDeps.length
+      ? `<span class="tag tag-warn" title="${esc(blockedTip)}">${esc(blockedLabel)}</span>`
+      : '';
     const depsHtml = deps.length
       ? `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">${deps.map(depId => {
           const dt = taskById[depId];
@@ -2132,9 +2351,10 @@ function renderInspector(task) {
           return `<button type="button" class="pill" data-task-id="${esc(depId)}" onclick="handleSelectTaskClick(this)">${esc(label)}</button>`;
         }).join('')}</div>`
       : '<span style="color:var(--muted);font-size:12px">No upstream blockers — ready to launch.</span>';
+    const runDisabledAttr = unmetDeps.length ? ` disabled title="${esc(blockedTip)}"` : '';
     const planActions = task.plan_id ? `
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">
-        <button type="button" class="pill btn-primary" data-plan-id="${esc(task.plan_id)}" data-task-id="${esc(task.task_id)}" data-task-title="${esc(task.title || task.task_id)}" onclick="runPlannedTask(event, this)">Run Now</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:14px">
+        <button type="button" class="pill btn-primary" data-plan-id="${esc(task.plan_id)}" data-task-id="${esc(task.task_id)}" data-task-title="${esc(task.title || task.task_id)}"${runDisabledAttr} onclick="runPlannedTask(event, this)">Run Now</button>
         <button type="button" class="pill btn-indigo" data-plan-id="${esc(task.plan_id)}" data-task-id="${esc(task.task_id)}" onclick="openEditPlanTaskDialog(event, this)">Edit Scope</button>
         <button type="button" class="pill btn-warn" data-plan-id="${esc(task.plan_id)}" data-task-id="${esc(task.task_id)}" data-task-title="${esc(task.title || task.task_id)}" onclick="abandonPlannedTask(event, this)">Abandon Task</button>
       </div>` : '';
@@ -2149,6 +2369,7 @@ function renderInspector(task) {
             <span class="tag tag-proj">${esc(task.project)}</span>
             <span class="tag tag-indigo">Planned</span>
             ${task.plan_order ? `<span class="tag">Stage ${esc(task.plan_order)}</span>` : ''}
+            ${blockedPill}
             ${task.mode && task.mode !== 'auto' ? `<span class="tag">${esc(task.mode)}</span>` : ''}
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${archiveBtn}</div>
@@ -2164,7 +2385,8 @@ function renderInspector(task) {
       </div>`;
   }
 
-  const prChip = task.pr_url ? `<a class="pill active" href="${esc(task.pr_url)}" target="_blank" rel="noopener">Review PR ↗</a>` : '';
+  const safePrUrl = safeHttpUrl(task.pr_url);
+  const prChip = safePrUrl ? `<a class="pill active" href="${esc(safePrUrl)}" target="_blank" rel="noopener">Review PR ↗</a>` : '';
   const previewHref = task.has_preview
     ? `/preview/${encodeURIComponent(task.task_id)}/`
     : (activeProject ? `/preview/${encodeURIComponent(activeProject)}/` : '');
@@ -2225,15 +2447,22 @@ function formatRevisionMutation(m) {
   if (op === 'update_task') return `~ update_task: ${m.title || m.task_id || ''}`;
   if (op === 'abandon_task') return `✕ abandon_task: ${m.task_id || ''}${m.reason ? ` (${m.reason})` : ''}`;
   if (op === 'abandon_remaining') return `✕ abandon_remaining${m.reason ? ` (${m.reason})` : ''}`;
+  if (op === 'reorder_tasks') return `↕ reorder_tasks${Array.isArray(m.order) ? `: ${m.order.join(' → ')}` : ''}`;
   return `${op}${m.task_id ? `: ${m.task_id}` : ''}`;
 }
 
-function renderPlanStageCard(plan, pt, idx, titleById) {
+function renderPlanStageCard(plan, pt, idx, titleById, orderedTasks) {
   const st = String(pt.stage || 'planned').toLowerCase();
   const meta = stageBadgeMeta(st);
   const col = STATUS_COLORS[st] || '#58a6ff';
   const cardCls = st === 'planned' ? 'is-planned' : st === 'abandoned' ? 'is-abandoned' : st === 'done' ? 'is-done' : (['in_progress','in_testing','re_integrating','in_review'].includes(st) ? 'is-active' : '');
   const deps = Array.isArray(pt.depends_on) ? pt.depends_on : [];
+  const unmetDeps = st === 'planned' ? getUnmetDeps(pt, orderedTasks || (plan.tasks || [])) : [];
+  const blockedLabel = formatBlockedByLabel(unmetDeps);
+  const blockedTip = formatBlockedTooltip(unmetDeps);
+  const blockedPill = unmetDeps.length
+    ? `<span class="tag tag-warn" title="${esc(blockedTip)}">${esc(blockedLabel)}</span>`
+    : '';
   const depsHtml = deps.length
     ? `<div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;font-size:11px;color:var(--muted)"><span>Depends on:</span>${deps.map(d => `<span class="tag">${esc(titleById[d] || d)}</span>`).join('')}</div>`
     : '<div style="font-size:11px;color:var(--muted)">No dependencies</div>';
@@ -2242,23 +2471,25 @@ function renderPlanStageCard(plan, pt, idx, titleById) {
   const abandonHtml = (st === 'abandoned' && pt.abandoned_reason)
     ? `<div style="font-size:11.5px;color:var(--muted)"><strong>Reason:</strong> ${esc(pt.abandoned_reason)}</div>`
     : '';
+  const runDisabledAttr = unmetDeps.length ? ` disabled title="${esc(blockedTip)}"` : '';
   const actionsHtml = st === 'planned'
-    ? `<button type="button" class="pill btn-primary" data-plan-id="${esc(plan.plan_id)}" data-task-id="${esc(pt.task_id)}" data-task-title="${esc(pt.title || pt.task_id)}" onclick="runPlannedTask(event, this)">Run Now</button>
+    ? `<button type="button" class="pill btn-primary" data-plan-id="${esc(plan.plan_id)}" data-task-id="${esc(pt.task_id)}" data-task-title="${esc(pt.title || pt.task_id)}"${runDisabledAttr} onclick="runPlannedTask(event, this)">Run Now</button>
        <button type="button" class="pill btn-indigo" data-plan-id="${esc(plan.plan_id)}" data-task-id="${esc(pt.task_id)}" onclick="openEditPlanTaskDialog(event, this)">Edit</button>
        <button type="button" class="pill btn-warn" data-plan-id="${esc(plan.plan_id)}" data-task-id="${esc(pt.task_id)}" data-task-title="${esc(pt.title || pt.task_id)}" onclick="abandonPlannedTask(event, this)">Abandon</button>`
     : `<button type="button" class="pill active" data-task-id="${esc(pt.task_id)}" onclick="inspectTaskFromPlan(this)">Inspect ↗</button>`;
 
   return `<div class="stage-card ${cardCls}">
     <div class="stage-hdr">
-      <div style="display:flex;align-items:center;gap:6px;min-width:0">
+      <div style="display:flex;align-items:flex-start;gap:6px;min-width:0;flex:1">
         <span class="dot" style="background:${col}"></span>
         <span class="tag">Stage ${esc(pt.order || (idx + 1))}</span>
-        <strong style="font-size:13px">${esc(pt.title || pt.task_id)}</strong>
+        <strong style="font-size:13px;line-height:1.35;min-width:0;word-break:break-word">${esc(pt.title || pt.task_id)}</strong>
       </div>
       <span class="tag ${meta.cls}">${esc(meta.label)}</span>
     </div>
-    <div style="display:flex;gap:5px;flex-wrap:wrap">
+    <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">
       <span class="tag">${esc(pt.task_id)}</span>
+      ${blockedPill}
       ${pt.mode && pt.mode !== 'auto' ? `<span class="tag tag-proj">${esc(pt.mode)}</span>` : ''}
     </div>
     ${depsHtml}
@@ -2270,7 +2501,7 @@ function renderPlanStageCard(plan, pt, idx, titleById) {
 }
 
 function renderPlanCard(plan) {
-  const orderedTasks = topoSortPlanTasks(plan.tasks || []);
+  const orderedTasks = sortPlanTasksByOrder(plan.tasks || []);
   const titleById = Object.fromEntries(orderedTasks.map((t, i) => [t.task_id, `Stage ${t.order || (i + 1)}: ${t.title || t.task_id}`]));
   const nonAbandoned = orderedTasks.filter(t => t.stage !== 'abandoned');
   const doneCount = nonAbandoned.filter(t => t.stage === 'done').length;
@@ -2280,13 +2511,7 @@ function renderPlanCard(plan) {
   const statusRaw = String(plan.status || 'active').toLowerCase();
   const statusCls = statusRaw === 'completed' ? 'tag-ship' : statusRaw === 'abandoned' ? 'tag-muted' : statusRaw === 'paused' ? 'tag-warn' : 'tag-indigo';
   const autoAdv = plan.auto_advance !== false;
-  const readyTasks = plannedTasks.filter(pt => {
-    const deps = Array.isArray(pt.depends_on) ? pt.depends_on : [];
-    return deps.every(d => {
-      const upstream = orderedTasks.find(x => x.task_id === d);
-      return !upstream || upstream.stage === 'done' || upstream.stage === 'abandoned';
-    });
-  });
+  const readyTasks = plannedTasks.filter(pt => getUnmetDeps(pt, orderedTasks).length === 0);
 
   const revisions = Array.isArray(plan.revisions) ? plan.revisions : [];
   const revHtml = revisions.length ? `
@@ -2329,7 +2554,7 @@ function renderPlanCard(plan) {
       ${plannedTasks.length ? `<button type="button" class="pill btn-warn" data-plan-id="${esc(plan.plan_id)}" data-plan-goal="${esc(plan.goal || plan.plan_id)}" onclick="confirmAbandonRemaining(this)">Abandon Remaining</button>` : ''}
     </div>
     <div class="stages-grid">
-      ${orderedTasks.map((pt, idx) => renderPlanStageCard(plan, pt, idx, titleById)).join('')}
+      ${orderedTasks.map((pt, idx) => renderPlanStageCard(plan, pt, idx, titleById, orderedTasks)).join('')}
     </div>
     ${revHtml}
   </article>`;
@@ -2360,8 +2585,8 @@ function renderExploreCard(ex) {
   const opts = ex.options || {};
   const optA = opts.a || {};
   const optB = opts.b || {};
-  const hrefA = optA.preview_path || (optA.preview_target_id ? `/preview/${encodeURIComponent(optA.preview_target_id)}/` : (optA.public_url || ''));
-  const hrefB = optB.preview_path || (optB.preview_target_id ? `/preview/${encodeURIComponent(optB.preview_target_id)}/` : (optB.public_url || ''));
+  const hrefA = safeHref(optA.preview_path || (optA.preview_target_id ? `/preview/${encodeURIComponent(optA.preview_target_id)}/` : (optA.public_url || '')));
+  const hrefB = safeHref(optB.preview_path || (optB.preview_target_id ? `/preview/${encodeURIComponent(optB.preview_target_id)}/` : (optB.public_url || '')));
   const st = String(ex.status || 'active').toLowerCase();
   const stCls = st === 'promoted' ? 'tag-ship' : st === 'killed' ? 'tag-kill' : (st === 'closed' || st === 'aborted') ? 'tag-muted' : 'tag-cyan';
   const qs = Array.isArray(ex.tradeoff_questions) ? ex.tradeoff_questions : [];
@@ -2398,8 +2623,9 @@ function renderOpsView() {
     const meta = incidentStatusMeta(inc.status);
     const fullErr = String(inc.error_text || '').trim();
     const shortErr = truncateText(fullErr, 260);
-    const prLink = inc.pr_url
-      ? `<a class="pill active" href="${esc(inc.pr_url)}" target="_blank" rel="noopener">PR ↗</a>`
+    const safeIncPrUrl = safeHttpUrl(inc.pr_url);
+    const prLink = safeIncPrUrl
+      ? `<a class="pill active" href="${esc(safeIncPrUrl)}" target="_blank" rel="noopener">PR ↗</a>`
       : '';
     const healLink = inc.heal_task_id
       ? `<a class="pill active" href="/tasks/${encodeURIComponent(inc.heal_task_id)}">Heal Task ↗</a>`
@@ -2480,12 +2706,7 @@ function render() {
           isAbandoned ? 'is-abandoned' : '',
           isArch ? 'is-archived' : '',
         ].filter(Boolean).join(' ');
-        const rowActionBtns = (isPlanned && t.plan_id && !isArch)
-          ? `<span class="row-actions">
-               <button type="button" class="row-action-btn run" data-plan-id="${esc(t.plan_id)}" data-task-id="${esc(t.task_id)}" data-task-title="${esc(rowTitle)}" title="Run planned stage now" aria-label="Run task ${esc(rowTitle)}" onclick="runPlannedTask(event, this)">Run</button>
-               <button type="button" class="row-action-btn" data-plan-id="${esc(t.plan_id)}" data-task-id="${esc(t.task_id)}" data-task-title="${esc(rowTitle)}" title="Abandon planned stage" aria-label="Abandon task ${esc(rowTitle)}" onclick="abandonPlannedTask(event, this)">Abandon</button>
-             </span>`
-          : `<button type="button" class="row-action-btn ${isArch?'restore':''}" data-task-id="${esc(t.task_id)}" data-next-archived="${isArch?'0':'1'}" data-task-label="${esc(rowTitle)}" title="${isArch?'Restore task':'Archive task'}" aria-label="${isArch?'Restore':'Archive'} task ${esc(rowTitle)}" onclick="handleTaskArchiveClick(event, this)">${isArch?'↩':'Archive'}</button>`;
+        const rowActionBtns = `<button type="button" class="row-action-btn ${isArch?'restore':''}" data-task-id="${esc(t.task_id)}" data-next-archived="${isArch?'0':'1'}" data-task-label="${esc(rowTitle)}" title="${isArch?'Restore task':'Archive task'}" aria-label="${isArch?'Restore':'Archive'} task ${esc(rowTitle)}" onclick="handleTaskArchiveClick(event, this)">${isArch?'↩':'Archive'}</button>`;
         return `<div class="${rowCls}" data-task-id="${esc(t.task_id)}" onclick="handleSelectTaskClick(this)">
           <div class="row-top">
             <span class="row-title"><span class="dot" style="background:${col}"></span><span class="row-title-text">${esc(rowTitle)}</span></span>
@@ -2636,6 +2857,7 @@ let stepFilter = 'all';
 let latest = null;
 const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 function esc(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function safeHttpUrl(u) { const s = String(u || '').trim(); return /^https?:\\/\\//i.test(s) ? s : ''; }
 function formatTs(iso) {
   const raw = String(iso || '').trim();
   if (!raw) return '';
@@ -2686,7 +2908,8 @@ function renderTranscript(data) {
   if (archBtn) {
     archBtn.textContent = data.archived ? 'Restore Task' : 'Archive Task';
   }
-  const prLink = meta.pr_url ? `<a href="${esc(meta.pr_url)}" target="_blank" rel="noopener">Review PR ↗</a>` : '';
+  const safeMetaPrUrl = safeHttpUrl(meta.pr_url);
+  const prLink = safeMetaPrUrl ? `<a href="${esc(safeMetaPrUrl)}" target="_blank" rel="noopener">Review PR ↗</a>` : '';
   const shots = (data.screenshots || []).map(fn => `<img src="/api/artifacts/${encodeURIComponent(data.task_id)}/${encodeURIComponent(fn)}" alt="${esc(fn)}" />`).join('');
 
   const ux = data.ux_audit;
@@ -2883,6 +3106,110 @@ def _rewrite_location_header(location: str, target_id: str, port: int) -> str:
     return location
 
 
+_MAX_PLAN_TITLE_LEN = 160
+_MAX_PLAN_PROMPT_LEN = 8000
+_MAX_PLAN_NOTE_LEN = 2000
+_MAX_PLAN_DEPENDS_ON = 20
+_LOCAL_ORIGIN_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_REPLAN_SEMAPHORE = threading.BoundedSemaphore(2)
+
+
+def _check_csrf_origin(headers: Any) -> tuple[bool, str | None]:
+    """Protect mutating /api/* routes from cross-site browser requests while keeping non-browser API clients working."""
+    if not headers:
+        return True, None
+    sec_fetch_site = (headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        return False, "Cross-site request blocked"
+    origin = (headers.get("Origin") or "").strip()
+    if not origin:
+        return True, None
+    if origin.lower() == "null":
+        return False, "Cross-origin request blocked"
+    parsed = urlsplit(origin)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return False, "Invalid Origin header"
+    origin_host = parsed.hostname.lower()
+    raw_host = (headers.get("Host") or "").strip()
+    req_hostname = ""
+    if raw_host:
+        hp = urlsplit(f"http://{raw_host}")
+        req_hostname = (hp.hostname or "").lower()
+    if req_hostname and origin_host == req_hostname:
+        return True, None
+    if origin_host in _LOCAL_ORIGIN_HOSTS and (not req_hostname or req_hostname in _LOCAL_ORIGIN_HOSTS):
+        return True, None
+    return False, "Cross-origin request blocked"
+
+
+def _validate_str_field(
+    body: dict[str, Any],
+    field: str,
+    *,
+    required: bool = False,
+    allow_empty: bool = False,
+    max_len: int = _MAX_PLAN_NOTE_LEN,
+) -> tuple[str | None, str | None]:
+    if field not in body or body[field] is None:
+        if required:
+            return None, f"'{field}' is required"
+        return None, None
+    raw = body[field]
+    if not isinstance(raw, str):
+        return None, f"'{field}' must be a string"
+    stripped = raw.strip()
+    if not stripped and (required or not allow_empty):
+        return None, f"'{field}' must not be empty"
+    if len(stripped) > max_len:
+        return None, f"'{field}' exceeds maximum length of {max_len} characters"
+    return stripped, None
+
+
+def _validate_depends_on(raw: Any) -> tuple[list[str] | None, str | None]:
+    if not isinstance(raw, list):
+        return None, "'depends_on' must be a list"
+    if len(raw) > _MAX_PLAN_DEPENDS_ON:
+        return None, f"'depends_on' cannot exceed {_MAX_PLAN_DEPENDS_ON} items"
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            return None, "All 'depends_on' entries must be strings"
+        s = item.strip()
+        if len(s) > 120:
+            return None, "Dependency reference exceeds maximum length"
+        if s:
+            cleaned.append(s)
+    return cleaned, None
+
+
+def _plan_unmet_dependencies(
+    pm: PlanManager,
+    plan: dict[str, Any],
+    plan_id: str,
+    task_id: str,
+) -> list[dict[str, Any]]:
+    if hasattr(pm, "unmet_dependencies"):
+        return list(pm.unmet_dependencies(plan_id, task_id))
+    tasks = list(plan.get("tasks") or [])
+    by_id = {str(t.get("task_id")): t for t in tasks if t.get("task_id")}
+    target = by_id.get(task_id)
+    if not target:
+        return []
+    unmet: list[dict[str, Any]] = []
+    for dep_id in target.get("depends_on") or []:
+        dep = by_id.get(str(dep_id))
+        if dep and str(dep.get("stage") or "planned") not in {"done", "abandoned"}:
+            unmet.append(
+                {
+                    "task_id": str(dep["task_id"]),
+                    "title": str(dep.get("title") or dep["task_id"]),
+                    "stage": str(dep.get("stage") or "planned"),
+                    "order": dep.get("order"),
+                }
+            )
+    return unmet
+
+
 def make_handler(
     redis_url: str,
     registry: ProjectRegistry | None = None,
@@ -2938,6 +3265,15 @@ def make_handler(
         def _dispatch(self, method: str) -> None:
             path, _, raw_query = self.path.partition("?")
 
+            if method in {"POST", "PATCH", "PUT", "DELETE"} and _is_mc_api_path(path):
+                csrf_ok, csrf_err = _check_csrf_origin(self.headers)
+                if not csrf_ok:
+                    self._send_json(
+                        {"ok": False, "error": csrf_err or "Cross-origin request blocked"},
+                        status=HTTPStatus.FORBIDDEN,
+                    )
+                    return
+
             if method == "GET" and path == "/api/previews":
                 self._send_json({"previews": mgr.list_previews()})
                 return
@@ -2992,26 +3328,35 @@ def make_handler(
                     body, ok = self._read_json_body(allow_empty=False)
                     if not ok or body is None:
                         return
-                    title = str(body.get("title") or "").strip()
-                    prompt = str(body.get("prompt") or "").strip()
-                    if not title or not prompt:
-                        self._send_json(
-                            {"ok": False, "error": "Both 'title' and 'prompt' are required"},
-                            status=HTTPStatus.BAD_REQUEST,
-                        )
+                    title, title_err = _validate_str_field(
+                        body, "title", required=True, max_len=_MAX_PLAN_TITLE_LEN
+                    )
+                    if title_err or title is None:
+                        self._send_json({"ok": False, "error": title_err or "Invalid title"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    prompt, prompt_err = _validate_str_field(
+                        body, "prompt", required=True, max_len=_MAX_PLAN_PROMPT_LEN
+                    )
+                    if prompt_err or prompt is None:
+                        self._send_json({"ok": False, "error": prompt_err or "Invalid prompt"}, status=HTTPStatus.BAD_REQUEST)
                         return
                     mut: dict[str, Any] = {"op": "add_task", "title": title, "prompt": prompt}
                     if "depends_on" in body and body["depends_on"] is not None:
-                        if not isinstance(body["depends_on"], list):
-                            self._send_json({"ok": False, "error": "'depends_on' must be a list"}, status=HTTPStatus.BAD_REQUEST)
+                        deps, deps_err = _validate_depends_on(body["depends_on"])
+                        if deps_err or deps is None:
+                            self._send_json({"ok": False, "error": deps_err or "Invalid depends_on"}, status=HTTPStatus.BAD_REQUEST)
                             return
-                        mut["depends_on"] = [str(d).strip() for d in body["depends_on"] if str(d).strip()]
-                    if body.get("mode") is not None and str(body.get("mode")).strip():
-                        mode_val = str(body["mode"]).strip()
-                        if mode_val not in {"auto", "single", "experiment"}:
-                            self._send_json({"ok": False, "error": "Invalid mode"}, status=HTTPStatus.BAD_REQUEST)
+                        mut["depends_on"] = deps
+                    if "mode" in body and body["mode"] is not None:
+                        if not isinstance(body["mode"], str):
+                            self._send_json({"ok": False, "error": "'mode' must be a string"}, status=HTTPStatus.BAD_REQUEST)
                             return
-                        mut["mode"] = mode_val
+                        mode_val = body["mode"].strip()
+                        if mode_val:
+                            if mode_val not in {"auto", "single", "experiment"}:
+                                self._send_json({"ok": False, "error": "Invalid mode"}, status=HTTPStatus.BAD_REQUEST)
+                                return
+                            mut["mode"] = mode_val
                     if "browser_verify" in body:
                         if body["browser_verify"] is not None and not isinstance(body["browser_verify"], bool):
                             self._send_json(
@@ -3020,8 +3365,14 @@ def make_handler(
                             )
                             return
                         mut["browser_verify"] = body["browser_verify"]
-                    if body.get("rationale") is not None:
-                        mut["rationale"] = str(body["rationale"]).strip()
+                    rationale, rat_err = _validate_str_field(
+                        body, "rationale", required=False, allow_empty=True, max_len=_MAX_PLAN_NOTE_LEN
+                    )
+                    if rat_err:
+                        self._send_json({"ok": False, "error": rat_err}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    if rationale is not None:
+                        mut["rationale"] = rationale
                     if pm.get_plan(plan_id) is None:
                         self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
                         return
@@ -3031,7 +3382,10 @@ def make_handler(
                         actor="human",
                         reason="Added from Mission Control",
                     )
-                    self._send_json({"ok": True, "plan": updated_plan, "applied_mutations": applied})
+                    effective_applied = [
+                        m for m in (applied or []) if not (isinstance(m, dict) and m.get("skipped"))
+                    ]
+                    self._send_json({"ok": True, "plan": updated_plan, "applied_mutations": effective_applied})
                     return
 
                 if method == "PATCH" and len(segments) == 3 and segments[1] == "tasks":
@@ -3042,28 +3396,35 @@ def make_handler(
                     body, ok = self._read_json_body(allow_empty=False)
                     if not ok or body is None:
                         return
-                    plan = pm.get_plan(plan_id)
-                    if plan is None:
-                        self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
-                        return
-                    if not any(t.get("task_id") == tid for t in (plan.get("tasks") or [])):
-                        self._send_json({"ok": False, "error": f"Unknown task in plan: {tid}"}, status=HTTPStatus.NOT_FOUND)
-                        return
                     mut = {"op": "update_task", "task_id": tid}
-                    for field in ("title", "prompt", "rationale"):
-                        if field in body and body[field] is not None:
-                            mut[field] = str(body[field]).strip()
+                    for field, max_len, allow_empty in (
+                        ("title", _MAX_PLAN_TITLE_LEN, False),
+                        ("prompt", _MAX_PLAN_PROMPT_LEN, False),
+                        ("rationale", _MAX_PLAN_NOTE_LEN, True),
+                    ):
+                        val, err = _validate_str_field(
+                            body, field, required=False, allow_empty=allow_empty, max_len=max_len
+                        )
+                        if err:
+                            self._send_json({"ok": False, "error": err}, status=HTTPStatus.BAD_REQUEST)
+                            return
+                        if val is not None:
+                            mut[field] = val
                     if "mode" in body and body["mode"] is not None:
-                        mode_val = str(body["mode"]).strip()
+                        if not isinstance(body["mode"], str):
+                            self._send_json({"ok": False, "error": "'mode' must be a string"}, status=HTTPStatus.BAD_REQUEST)
+                            return
+                        mode_val = body["mode"].strip()
                         if mode_val not in {"auto", "single", "experiment"}:
                             self._send_json({"ok": False, "error": "Invalid mode"}, status=HTTPStatus.BAD_REQUEST)
                             return
                         mut["mode"] = mode_val
                     if "depends_on" in body and body["depends_on"] is not None:
-                        if not isinstance(body["depends_on"], list):
-                            self._send_json({"ok": False, "error": "'depends_on' must be a list"}, status=HTTPStatus.BAD_REQUEST)
+                        deps, deps_err = _validate_depends_on(body["depends_on"])
+                        if deps_err or deps is None:
+                            self._send_json({"ok": False, "error": deps_err or "Invalid depends_on"}, status=HTTPStatus.BAD_REQUEST)
                             return
-                        mut["depends_on"] = [str(d).strip() for d in body["depends_on"] if str(d).strip()]
+                        mut["depends_on"] = deps
                     if "browser_verify" in body:
                         if body["browser_verify"] is not None and not isinstance(body["browser_verify"], bool):
                             self._send_json(
@@ -3072,13 +3433,29 @@ def make_handler(
                             )
                             return
                         mut["browser_verify"] = body["browser_verify"]
+                    plan = pm.get_plan(plan_id)
+                    if plan is None:
+                        self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    if not any(t.get("task_id") == tid for t in (plan.get("tasks") or [])):
+                        self._send_json({"ok": False, "error": f"Unknown task in plan: {tid}"}, status=HTTPStatus.NOT_FOUND)
+                        return
                     updated_plan, applied = pm.apply_mutations(
                         plan_id,
                         [mut],
                         actor="human",
                         reason="Edited in Mission Control",
                     )
-                    self._send_json({"ok": True, "plan": updated_plan, "applied_mutations": applied})
+                    effective_applied = [
+                        m for m in (applied or []) if not (isinstance(m, dict) and m.get("skipped"))
+                    ]
+                    if not effective_applied:
+                        self._send_json(
+                            {"ok": False, "error": "Task cannot be modified in its current stage"},
+                            status=HTTPStatus.CONFLICT,
+                        )
+                        return
+                    self._send_json({"ok": True, "plan": updated_plan, "applied_mutations": effective_applied})
                     return
 
                 if method == "POST" and len(segments) == 4 and segments[1] == "tasks" and segments[3] == "abandon":
@@ -3089,6 +3466,12 @@ def make_handler(
                     body, ok = self._read_json_body(allow_empty=True)
                     if not ok or body is None:
                         return
+                    reason_val, reason_err = _validate_str_field(
+                        body, "reason", required=False, allow_empty=True, max_len=_MAX_PLAN_NOTE_LEN
+                    )
+                    if reason_err:
+                        self._send_json({"ok": False, "error": reason_err}, status=HTTPStatus.BAD_REQUEST)
+                        return
                     plan = pm.get_plan(plan_id)
                     if plan is None:
                         self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
@@ -3096,14 +3479,23 @@ def make_handler(
                     if not any(t.get("task_id") == tid for t in (plan.get("tasks") or [])):
                         self._send_json({"ok": False, "error": f"Unknown task in plan: {tid}"}, status=HTTPStatus.NOT_FOUND)
                         return
-                    reason = str(body.get("reason") or "Abandoned from Mission Control").strip() or "Abandoned from Mission Control"
+                    reason = reason_val or "Abandoned from Mission Control"
                     updated_plan, applied = pm.apply_mutations(
                         plan_id,
                         [{"op": "abandon_task", "task_id": tid, "reason": reason}],
                         actor="human",
                         reason=reason,
                     )
-                    self._send_json({"ok": True, "plan": updated_plan, "applied_mutations": applied})
+                    effective_applied = [
+                        m for m in (applied or []) if not (isinstance(m, dict) and m.get("skipped"))
+                    ]
+                    if not effective_applied:
+                        self._send_json(
+                            {"ok": False, "error": "Task cannot be modified in its current stage"},
+                            status=HTTPStatus.CONFLICT,
+                        )
+                        return
+                    self._send_json({"ok": True, "plan": updated_plan, "applied_mutations": effective_applied})
                     return
 
                 if method == "POST" and len(segments) == 4 and segments[1] == "tasks" and segments[3] == "run":
@@ -3114,6 +3506,12 @@ def make_handler(
                     body, ok = self._read_json_body(allow_empty=True)
                     if not ok or body is None:
                         return
+                    force = False
+                    if "force" in body and body["force"] is not None:
+                        if not isinstance(body["force"], bool):
+                            self._send_json({"ok": False, "error": "'force' must be a boolean"}, status=HTTPStatus.BAD_REQUEST)
+                            return
+                        force = body["force"]
                     plan = pm.get_plan(plan_id)
                     if plan is None:
                         self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
@@ -3121,6 +3519,32 @@ def make_handler(
                     target_task = next((t for t in (plan.get("tasks") or []) if t.get("task_id") == tid), None)
                     if target_task is None:
                         self._send_json({"ok": False, "error": f"Unknown task in plan: {tid}"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    task_stage = str(target_task.get("stage") or "planned")
+                    if task_stage != "planned":
+                        self._send_json(
+                            {
+                                "ok": False,
+                                "error": f"Task cannot be run in its current stage '{task_stage}'",
+                                "unmet_dependencies": [],
+                            },
+                            status=HTTPStatus.CONFLICT,
+                        )
+                        return
+                    unmet = _plan_unmet_dependencies(pm, plan, plan_id, tid)
+                    if unmet and not force:
+                        dep_labels = ", ".join(
+                            f"Stage {d['order']}" if d.get("order") else str(d.get("title") or d.get("task_id"))
+                            for d in unmet
+                        )
+                        self._send_json(
+                            {
+                                "ok": False,
+                                "error": f"Task has unmet dependencies ({dep_labels}); complete upstream stages first or pass force=true",
+                                "unmet_dependencies": unmet,
+                            },
+                            status=HTTPStatus.CONFLICT,
+                        )
                         return
                     msg_id = _publish_inbound_directive(
                         redis_url,
@@ -3131,6 +3555,7 @@ def make_handler(
                         target_task_id=tid,
                         project=str(plan.get("project") or "") or None,
                         repo_root=str(plan.get("repo_root") or "") or None,
+                        extra={"force": True} if force else None,
                     )
                     self._send_json(
                         {
@@ -3139,6 +3564,7 @@ def make_handler(
                             "task_id": tid,
                             "command": "plan_run_task",
                             "msg_id": msg_id,
+                            "force": force,
                         }
                     )
                     return
@@ -3185,18 +3611,27 @@ def make_handler(
                     body, ok = self._read_json_body(allow_empty=True)
                     if not ok or body is None:
                         return
+                    reason_val, reason_err = _validate_str_field(
+                        body, "reason", required=False, allow_empty=True, max_len=_MAX_PLAN_NOTE_LEN
+                    )
+                    if reason_err:
+                        self._send_json({"ok": False, "error": reason_err}, status=HTTPStatus.BAD_REQUEST)
+                        return
                     plan = pm.get_plan(plan_id)
                     if plan is None:
                         self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
                         return
-                    reason = str(body.get("reason") or "Abandoned remaining from Mission Control").strip() or "Abandoned remaining from Mission Control"
+                    reason = reason_val or "Abandoned remaining from Mission Control"
                     updated_plan, applied = pm.apply_mutations(
                         plan_id,
                         [{"op": "abandon_remaining", "reason": reason}],
                         actor="human",
                         reason=reason,
                     )
-                    self._send_json({"ok": True, "plan": updated_plan, "applied_mutations": applied})
+                    effective_applied = [
+                        m for m in (applied or []) if not (isinstance(m, dict) and m.get("skipped"))
+                    ]
+                    self._send_json({"ok": True, "plan": updated_plan, "applied_mutations": effective_applied})
                     return
 
                 if method == "POST" and len(segments) == 2 and segments[1] == "auto-advance":
@@ -3217,11 +3652,13 @@ def make_handler(
                     body, ok = self._read_json_body(allow_empty=True)
                     if not ok or body is None:
                         return
-                    plan = pm.get_plan(plan_id)
-                    if plan is None:
-                        self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
+                    feedback_val, fb_err = _validate_str_field(
+                        body, "feedback", required=False, allow_empty=True, max_len=_MAX_PLAN_NOTE_LEN
+                    )
+                    if fb_err:
+                        self._send_json({"ok": False, "error": fb_err}, status=HTTPStatus.BAD_REQUEST)
                         return
-                    feedback = str(body.get("feedback") or "").strip()
+                    feedback = feedback_val or ""
                     replan_kwargs: dict[str, Any] = {
                         "trigger_reason": "dashboard_replan",
                         "user_feedback": feedback,
@@ -3231,7 +3668,12 @@ def make_handler(
                             self._send_json({"ok": False, "error": "'use_llm' must be a boolean"}, status=HTTPStatus.BAD_REQUEST)
                             return
                         replan_kwargs["use_llm"] = body["use_llm"]
-                    replan_res = replan_remaining_tasks(plan, **replan_kwargs)
+                    plan = pm.get_plan(plan_id)
+                    if plan is None:
+                        self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    with _REPLAN_SEMAPHORE:
+                        replan_res = replan_remaining_tasks(plan, **replan_kwargs)
                     mutations = list(replan_res.get("mutations") or [])
                     summary = str(replan_res.get("summary") or "").strip()
                     if mutations:
@@ -3243,12 +3685,15 @@ def make_handler(
                         )
                     else:
                         updated_plan, applied = plan, []
+                    effective_applied = [
+                        m for m in (applied or []) if not (isinstance(m, dict) and m.get("skipped"))
+                    ]
                     self._send_json(
                         {
                             "ok": True,
                             "plan": updated_plan,
                             "summary": summary,
-                            "applied_mutations": applied,
+                            "applied_mutations": effective_applied,
                             "mode": replan_res.get("mode"),
                         }
                     )

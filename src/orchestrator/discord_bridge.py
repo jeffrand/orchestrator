@@ -1179,6 +1179,7 @@ class DiscordGatewayClient:
         channel_id: str,
         user_id: str,
         custom_id: str,
+        message_id: str | None = None,
     ) -> TaskEventEnvelope | None:
         target_tid = (
             custom_id.split(":", 1)[1].strip() if ":" in custom_id else ""
@@ -1190,6 +1191,12 @@ class DiscordGatewayClient:
                 "Could not determine which task to build with defaults.",
             )
             return None
+
+        if message_id:
+            try:
+                await self.rest.edit_message(channel_id, message_id, components=[])
+            except Exception:
+                pass
 
         proj, resolved_repo = self._resolve_task_project_and_repo(target_tid, channel_id)
         proj_name = proj.name if proj else self.task_projects.get(target_tid)
@@ -1425,15 +1432,18 @@ class DiscordGatewayClient:
         if not raw_tasks:
             return None
         tasks = sorted(raw_tasks, key=lambda t: int(t.get("order") or 0))
-        primary_stages = {"in_progress", "in_review", "waiting_for_input"}
-        primary = [t for t in tasks if str(t.get("stage") or "").strip().lower() in primary_stages]
-        if primary:
-            return str(primary[-1]["task_id"])
-        secondary_stages = {"in_testing", "re_integrating", "blocked", "pending"}
-        secondary = [t for t in tasks if str(t.get("stage") or "").strip().lower() in secondary_stages]
-        if secondary:
-            return str(secondary[-1]["task_id"])
-        return str(tasks[-1]["task_id"])
+        priority_buckets = (
+            {"waiting_for_input"},
+            {"in_review"},
+            {"in_progress", "in_testing", "re_integrating", "pending"},
+            {"blocked"},
+            {"done"},
+        )
+        for bucket in priority_buckets:
+            matched = [t for t in tasks if str(t.get("stage") or "").strip().lower() in bucket]
+            if matched:
+                return str(matched[-1]["task_id"])
+        return None
 
     @staticmethod
     def _plan_has_planned_tasks(plan: dict[str, Any] | None) -> bool:
@@ -1888,7 +1898,7 @@ class DiscordGatewayClient:
                 channel_id=target_channel,
                 task_id=task_id,
                 title=f"{inferred_title} — {prompt_text[:50]}",
-                initial_message=f"Starting **{inferred_title}** (`{task_id}`) for <@{user_id}>:\n> {prompt_text[:300]}",
+                initial_message=f"Starting **{inferred_title}** (`{task_id}`) for <@{user_id}> — {prompt_text[:200]}",
                 is_forum=is_forum,
             )
             tid_str = str(thread.get("id", ""))
@@ -2210,6 +2220,7 @@ class DiscordGatewayClient:
                     channel_id=channel_id,
                     user_id=user_id,
                     custom_id=cid,
+                    message_id=str((data.get("message") or {}).get("id") or "") or None,
                 )
             elif cid.startswith("orch_clarify_explore:"):
                 await self._handle_clarify_explore_button(
@@ -2552,7 +2563,7 @@ class DiscordGatewayClient:
                 channel_id=target_channel,
                 task_id=task_id,
                 title=f"{inferred_title} — {prompt_text[:50]}",
-                initial_message=f"Starting **{inferred_title}** (`{task_id}`) for <@{user_id}>:\n> {prompt_text[:300]}",
+                initial_message=f"Starting **{inferred_title}** (`{task_id}`) for <@{user_id}> — {prompt_text[:200]}",
                 is_forum=is_forum,
             )
             tid_str = str(thread.get("id", ""))
@@ -2912,9 +2923,9 @@ class DiscordGatewayClient:
 
         fields: list[dict[str, Any]] = []
         if pr_url:
-            fields.append({"name": "Review PR", "value": f"[Open\u00a0PR\u00a0↗]({pr_url})", "inline": True})
+            fields.append({"name": "Review PR", "value": f"[Open PR ↗]({pr_url})", "inline": True})
         if preview_url:
-            fields.append({"name": "Live Preview", "value": f"[Live\u00a0Preview\u00a0↗]({preview_url})", "inline": True})
+            fields.append({"name": "Live Preview", "value": f"[Live Preview ↗]({preview_url})", "inline": True})
         if diff_stat:
             compact_stat = diff_stat.splitlines()[-1].strip()
             fields.append({"name": "Scope", "value": f"`{compact_stat[:120]}`", "inline": True})
@@ -2963,8 +2974,8 @@ class DiscordGatewayClient:
                         line += f"\n> *Default:* {default}"
                     q_blocks.append(line)
                 if q_blocks:
-                    blocks.append("\n\n".join(q_blocks))
-                    return clamp_text("\n\n".join(blocks), 3200)
+                    blocks.append("\n".join(q_blocks))
+                    return clamp_text("\n".join(blocks), 3200)
         return clamp_text(cls._sanitize_discord_text(fallback_summary), 3200)
 
     def _build_plan_embed(
@@ -2982,6 +2993,17 @@ class DiscordGatewayClient:
         total_count = len(non_abandoned) if non_abandoned else len(tasks)
         abandoned_count = max(0, len(tasks) - len(non_abandoned))
         has_planned = any(str(t.get("stage") or "").strip().lower() == "planned" for t in tasks)
+        stage_by_id = {
+            str(t.get("task_id") or ""): str(t.get("stage") or "planned").strip().lower()
+            for t in tasks
+        }
+        ready_count = 0
+        for t in tasks:
+            if str(t.get("stage") or "").strip().lower() != "planned":
+                continue
+            deps = [str(d).strip() for d in (t.get("depends_on") or []) if str(d).strip()]
+            if all(d not in stage_by_id or stage_by_id[d] in {"done", "abandoned"} for d in deps):
+                ready_count += 1
         plan_status = str(plan_snapshot.get("status") or "active").strip().lower()
         is_completed = plan_status == "completed" or (
             total_count > 0 and done_count == total_count and not has_planned
@@ -3010,7 +3032,7 @@ class DiscordGatewayClient:
             "description": description,
             "color": color,
             "fields": [
-                {"name": "Project Dashboard", "value": f"[Mission\u00a0Control\u00a0↗]({dash_url})", "inline": True},
+                {"name": "Project Dashboard", "value": f"[Mission Control ↗]({dash_url})", "inline": True},
                 {"name": "Auto-Advance", "value": "On" if auto_adv else "Off", "inline": True},
             ],
             "footer": {"text": " • ".join(footer_parts) or "Living Plan"},
@@ -3027,6 +3049,7 @@ class DiscordGatewayClient:
                             "style": 3,
                             "label": "Run Next Stage",
                             "custom_id": f"orch_plan_advance:{plan_id}",
+                            "disabled": ready_count == 0,
                         },
                         {
                             "type": 2,
@@ -3075,8 +3098,8 @@ class DiscordGatewayClient:
                 "description": clarify_desc or "Please clarify a few details before we start building.",
                 "color": 0xF0883E,
                 "fields": [
-                    {"name": "Project Dashboard", "value": f"[Mission\u00a0Control\u00a0↗]({dash_url})", "inline": True},
-                    {"name": "Full Steps / Responses", "value": f"[Transcript\u00a0↗]({transcript_url})", "inline": True},
+                    {"name": "Project Dashboard", "value": f"[Mission Control ↗]({dash_url})", "inline": True},
+                    {"name": "Full Steps / Responses", "value": f"[Transcript ↗]({transcript_url})", "inline": True},
                 ],
                 "footer": {"text": "Reply in this thread to answer/override, or click Build with Defaults."},
             }
@@ -3119,13 +3142,13 @@ class DiscordGatewayClient:
         cleaned_summary = self._sanitize_discord_text(current_summary)
         fields = [
             {"name": "Recent Progress", "value": recent, "inline": False},
-            {"name": "Project Dashboard", "value": f"[Mission\u00a0Control\u00a0↗]({dash_url})", "inline": True},
-            {"name": "Full Steps / Responses", "value": f"[Transcript\u00a0↗]({transcript_url})", "inline": True},
+            {"name": "Project Dashboard", "value": f"[Mission Control ↗]({dash_url})", "inline": True},
+            {"name": "Full Steps / Responses", "value": f"[Transcript ↗]({transcript_url})", "inline": True},
         ]
         if pr_url:
-            fields.append({"name": "Review PR", "value": f"[Open\u00a0PR\u00a0↗]({pr_url})", "inline": True})
+            fields.append({"name": "Review PR", "value": f"[Open PR ↗]({pr_url})", "inline": True})
         if preview_url:
-            fields.append({"name": "Live Preview", "value": f"[Live\u00a0Preview\u00a0↗]({preview_url})", "inline": True})
+            fields.append({"name": "Live Preview", "value": f"[Live Preview ↗]({preview_url})", "inline": True})
         if isinstance(browser_verification, dict):
             fields.append(
                 {
@@ -3267,11 +3290,16 @@ class DiscordGatewayClient:
                 added += 1
             if th_str not in self.tracked_threads:
                 self.tracked_threads[th_str] = tid_str
+        titles = await self.bus.client.hgetall("discord:task_titles")
+        for k, v in titles.items():
+            k_str = str(k)
+            val_str = str(v)
+            if val_str:
+                self.task_titles[k_str] = val_str
         if added > 0:
             for redis_key, target_dict in (
                 ("discord:task_owners", self.task_owners),
                 ("discord:task_projects", self.task_projects),
-                ("discord:task_titles", self.task_titles),
                 ("discord:task_modes", self.task_modes),
                 ("discord:status_msgs", self.status_message_ids),
             ):
@@ -3317,6 +3345,10 @@ class DiscordGatewayClient:
                 extra_ps = extra.get("plan_snapshot")
                 raw_plan_snapshot = extra_ps if isinstance(extra_ps, dict) else None
             plan_snapshot: dict[str, Any] | None = raw_plan_snapshot
+            if isinstance(plan_snapshot, dict):
+                for pt in plan_snapshot.get("tasks") or []:
+                    if isinstance(pt, dict) and pt.get("task_id") and pt.get("title"):
+                        self.task_titles[str(pt["task_id"])] = str(pt["title"]).strip()
 
             is_pure_plan_card = (
                 isinstance(plan_snapshot, dict)
@@ -3450,15 +3482,31 @@ class DiscordGatewayClient:
                         self.status_message_ids[task_id] = str(msg["id"])
                         await self.bus.client.hset("discord:status_msgs", task_id, str(msg["id"]))
             else:
+                owner_id = self.task_owners.get(task_id)
+                clarify_content = f"<@{owner_id}>" if (is_clarifying and owner_id) else ""
+                clarify_mentions = (
+                    {"parse": [], "users": [owner_id]} if (is_clarifying and owner_id) else ALLOWED_MENTIONS_NONE
+                )
                 if status_msg_id:
-                    await self.rest.edit_message(thread_id, status_msg_id, embeds=[embed], components=action_rows)
+                    await self.rest.edit_message(
+                        thread_id,
+                        status_msg_id,
+                        content=clarify_content,
+                        embeds=[embed],
+                        components=action_rows,
+                    )
                 else:
-                    msg = await self.rest.post_message(thread_id, "", embeds=[embed], components=action_rows)
+                    msg = await self.rest.post_message(
+                        thread_id,
+                        clarify_content,
+                        embeds=[embed],
+                        components=action_rows,
+                        allowed_mentions=clarify_mentions,
+                    )
                     if msg.get("id"):
                         self.status_message_ids[task_id] = str(msg["id"])
                         await self.bus.client.hset("discord:status_msgs", task_id, str(msg["id"]))
 
-                owner_id = self.task_owners.get(task_id)
                 should_ping = bool(owner_id and env.kind in {"verdict", "blocked", "question"})
 
                 if env.payload.artifacts:
@@ -3503,21 +3551,15 @@ class DiscordGatewayClient:
                         repo_root=task_repo,
                         allowed_mentions=mentions_cfg,
                     )
-                elif should_ping:
+                elif should_ping and not is_clarifying:
                     if env.kind == "question":
-                        if is_clarifying:
-                            q_msg = (
-                                f"<@{owner_id}> Quick clarification needed for `{task_id}` before building — "
-                                "reply in this thread to answer/override, or click **Build with Defaults** above."
-                            )
-                        else:
-                            q_raw = str(extra.get("question_text") or "").strip()
-                            q_clean = self._sanitize_discord_text(q_raw) if q_raw else ""
-                            q_block = f"\n\n{clamp_text(q_clean, 1500)}\n" if q_clean else " "
-                            q_msg = (
-                                f"<@{owner_id}> **Question for you (`{task_id}`):**{q_block}\n"
-                                "*(Just reply directly in this thread to answer — no `/steer` needed.)*"
-                            )
+                        q_raw = str(extra.get("question_text") or "").strip()
+                        q_clean = self._sanitize_discord_text(q_raw) if q_raw else ""
+                        q_block = f"\n\n{clamp_text(q_clean, 1500)}\n" if q_clean else " "
+                        q_msg = (
+                            f"<@{owner_id}> **Question for you (`{task_id}`):**{q_block}\n"
+                            "*(Just reply directly in this thread to answer — no `/steer` needed.)*"
+                        )
                         await self.rest.post_message(
                             thread_id,
                             q_msg,

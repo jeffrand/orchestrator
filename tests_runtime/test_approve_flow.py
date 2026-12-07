@@ -548,3 +548,254 @@ async def test_approve_on_plan_stage_one_syncs_done_replans_and_auto_dispatches_
         assert any(e.kind == "status" and e.payload.plan_snapshot is not None and e.payload.plan_id == plan_id for e in s1_envs)
     finally:
         await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_approve_local_only_repo_merges_into_base_marks_done_and_auto_advances_stage_two(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.planner import PlanManager
+
+    s1_tid = "local-s1-7001"
+    s2_tid = "local-s2-7002"
+
+    wt_mgr = WorktreeManager(temp_git_repo)
+    h1 = wt_mgr.create_worktree(s1_tid, "track-main")
+    (h1.path / "models.py").write_text("SCHEMA_VERSION = 1\n", encoding="utf-8")
+    (h1.path / "routes.py").write_text("ROUTES = ['/health', '/items']\n", encoding="utf-8")
+
+    pm = PlanManager(redis_url)
+    plan = pm.create_plan(
+        goal="Build local-only beacon service with API and UI",
+        project="beacon",
+        repo_root=str(temp_git_repo),
+        thread_id="thread_local_plan_1",
+        owner_id="owner_local_1",
+        auto_advance=True,
+        clarify_summary="1. **Storage** (SQLite vs memory)\n   - Decision: Use local SQLite database.",
+        tasks=[
+            {"task_id": s1_tid, "title": "Stage 1 Models & Routes", "prompt": "Create models and routes", "stage": "in_review", "depends_on": [], "mode": "single"},
+            {"task_id": s2_tid, "title": "Stage 2 Dashboard UI", "prompt": "Build dashboard UI on top of Stage 1", "stage": "planned", "depends_on": [s1_tid], "mode": "single"},
+        ],
+    )
+    plan_id = plan["plan_id"]
+
+    stage2_calls: list[dict[str, Any]] = []
+    stopped_previews: list[str] = []
+    restarted_previews: list[str] = []
+
+    async def fake_agy(
+        self: HostCoordinator,
+        prompt: str,
+        worktree: Any,
+        task_id: str,
+        track: str,
+        resume_session_id: str | None = None,
+    ) -> tuple[int, str, str]:
+        stage2_calls.append(
+            {
+                "task_id": task_id,
+                "prompt": prompt,
+                "has_models": (worktree.path / "models.py").is_file(),
+                "has_routes": (worktree.path / "routes.py").is_file(),
+            }
+        )
+        (worktree.path / "ui.html").write_text("<h1>Beacon</h1>\n", encoding="utf-8")
+        return 0, "Built Stage 2 UI on top of merged Stage 1 models.", "agy-local-s2"
+
+    async def fake_start_preview(
+        self: HostCoordinator,
+        target_id: str,
+        app_dir: Path,
+        *,
+        project_name: str | None = None,
+        task_id: str | None = None,
+        restart: bool = False,
+    ) -> str | None:
+        if restart:
+            restarted_previews.append(target_id)
+            return f"https://demo.trycloudflare.com/preview/{target_id}/"
+        return None
+
+    monkeypatch.setattr("orchestrator.coordinator.replan_remaining_tasks", lambda p, **_kw: {"summary": "No changes.", "mutations": [], "mode": "heuristic"})
+    monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: "/bin/agy"))
+    monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: None))
+    monkeypatch.setattr(HostCoordinator, "run_antigravity_streaming", fake_agy)
+    monkeypatch.setattr(HostCoordinator, "run_repo_tests", lambda self, _r, _w: None)
+    monkeypatch.setattr(HostCoordinator, "_ensure_draft_pr", lambda self, *_a, **_kw: asyncio.sleep(0, result=None))
+    monkeypatch.setattr(HostCoordinator, "_best_effort_start_preview", fake_start_preview)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    monkeypatch.setattr(coord._preview_manager, "stop_preview", lambda target_id: stopped_previews.append(target_id) or True)
+    try:
+        await bus.client.hset(
+            f"discord:task_meta:{s1_tid}",
+            mapping={"last_summary": "Created models.py and /items route.", "test_summary": "pytest -q: exit 0 (2 passed)"},
+        )
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=s1_tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="owner_local_1"),
+                payload=EventPayload(summary="approve", command="approve", repo_root=str(temp_git_repo), project="beacon"),
+            )
+        )
+        await coord.drain_background_tasks()
+
+        # 1) Local-only merge landed Stage 1 files directly onto base branch `main` and cleaned up Stage 1 worktree
+        assert (temp_git_repo / "models.py").is_file()
+        assert (temp_git_repo / "routes.py").is_file()
+        assert not wt_mgr.worktree_path(s1_tid, "track-main").exists()
+        assert s1_tid in stopped_previews
+        assert "beacon" in restarted_previews
+
+        # 2) Stage 1 verdict was marked `done` with local merge note
+        s1_out = await bus.client.xrange(bus.discord_outbound_stream(s1_tid), "-", "+")
+        s1_envs = [TaskEventEnvelope.from_json(f["envelope"]) for _, f in s1_out]
+        verdict = next(e for e in s1_envs if e.kind == "verdict")
+        assert (verdict.payload.model_extra or {}).get("workflow_status") == "done"
+        assert "Merged locally into `main`" in verdict.payload.summary
+
+        # 3) Plan synced Stage 1 `done` with handoff AND auto-advanced Stage 2 onto Stage 1's merged code
+        updated = pm.get_plan(plan_id)
+        assert updated is not None
+        by_id = {t["task_id"]: t for t in updated["tasks"]}
+        assert by_id[s1_tid]["stage"] == "done"
+        handoff = by_id[s1_tid].get("handoff")
+        assert isinstance(handoff, dict)
+        assert "models.py" in handoff.get("files_changed", [])
+        assert "routes.py" in handoff.get("files_changed", [])
+        assert handoff.get("diff_stat")
+
+        assert len(stage2_calls) == 1
+        assert stage2_calls[0]["task_id"] == s2_tid
+        assert stage2_calls[0]["has_models"] is True
+        assert stage2_calls[0]["has_routes"] is True
+        assert "models.py" in stage2_calls[0]["prompt"]
+        assert "routes.py" in stage2_calls[0]["prompt"]
+        assert "Use local SQLite database" in stage2_calls[0]["prompt"]
+    finally:
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_approve_local_only_merge_conflict_aborts_cleanly_and_emits_blocked(
+    redis_url: str,
+    temp_git_repo: Path,
+) -> None:
+    tid = "conflict-s1-7010"
+    wt_mgr = WorktreeManager(temp_git_repo)
+    h1 = wt_mgr.create_worktree(tid, "track-main")
+    (h1.path / "README.md").write_text("# Worktree Version\n", encoding="utf-8")
+
+    # Conflicting commit on main
+    (temp_git_repo / "README.md").write_text("# Main Version\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=temp_git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "main conflict"], cwd=temp_git_repo, check=True, capture_output=True)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    try:
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(summary="approve", command="approve", repo_root=str(temp_git_repo)),
+            )
+        )
+        out = await bus.client.xrange(bus.discord_outbound_stream(tid), "-", "+")
+        assert len(out) == 1
+        env = TaskEventEnvelope.from_json(out[0][1]["envelope"])
+        assert env.kind == "blocked"
+        assert (env.payload.model_extra or {}).get("workflow_status") == "blocked"
+        assert "aborted cleanly" in env.payload.summary.lower()
+        # Base repo must NOT be left in a mid-merge conflicted state
+        assert not (temp_git_repo / ".git" / "MERGE_HEAD").exists()
+        assert (temp_git_repo / "README.md").read_text(encoding="utf-8") == "# Main Version\n"
+    finally:
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_approve_remote_pr_merge_failure_keeps_re_integrating_and_uses_base_branch(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.planner import PlanManager
+
+    s1_tid = "rem-s1-7020"
+    s2_tid = "rem-s2-7021"
+    wt_mgr = WorktreeManager(temp_git_repo)
+    wt_mgr.create_worktree(s1_tid, "track-main")
+
+    pm = PlanManager(redis_url)
+    plan = pm.create_plan(
+        goal="Remote repo multi-stage release",
+        project="remote-app",
+        repo_root=str(temp_git_repo),
+        auto_advance=True,
+        tasks=[
+            {"task_id": s1_tid, "title": "Stage 1", "prompt": "Build Stage 1", "stage": "in_review", "depends_on": []},
+            {"task_id": s2_tid, "title": "Stage 2", "prompt": "Build Stage 2", "stage": "planned", "depends_on": [s1_tid]},
+        ],
+    )
+    plan_id = plan["plan_id"]
+    gh_calls: list[list[str]] = []
+
+    def fake_subprocess_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        gh_calls.append(cmd)
+        if cmd[1:3] == ["pr", "view"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no pull requests found")
+        if cmd[1:3] == ["pr", "create"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/org/repo/pull/505\n", stderr="")
+        if cmd[1:3] == ["pr", "merge"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="merge blocked by required checks")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(WorktreeManager, "commit_and_push", lambda self, _t, _tr, _m: ("bbb2222", True))
+    monkeypatch.setattr("orchestrator.coordinator.shutil.which", lambda name: "/usr/bin/gh" if name == "gh" else None)
+    monkeypatch.setattr("orchestrator.coordinator.subprocess.run", fake_subprocess_run)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url, github_base_branch="develop")
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    try:
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=s1_tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(summary="approve", command="approve", repo_root=str(temp_git_repo)),
+            )
+        )
+        await coord.drain_background_tasks()
+
+        create_cmd = next(c for c in gh_calls if c[1:3] == ["pr", "create"])
+        base_idx = create_cmd.index("--base")
+        assert create_cmd[base_idx + 1] == "develop"
+
+        out = await bus.client.xrange(bus.discord_outbound_stream(s1_tid), "-", "+")
+        verdict = TaskEventEnvelope.from_json(out[-1][1]["envelope"])
+        assert (verdict.payload.model_extra or {}).get("workflow_status") == "re_integrating"
+
+        updated = pm.get_plan(plan_id)
+        assert updated is not None
+        by_id = {t["task_id"]: t for t in updated["tasks"]}
+        assert by_id[s1_tid]["stage"] == "re_integrating"
+        assert by_id[s2_tid]["stage"] == "planned"
+        assert await bus.client.xlen(bus.discord_inbound_stream(s2_tid)) == 0
+    finally:
+        await bus.close()
