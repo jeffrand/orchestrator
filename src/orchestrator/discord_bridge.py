@@ -102,7 +102,7 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
     },
     {
         "name": "plan",
-        "description": "Decompose an initiative goal into a Living Task Graph and execute stage-by-stage",
+        "description": "Draft a multi-stage Living Plan & ask clarifying questions before writing code",
         "options": [
             {
                 "name": "goal",
@@ -1538,8 +1538,8 @@ class DiscordGatewayClient:
             task_id=task_id,
             title=f"🗺️ Plan: {inferred_title}"[:100],
             initial_message=(
-                f"🗺️ Starting Living Plan **{inferred_title}** (`{task_id}`) for <@{user_id}> "
-                f"(auto-advance: `{'on' if auto_advance_val else 'off'}`):\n> {clean_goal[:300]}"
+                f"🗺️ Drafting Living Plan & clarifying questions for **{inferred_title}** (`{task_id}`) for <@{user_id}> "
+                f"(auto-advance: `{'on' if auto_advance_val else 'off'}`; no code will be written until you confirm):\n> {clean_goal[:300]}"
             ),
             is_forum=is_forum,
         )
@@ -1583,7 +1583,7 @@ class DiscordGatewayClient:
         if self.on_inbound is not None:
             asyncio.create_task(self.on_inbound(env))
         proj_label = f" (project `{resolved_proj.name}`)" if resolved_proj else (f" (project `{resolved_proj_name}`)" if resolved_proj_name else "")
-        return env, f"🗺️ Started Living Plan (`{task_id}`){proj_label}{thread_link}."
+        return env, f"🗺️ Drafting Living Plan (`{task_id}`){proj_label}{thread_link} — no code will be written until you confirm."
 
     async def _dispatch_plan_command(
         self,
@@ -1692,7 +1692,14 @@ class DiscordGatewayClient:
         raw_content = str(data.get("content", ""))
         wrapped = wrap_untrusted_input(raw_content, user_id=user_id)
 
-        if self._plan_has_planned_tasks(thread_plan) and is_plan_revision_intent(raw_content):
+        clarify_pending = await self.bus.client.hget(f"discord:task_meta:{task_id}", "clarify_pending")
+        is_clarify_pending = str(clarify_pending or "") == "1"
+
+        if (
+            not is_clarify_pending
+            and self._plan_has_planned_tasks(thread_plan)
+            and is_plan_revision_intent(raw_content)
+        ):
             plan_id = str((thread_plan or {}).get("plan_id") or "")
             return await self._dispatch_plan_command(
                 plan_id=plan_id,

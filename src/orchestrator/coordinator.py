@@ -443,6 +443,31 @@ class HostCoordinator:
             pass
         return {"summary": "No plan changes needed.", "mutations": [], "mode": "heuristic"}
 
+    async def _update_plan_clarify_summary(
+        self,
+        plan_id: str,
+        clarify_summary: str,
+    ) -> dict[str, Any] | None:
+        """Persist resolved clarification decisions on an existing Living Plan."""
+        if not plan_id or not clarify_summary:
+            return None
+
+        def _sync_update() -> dict[str, Any] | None:
+            pm = PlanManager(self.config.redis_url)
+            with pm._plan_lock(plan_id):
+                plan = pm._load_plan_raw(plan_id)
+                if plan is None:
+                    return None
+                plan["clarify_summary"] = str(clarify_summary)[:2500]
+                pm._save_plan_raw(plan)
+                plan["revisions"] = pm._load_revisions(plan_id)
+                return plan
+
+        try:
+            return await asyncio.to_thread(_sync_update)
+        except Exception:
+            return None
+
     async def _create_and_start_living_plan(
         self,
         tid: str,
@@ -457,6 +482,7 @@ class HostCoordinator:
         explicit_plan: bool = False,
         runner: str = "auto",
         explicit_bv: bool | None = None,
+        start_first_stage: bool = True,
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """Decompose a multi-stage goal into a Living Plan, persist it, and emit the Living Plan card."""
         resolved_thread_id = (
@@ -528,7 +554,7 @@ class HostCoordinator:
                     "task_id": stage_tid,
                     "title": title,
                     "prompt": str(raw.get("prompt") or title).strip(),
-                    "stage": "in_progress" if idx == 1 else "planned",
+                    "stage": "in_progress" if (idx == 1 and start_first_stage) else "planned",
                     "mode": str(raw.get("mode") or "auto"),
                     "browser_verify": stage_bv,
                     "rationale": str(raw.get("rationale") or "").strip(),
@@ -591,7 +617,7 @@ class HostCoordinator:
                 actor=EventActor(type="agent", id="coordinator:planner"),
                 payload=EventPayload(
                     summary=card_md,
-                    workflow_status="in_progress",
+                    workflow_status="in_progress" if start_first_stage else "waiting_for_input",
                     plan_id=plan_id,
                     plan_snapshot=plan,
                     project=proj_name,
@@ -852,6 +878,7 @@ class HostCoordinator:
         if title:
             await self.bus.client.hset("discord:task_titles", next_tid, title)
 
+        await self.bus.client.hdel(f"discord:task_meta:{next_tid}", "clarify_pending")
         await self.bus.client.hset(
             f"discord:task_meta:{next_tid}",
             mapping={
@@ -3404,6 +3431,14 @@ class HostCoordinator:
                     ),
                 )
                 return
+            anchor_tids = {tid, target_tid}
+            if plan.get("tasks") and isinstance(plan["tasks"][0], dict):
+                first_tid = str(plan["tasks"][0].get("task_id") or "").strip()
+                if first_tid:
+                    anchor_tids.add(first_tid)
+            for clear_tid in anchor_tids:
+                await self.bus.client.hdel(f"discord:task_meta:{clear_tid}", "clarify_pending")
+                await self.bus.client.hset(f"discord:task_meta:{clear_tid}", "clarified", "1")
             await self._dispatch_planned_task(
                 claimed_plan or plan,
                 claimed_task,
@@ -3471,6 +3506,15 @@ class HostCoordinator:
                 )
                 return
             next_task = ready[0]
+            anchor_tids = {tid, str(next_task.get("task_id") or "").strip()}
+            if plan.get("tasks") and isinstance(plan["tasks"][0], dict):
+                first_tid = str(plan["tasks"][0].get("task_id") or "").strip()
+                if first_tid:
+                    anchor_tids.add(first_tid)
+            for clear_tid in anchor_tids:
+                if clear_tid:
+                    await self.bus.client.hdel(f"discord:task_meta:{clear_tid}", "clarify_pending")
+                    await self.bus.client.hset(f"discord:task_meta:{clear_tid}", "clarified", "1")
             dispatched = await self._dispatch_planned_task(plan, next_task, actor_id=env.actor.id or "coordinator:plan-advance")
             refreshed = await asyncio.to_thread(pm.get_plan, plan_id) or plan
             if dispatched is None:
@@ -3756,6 +3800,134 @@ class HostCoordinator:
                             task_mode = str(stage1["mode"])
                         if explicit_bv is None and stage1.get("browser_verify") is not None:
                             explicit_bv = stage1.get("browser_verify")
+            elif task_plan_id:
+                pm = PlanManager(self.config.redis_url)
+                existing_plan = await asyncio.to_thread(pm.get_plan, task_plan_id)
+                if existing_plan:
+                    resolved_clarify_summary = format_resolved_clarification_summary(
+                        saved_plan,
+                        clean_user_answers,
+                    )
+                    if not is_clarify_defaults and clean_user_answers:
+                        plan_repo_root = Path(str(existing_plan.get("repo_root") or repo_root)).resolve()
+                        replan = await self._run_replan_remaining(
+                            existing_plan,
+                            trigger_reason="user_feedback",
+                            user_feedback=clean_user_answers,
+                            repo_root=plan_repo_root,
+                        )
+                        mutations = replan.get("mutations") if isinstance(replan.get("mutations"), list) else []
+                        replan_summary = str(replan.get("summary") or "Plan refined from clarification.").strip()
+                        if mutations:
+                            existing_plan, _ = await asyncio.to_thread(
+                                pm.apply_mutations,
+                                task_plan_id,
+                                mutations,
+                                actor="human+planner",
+                                reason=replan_summary,
+                            )
+                    if resolved_clarify_summary:
+                        updated_with_summary = await self._update_plan_clarify_summary(
+                            task_plan_id,
+                            resolved_clarify_summary,
+                        )
+                        if updated_with_summary:
+                            existing_plan = updated_with_summary
+                    living_plan = await asyncio.to_thread(pm.get_plan, task_plan_id) or existing_plan
+                    ready_tasks = await asyncio.to_thread(pm.next_ready_tasks, task_plan_id)
+                    stage1 = next(
+                        (t for t in ready_tasks if str(t.get("task_id") or "") == tid),
+                        ready_tasks[0] if ready_tasks else None,
+                    )
+                    if stage1 is None:
+                        await self.bus.publish(
+                            self.bus.discord_outbound_stream(tid),
+                            TaskEventEnvelope(
+                                task_id=tid,
+                                track="coordinator",
+                                source="swarm",
+                                kind="status",
+                                actor=EventActor(type="agent", id="coordinator:planner"),
+                                payload=EventPayload(
+                                    summary=(
+                                        f"Clarification applied, but no planned stages remain ready to run in `{task_plan_id}`.\n\n"
+                                        f"{format_plan_card_markdown(living_plan)}"
+                                    ),
+                                    plan_id=task_plan_id,
+                                    plan_snapshot=living_plan,
+                                    project=living_plan.get("project") or task_project,
+                                ),
+                            ),
+                        )
+                        return
+                    stage1_tid = str(stage1.get("task_id") or "")
+                    if stage1_tid and stage1_tid != tid:
+                        await self._dispatch_planned_task(
+                            living_plan,
+                            stage1,
+                            actor_id=env.actor.id or "coordinator:planner",
+                        )
+                        refreshed = await asyncio.to_thread(pm.get_plan, task_plan_id) or living_plan
+                        await self.bus.publish(
+                            self.bus.discord_outbound_stream(tid),
+                            TaskEventEnvelope(
+                                task_id=tid,
+                                track="coordinator",
+                                source="swarm",
+                                kind="status",
+                                actor=EventActor(type="agent", id="coordinator:planner"),
+                                payload=EventPayload(
+                                    summary=(
+                                        f"Launching Stage {stage1.get('order', '?')}: "
+                                        f"**{stage1.get('title', stage1_tid)}** (`{stage1_tid}`).\n\n"
+                                        f"{format_plan_card_markdown(refreshed)}"
+                                    ),
+                                    workflow_status="in_progress",
+                                    plan_id=task_plan_id,
+                                    plan_snapshot=refreshed,
+                                    project=refreshed.get("project") or task_project,
+                                ),
+                            ),
+                        )
+                        return
+                    living_plan = await asyncio.to_thread(pm.sync_task_stage, tid, "in_progress") or living_plan
+                    stage1 = next(
+                        (t for t in (living_plan.get("tasks") or []) if str(t.get("task_id") or "") == tid),
+                        stage1,
+                    )
+                    await self.bus.publish(
+                        self.bus.discord_outbound_stream(tid),
+                        TaskEventEnvelope(
+                            task_id=tid,
+                            track="coordinator",
+                            source="swarm",
+                            kind="status",
+                            actor=EventActor(type="agent", id="coordinator:planner"),
+                            payload=EventPayload(
+                                summary=format_plan_card_markdown(living_plan),
+                                workflow_status="in_progress",
+                                plan_id=task_plan_id,
+                                plan_snapshot=living_plan,
+                                project=living_plan.get("project") or task_project,
+                            ),
+                        ),
+                    )
+                    decomposed_stage1 = True
+                    stage1_base_context = merge_clarification_into_prompt(
+                        original_prompt_to_persist,
+                        saved_plan,
+                        user_answers,
+                        multi_stage=True,
+                    )
+                    user_prompt = self._build_stage_execution_prompt(
+                        living_plan,
+                        stage1,
+                        base_context=stage1_base_context,
+                    )
+                    if task_mode == "auto" and stage1.get("mode"):
+                        task_mode = str(stage1["mode"])
+                    if explicit_bv is None and stage1.get("browser_verify") is not None:
+                        explicit_bv = stage1.get("browser_verify")
 
             if not decomposed_stage1:
                 user_prompt = merge_clarification_into_prompt(
@@ -3779,7 +3951,7 @@ class HostCoordinator:
                 or (await self.bus.client.hget("discord:task_projects", tid))
                 or repo_root.name
             )
-            living_plan, stage1 = await self._create_and_start_living_plan(
+            living_plan, _stage1 = await self._create_and_start_living_plan(
                 tid,
                 goal=plan_goal,
                 proj_name=plan_proj,
@@ -3791,21 +3963,86 @@ class HostCoordinator:
                 explicit_plan=True,
                 runner=task_runner,
                 explicit_bv=explicit_bv,
+                start_first_stage=False,
             )
-            original_prompt_to_persist = plan_goal or env.payload.summary
-            clarified_already = True
-            is_feedback = False
-            cmd = "task"
-            if living_plan and stage1:
+            if living_plan:
                 task_plan_id = str(living_plan["plan_id"])
                 meta["plan_id"] = task_plan_id
-                user_prompt = self._build_stage_execution_prompt(living_plan, stage1)
-                if task_mode == "auto" and stage1.get("mode"):
-                    task_mode = str(stage1["mode"])
-                if explicit_bv is None and stage1.get("browser_verify") is not None:
-                    explicit_bv = stage1.get("browser_verify")
-            else:
-                user_prompt = plan_goal or env.payload.summary
+
+            clarify_plan: dict[str, Any] | None = None
+            try:
+                clarify_kwargs: dict[str, Any] = {"project": plan_proj}
+                clarify_sig = inspect.signature(generate_clarifying_questions).parameters
+                if "use_llm" in clarify_sig or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in clarify_sig.values()
+                ):
+                    clarify_kwargs["use_llm"] = self._can_use_planner_llm()
+                clarify_plan = await asyncio.to_thread(
+                    generate_clarifying_questions,
+                    plan_goal or env.payload.summary,
+                    **clarify_kwargs,
+                )
+            except Exception:
+                clarify_plan = None
+
+            if not isinstance(clarify_plan, dict) or not clarify_plan.get("questions"):
+                clarify_plan = {
+                    "goal_summary": (plan_goal or env.payload.summary or tid).strip()[:200],
+                    "questions": [
+                        {
+                            "id": 1,
+                            "topic": "Plan Scope & Priorities",
+                            "question": (
+                                "Does the proposed stage breakdown look right, or should any stage "
+                                "be adjusted, split, or dropped before Stage 1 starts?"
+                            ),
+                            "default": "Proceed with the proposed stages as outlined.",
+                        }
+                    ],
+                    "mode": "heuristic",
+                }
+
+            plan_prompt = plan_goal or env.payload.summary
+            orig_title_line = (plan_prompt.splitlines()[0] if plan_prompt else tid).strip()[:100]
+            plan_meta: dict[str, str] = {
+                "clarify_pending": "1",
+                "clarify_origin": "plan",
+                "stage": "waiting_for_input",
+                "original_prompt": plan_prompt,
+                "clarify_plan": json.dumps(clarify_plan),
+                "pending_mode": task_mode,
+                "pending_runner": task_runner,
+                "pending_browser_verify": self._encode_optional_bool(explicit_bv),
+                "pending_parent_task_id": task_parent_id,
+                "pending_depends_on": json.dumps(task_depends_on),
+                "title": orig_title_line,
+                "project": plan_proj,
+                "repo_root": str(repo_root),
+            }
+            if task_plan_id:
+                plan_meta["plan_id"] = task_plan_id
+            await self.bus.client.hset(f"discord:task_meta:{tid}", mapping=plan_meta)
+
+            card_text = format_clarify_card_text(clarify_plan)
+            await self.bus.publish(
+                self.bus.discord_outbound_stream(tid),
+                TaskEventEnvelope(
+                    task_id=tid,
+                    track="coordinator",
+                    source="swarm",
+                    kind="question",
+                    actor=EventActor(type="agent", id="coordinator:clarifier"),
+                    payload=EventPayload(
+                        summary=card_text,
+                        workflow_status="waiting_for_input",
+                        question_text=card_text,
+                        clarify_plan=clarify_plan,
+                        project=plan_proj,
+                        plan_id=task_plan_id,
+                    ),
+                ),
+            )
+            return
 
         if cmd in {"task", "heal"}:
             incident_id = str(

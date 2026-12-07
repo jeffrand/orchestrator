@@ -1837,6 +1837,8 @@ async def test_clarify_defaults_and_explore_button_handlers(redis_url: str, tmp_
 async def test_slash_plan_registration_and_mention_plan_routing(redis_url: str, tmp_path: Path) -> None:
     plan_cmd = next((c for c in SLASH_COMMANDS if c["name"] == "plan"), None)
     assert plan_cmd is not None
+    assert "clarifying questions" in plan_cmd["description"].lower()
+    assert "before writing code" in plan_cmd["description"].lower()
     opt_map = {o["name"]: o for o in plan_cmd["options"]}
     assert opt_map["goal"]["type"] == 3 and opt_map["goal"]["required"] is True
     assert opt_map["project"]["type"] == 3 and opt_map["project"]["required"] is False
@@ -1850,6 +1852,7 @@ async def test_slash_plan_registration_and_mention_plan_routing(redis_url: str, 
     thread_counter = 0
     edits: list[dict[str, object]] = []
     posted_bodies: list[dict[str, object]] = []
+    thread_bodies: list[dict[str, object]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal thread_counter
@@ -1857,6 +1860,7 @@ async def test_slash_plan_registration_and_mention_plan_routing(redis_url: str, 
             return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
         if request.url.path.endswith("/threads"):
             thread_counter += 1
+            thread_bodies.append(json.loads(request.content.decode("utf-8")))
             return httpx.Response(
                 200,
                 json={"id": f"thread_plan_{thread_counter}"},
@@ -1906,6 +1910,29 @@ async def test_slash_plan_registration_and_mention_plan_routing(redis_url: str, 
         assert gw.task_threads[env_slash.task_id] == "thread_plan_1"
         assert gw.tracked_threads["thread_plan_1"] == env_slash.task_id
         assert await bus.client.hget("discord:threads", env_slash.task_id) == "thread_plan_1"
+        # Initial thread message and slash-command reply clearly state drafting / no code until confirmed
+        initial_thread_msgs = [
+            str(b.get("content", "")) for b in posted_bodies
+        ] + [
+            str((b.get("message") or {}).get("content", ""))  # type: ignore[union-attr]
+            for b in thread_bodies
+            if isinstance(b.get("message"), dict)
+        ]
+        assert any(
+            "Drafting Living Plan" in msg
+            and "no code will be written until you confirm" in msg
+            and "auto-advance: `off`" in msg
+            and env_slash.task_id in msg
+            for msg in initial_thread_msgs
+        )
+        assert any(
+            "Drafting Living Plan" in str(e.get("content", ""))
+            and "no code will be written until you confirm" in str(e.get("content", ""))
+            and env_slash.task_id in str(e.get("content", ""))
+            and "prompt-replace" in str(e.get("content", ""))
+            and "<#thread_plan_1>" in str(e.get("content", ""))
+            for e in edits
+        )
 
         entries = await bus.read_group(
             bus.discord_inbound_stream(env_slash.task_id),
@@ -2546,6 +2573,84 @@ async def test_discord_hardening_plan_routing_disabled_button_ascii_links_titles
             },
         )
         assert patched_msgs and patched_msgs[-1].get("components") == []
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_plan_thread_reply_respects_clarify_pending_gate(redis_url: str, tmp_path: Path) -> None:
+    app_dir = tmp_path / "clarify-plan-app"
+    app_dir.mkdir()
+    projects = ProjectRegistry(tmp_path / "projects.json")
+    projects.register(ProjectConfig(name="clarify-plan-app", channel_id="chan_cp", repo_root=str(app_dir)))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"id": "msg_ok"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest, projects=projects, mention_use_llm=False)
+    gw.bot_user_id = "bot_999"
+
+    pm = PlanManager(redis_url)
+    plan = pm.create_plan(
+        goal="Build collaborative docs with auth and exports",
+        project="clarify-plan-app",
+        repo_root=str(app_dir),
+        thread_id="thread_clarify_plan_1",
+        owner_id="user_1",
+        tasks=[
+            {"task_id": "plan-stage1-1111", "title": "Core API", "prompt": "Build core API", "stage": "waiting_for_input"},
+            {"task_id": "plan-stage2-2222", "title": "Export UI", "prompt": "Build export UI", "stage": "planned", "depends_on": ["plan-stage1-1111"]},
+        ],
+    )
+    plan_id = str(plan["plan_id"])
+    gw.tracked_threads["thread_clarify_plan_1"] = "plan-stage1-1111"
+    gw.task_threads["plan-stage1-1111"] = "thread_clarify_plan_1"
+
+    try:
+        # 1. With clarify_pending="1", a reply with revision-like words must NOT hijack into plan_revise
+        await bus.client.hset("discord:task_meta:plan-stage1-1111", "clarify_pending", "1")
+        env_clarify = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_clarify_ans_1",
+                "channel_id": "thread_clarify_plan_1",
+                "author": {"id": "user_1", "bot": False},
+                "mentions": [],
+                "content": "revise the plan: add a follow-up task for dark mode and change auth to magic links",
+            },
+        )
+        assert env_clarify is not None
+        assert env_clarify.task_id == "plan-stage1-1111"
+        assert env_clarify.payload.raw_action == "thread_reply"
+        assert getattr(env_clarify.payload, "command", None) is None
+        assert env_clarify.payload.plan_id == plan_id
+
+        # 2. Once clarify_pending is cleared, revision intent routes normally to plan_revise
+        await bus.client.hdel("discord:task_meta:plan-stage1-1111", "clarify_pending")
+        env_revise = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_clarify_ans_2",
+                "channel_id": "thread_clarify_plan_1",
+                "author": {"id": "user_1", "bot": False},
+                "mentions": [],
+                "content": "revise the plan: add a follow-up task for dark mode and change auth to magic links",
+            },
+        )
+        assert env_revise is not None
+        assert env_revise.task_id == "plan-stage1-1111"
+        assert env_revise.payload.command == "plan_revise"
+        assert env_revise.payload.plan_id == plan_id
+        assert env_revise.payload.options["plan_id"] == plan_id
     finally:
         await rest.close()
         await bus.close()

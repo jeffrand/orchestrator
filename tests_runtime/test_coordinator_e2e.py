@@ -1426,7 +1426,25 @@ async def test_plan_command_decomposes_into_three_linked_stages_and_executes_sta
     async def fake_draft_pr(self: HostCoordinator, *_a: Any, **_kw: Any) -> dict[str, str]:
         return {"url": "https://github.com/org/repo/pull/801"}
 
+    replan_calls: list[dict[str, Any]] = []
+
+    def fake_replan(p: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        replan_calls.append({"plan_id": p["plan_id"], **kw})
+        return {
+            "summary": "Refined Stage 2 to add search filters per user clarification.",
+            "mutations": [
+                {
+                    "op": "update_task",
+                    "task_id": p["tasks"][1]["task_id"],
+                    "title": "Voting, Search Filters & Canonical Ranking",
+                    "prompt": "Implement upvote endpoint, search filters, and canonical badge logic.",
+                }
+            ],
+            "mode": "heuristic",
+        }
+
     monkeypatch.setattr("orchestrator.coordinator.decompose_goal_to_plan", fake_decompose)
+    monkeypatch.setattr("orchestrator.coordinator.replan_remaining_tasks", fake_replan)
     monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: "/bin/agy"))
     monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: None))
     monkeypatch.setattr(HostCoordinator, "run_antigravity_streaming", fake_agy)
@@ -1460,13 +1478,12 @@ async def test_plan_command_decomposes_into_three_linked_stages_and_executes_sta
             )
         )
 
-        # Stage 1 executed immediately with focused prompt
-        assert len(runner_calls) == 1
-        assert runner_calls[0]["task_id"] == tid
-        assert "Stage 1/3" in runner_calls[0]["prompt"]
-        assert "SQLite schema and CRUD API" in runner_calls[0]["prompt"]
+        # /plan writes ZERO code initially: no runner call, no worktree created
+        assert len(runner_calls) == 0
+        wt_root = temp_git_repo / ".worktrees"
+        assert not wt_root.exists() or not any(tid in p.name for p in wt_root.iterdir())
 
-        # Plan persisted with 3 linked stages; Stage 1 in_review, Stages 2 & 3 planned & bound to SAME thread
+        # Plan persisted with 3 linked stages, ALL still 'planned' & bound to SAME thread
         pm = PlanManager(redis_url)
         plan = pm.find_plan_for_task(tid)
         assert plan is not None
@@ -1476,8 +1493,7 @@ async def test_plan_command_decomposes_into_three_linked_stages_and_executes_sta
 
         s1, s2, s3 = plan["tasks"]
         assert s1["task_id"] == tid
-        assert s1["stage"] == "in_review"
-        assert s1.get("pr_url") == "https://github.com/org/repo/pull/801"
+        assert s1["stage"] == "planned"
         assert s2["stage"] == "planned"
         assert s2["depends_on"] == [tid]
         assert s3["stage"] == "planned"
@@ -1487,18 +1503,293 @@ async def test_plan_command_decomposes_into_three_linked_stages_and_executes_sta
         assert await bus.client.hget("discord:threads", s3["task_id"]) == "thread_initiative_1"
         assert await bus.client.hget("discord:task_owners", s2["task_id"]) == "owner_plan_1"
 
-        # Outbound stream emitted initial Living Plan card AND Stage 1 verdict carrying plan_id
+        # Clarify gate persisted on anchor task
+        meta_after_plan = await bus.client.hgetall(f"discord:task_meta:{tid}")
+        assert meta_after_plan.get("clarify_pending") == "1"
+        assert meta_after_plan.get("clarify_origin") == "plan"
+        assert meta_after_plan.get("plan_id") == plan["plan_id"]
+        assert meta_after_plan.get("stage") == "waiting_for_input"
+
+        # Outbound stream emitted BOTH Living Plan card (waiting_for_input) AND Clarify question
         raw_entries = await bus.client.xrange(bus.discord_outbound_stream(tid), "-", "+")
         envelopes = [TaskEventEnvelope.from_json(f["envelope"]) for _, f in raw_entries]
         plan_cards = [e for e in envelopes if e.payload.plan_snapshot is not None]
         assert len(plan_cards) >= 1
         assert plan_cards[0].payload.plan_id == plan["plan_id"]
-        assert len(plan_cards[0].payload.plan_snapshot["tasks"]) == 3
+        assert (plan_cards[0].payload.model_extra or {}).get("workflow_status") == "waiting_for_input"
+        assert all(t["stage"] == "planned" for t in plan_cards[0].payload.plan_snapshot["tasks"])
 
-        final_env = envelopes[-1]
+        questions = [e for e in envelopes if e.kind == "question"]
+        assert len(questions) == 1
+        assert questions[0].payload.plan_id == plan["plan_id"]
+        assert (questions[0].payload.model_extra or {}).get("workflow_status") == "waiting_for_input"
+        assert questions[0].payload.clarify_plan and questions[0].payload.clarify_plan.get("questions")
+
+        # Now user replies in thread with clarifications -> refines plan, clears clarify_pending, starts Stage 1!
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="owner_plan_1"),
+                payload=EventPayload(
+                    summary="Use SQLite with FTS5 and add search filters to Stage 2.",
+                    command="thread_reply",
+                    action="thread_reply",
+                    project="prompt-dir",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+
+        assert len(replan_calls) == 1
+        assert "search filters" in replan_calls[0]["user_feedback"]
+        assert len(runner_calls) == 1
+        assert runner_calls[0]["task_id"] == tid
+        assert "Stage 1/3" in runner_calls[0]["prompt"]
+        assert "SQLite schema and CRUD API" in runner_calls[0]["prompt"]
+        assert "FTS5" in runner_calls[0]["prompt"]
+
+        meta_after_resume = await bus.client.hgetall(f"discord:task_meta:{tid}")
+        assert "clarify_pending" not in meta_after_resume
+        assert meta_after_resume.get("clarified") == "1"
+
+        updated_plan = pm.get_plan(plan["plan_id"])
+        assert updated_plan is not None
+        assert "FTS5" in str(updated_plan.get("clarify_summary") or "")
+        u1, u2, u3 = updated_plan["tasks"]
+        assert u1["stage"] == "in_review"
+        assert u1.get("pr_url") == "https://github.com/org/repo/pull/801"
+        assert u2["title"] == "Voting, Search Filters & Canonical Ranking"
+        assert u2["stage"] == "planned"
+        assert u3["stage"] == "planned"
+
+        raw_entries_all = await bus.client.xrange(bus.discord_outbound_stream(tid), "-", "+")
+        envelopes_all = [TaskEventEnvelope.from_json(f["envelope"]) for _, f in raw_entries_all]
+        in_progress_cards = [
+            e
+            for e in envelopes_all
+            if e.payload.plan_snapshot is not None
+            and (e.payload.model_extra or {}).get("workflow_status") == "in_progress"
+        ]
+        assert len(in_progress_cards) >= 1
+        assert in_progress_cards[0].payload.plan_snapshot["tasks"][0]["stage"] == "in_progress"
+
+        final_env = envelopes_all[-1]
         assert final_env.kind == "verdict"
         assert final_env.payload.plan_id == plan["plan_id"]
         assert (final_env.payload.model_extra or {}).get("workflow_status") == "in_review"
+    finally:
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_plan_clarify_build_with_defaults_starts_stage_one_cleanly(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.planner import PlanManager
+
+    tid = "init-plan-defaults-2002"
+    (temp_git_repo / "app.py").write_text("APP = True\n", encoding="utf-8")
+    runner_calls: list[dict[str, Any]] = []
+
+    def fake_decompose(goal: str, repo_root: Path, **_kw: Any) -> dict[str, Any]:
+        return {
+            "should_decompose": True,
+            "plan_title": "Defaults Plan",
+            "tasks": [
+                {"key": "stage-1", "title": "API Core", "prompt": "Build core API.", "depends_on": [], "mode": "single", "browser_verify": False},
+                {"key": "stage-2", "title": "UI Layer", "prompt": "Build UI layer.", "depends_on": ["stage-1"], "mode": "single", "browser_verify": False},
+            ],
+            "mode": "heuristic",
+        }
+
+    async def fake_agy(
+        self: HostCoordinator,
+        prompt: str,
+        worktree: Any,
+        task_id: str,
+        track: str,
+        resume_session_id: str | None = None,
+    ) -> tuple[int, str, str]:
+        runner_calls.append({"task_id": task_id, "prompt": prompt})
+        (worktree.path / "api.py").write_text("API = 1\n", encoding="utf-8")
+        return 0, "Built core API.", "agy-plan-defaults-s1"
+
+    async def fake_draft_pr(self: HostCoordinator, *_a: Any, **_kw: Any) -> dict[str, str]:
+        return {"url": "https://github.com/org/repo/pull/802"}
+
+    monkeypatch.setattr("orchestrator.coordinator.decompose_goal_to_plan", fake_decompose)
+    monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: "/bin/agy"))
+    monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: None))
+    monkeypatch.setattr(HostCoordinator, "run_antigravity_streaming", fake_agy)
+    monkeypatch.setattr(HostCoordinator, "run_repo_tests", lambda self, _r, _w: None)
+    monkeypatch.setattr(HostCoordinator, "_ensure_draft_pr", fake_draft_pr)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    try:
+        await bus.client.hset("discord:threads", tid, "thread_defaults_1")
+        await bus.client.hset("discord:task_owners", tid, "owner_def_1")
+
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="owner_def_1"),
+                payload=EventPayload(
+                    summary="Build an API and UI dashboard",
+                    command="plan",
+                    options={"goal": "Build an API and UI dashboard", "auto_advance": True},
+                    project="defaults-proj",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        assert len(runner_calls) == 0
+        assert await bus.client.hget(f"discord:task_meta:{tid}", "clarify_pending") == "1"
+
+        # Click "Build with Defaults"
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="owner_def_1"),
+                payload=EventPayload(
+                    summary="Build with defaults",
+                    command="clarify_build_defaults",
+                    action="clarify_defaults",
+                    project="defaults-proj",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        assert len(runner_calls) == 1
+        assert runner_calls[0]["task_id"] == tid
+        assert "Stage 1/2" in runner_calls[0]["prompt"]
+        assert await bus.client.hget(f"discord:task_meta:{tid}", "clarify_pending") is None
+        assert await bus.client.hget(f"discord:task_meta:{tid}", "clarified") == "1"
+
+        pm = PlanManager(redis_url)
+        plan = pm.find_plan_for_task(tid)
+        assert plan is not None
+        assert plan["tasks"][0]["stage"] == "in_review"
+        assert plan["tasks"][1]["stage"] == "planned"
+    finally:
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_plan_advance_on_clarify_pending_plan_clears_gate_and_runs_stage_one(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.planner import PlanManager
+
+    tid = "init-plan-adv-2003"
+    (temp_git_repo / "app.py").write_text("APP = True\n", encoding="utf-8")
+    runner_calls: list[dict[str, Any]] = []
+
+    def fake_decompose(goal: str, repo_root: Path, **_kw: Any) -> dict[str, Any]:
+        return {
+            "should_decompose": True,
+            "plan_title": "Advance Plan",
+            "tasks": [
+                {"key": "stage-1", "title": "Foundation", "prompt": "Build foundation.", "depends_on": [], "mode": "single", "browser_verify": False},
+                {"key": "stage-2", "title": "Polish", "prompt": "Polish UI.", "depends_on": ["stage-1"], "mode": "single", "browser_verify": False},
+            ],
+            "mode": "heuristic",
+        }
+
+    async def fake_agy(
+        self: HostCoordinator,
+        prompt: str,
+        worktree: Any,
+        task_id: str,
+        track: str,
+        resume_session_id: str | None = None,
+    ) -> tuple[int, str, str]:
+        runner_calls.append({"task_id": task_id, "prompt": prompt})
+        (worktree.path / "foundation.py").write_text("FOUNDATION = 1\n", encoding="utf-8")
+        return 0, "Built foundation.", "agy-plan-adv-s1"
+
+    async def fake_draft_pr(self: HostCoordinator, *_a: Any, **_kw: Any) -> dict[str, str]:
+        return {"url": "https://github.com/org/repo/pull/803"}
+
+    monkeypatch.setattr("orchestrator.coordinator.decompose_goal_to_plan", fake_decompose)
+    monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: "/bin/agy"))
+    monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: None))
+    monkeypatch.setattr(HostCoordinator, "run_antigravity_streaming", fake_agy)
+    monkeypatch.setattr(HostCoordinator, "run_repo_tests", lambda self, _r, _w: None)
+    monkeypatch.setattr(HostCoordinator, "_ensure_draft_pr", fake_draft_pr)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    try:
+        await bus.client.hset("discord:threads", tid, "thread_adv_1")
+        await bus.client.hset("discord:task_owners", tid, "owner_adv_1")
+
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="owner_adv_1"),
+                payload=EventPayload(
+                    summary="Build foundation and polish UI",
+                    command="plan",
+                    options={"goal": "Build foundation and polish UI", "auto_advance": True},
+                    project="adv-proj",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        assert len(runner_calls) == 0
+        assert await bus.client.hget(f"discord:task_meta:{tid}", "clarify_pending") == "1"
+
+        pm = PlanManager(redis_url)
+        plan = pm.find_plan_for_task(tid)
+        assert plan is not None
+
+        # User clicks "Run Next Stage" (plan_advance) directly on the proposed Living Plan card
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="owner_adv_1"),
+                payload=EventPayload(
+                    summary="advance",
+                    command="plan_advance",
+                    plan_id=plan["plan_id"],
+                    project="adv-proj",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        await coord.drain_background_tasks()
+
+        assert await bus.client.hget(f"discord:task_meta:{tid}", "clarify_pending") is None
+        assert len(runner_calls) == 1
+        assert runner_calls[0]["task_id"] == tid
+        assert "Stage 1/2" in runner_calls[0]["prompt"]
+
+        refreshed = pm.get_plan(plan["plan_id"])
+        assert refreshed is not None
+        assert refreshed["tasks"][0]["stage"] == "in_review"
+        assert refreshed["tasks"][1]["stage"] == "planned"
     finally:
         await bus.close()
 
