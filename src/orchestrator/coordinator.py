@@ -910,27 +910,45 @@ class HostCoordinator:
         return rc, final_response or "\n".join(raw_lines), session_id
 
     @staticmethod
+    def _native_arch_prefix() -> list[str]:
+        """Use arm64-native execution on Apple Silicon even when launched from a Rosetta Python venv."""
+        if sys.platform == "darwin" and Path("/usr/bin/arch").exists():
+            try:
+                if subprocess.run(["/usr/bin/arch", "-arm64", "/usr/bin/true"], capture_output=True, check=False).returncode == 0:
+                    return ["/usr/bin/arch", "-arm64"]
+            except OSError:
+                pass
+        return []
+
+    @staticmethod
     def capture_chrome_screenshot(url: str, output_png: Path) -> bool:
-        """Capture a screenshot via local headless Google Chrome if installed."""
+        """Capture a screenshot via local arm64-native headless Google Chrome if installed."""
+        import tempfile
+
         chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
         if not chrome.exists():
             return False
         output_png.parent.mkdir(parents=True, exist_ok=True)
-        proc = subprocess.run(
-            [
-                str(chrome),
-                "--headless=new",
-                "--disable-gpu",
-                "--no-sandbox",
-                f"--screenshot={output_png}",
-                "--window-size=1280,800",
-                url,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory(prefix="orch-shot-") as profile_dir:
+            proc = subprocess.run(
+                [
+                    *HostCoordinator._native_arch_prefix(),
+                    str(chrome),
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    f"--user-data-dir={profile_dir}",
+                    f"--screenshot={output_png}",
+                    "--window-size=1280,800",
+                    url,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=20,
+                check=False,
+            )
         return proc.returncode == 0 and output_png.is_file() and output_png.stat().st_size > 0
 
     async def run_antigravity_streaming(
@@ -947,6 +965,7 @@ class HostCoordinator:
             raise FileNotFoundError("`agy` CLI not found")
 
         cmd = [
+            *self._native_arch_prefix(),
             agy_bin,
             "-p",
             prompt,
@@ -1094,27 +1113,49 @@ class HostCoordinator:
         return rc, final_response or "\n".join(raw_lines), conversation_id
 
     def run_repo_tests(self, repo_root: Path, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str] | None:
-        """Run pytest inside the worktree using the repo's .venv (or orchestrator pytest fallback)."""
-        has_python_tests = (worktree.path / "pyproject.toml").exists() or (worktree.path / "tests").is_dir()
-        if not has_python_tests:
-            return None
-        venv_pytest = repo_root / ".venv" / "bin" / "pytest"
-        orch_pytest = Path(sys.executable).with_name("pytest")
-        pytest_bin = (
-            str(venv_pytest)
-            if venv_pytest.exists()
-            else (str(orch_pytest) if orch_pytest.exists() else shutil.which("pytest"))
+        """Run pytest (for Python repos) or npm test (for Node repos) inside the worktree."""
+        tests_dir = worktree.path / "tests"
+        has_py_files = tests_dir.is_dir() and any(tests_dir.rglob("test_*.py")) or (
+            tests_dir.is_dir() and any(tests_dir.rglob("*_test.py"))
         )
-        if not pytest_bin:
-            return None
-        return subprocess.run(
-            [pytest_bin, "-q"],
-            cwd=str(worktree.path),
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
+        has_python_tests = (worktree.path / "pyproject.toml").exists() or has_py_files
+        if has_python_tests:
+            venv_pytest = repo_root / ".venv" / "bin" / "pytest"
+            orch_pytest = Path(sys.executable).with_name("pytest")
+            pytest_bin = (
+                str(venv_pytest)
+                if venv_pytest.exists()
+                else (str(orch_pytest) if orch_pytest.exists() else shutil.which("pytest"))
+            )
+            if not pytest_bin:
+                return None
+            return subprocess.run(
+                [pytest_bin, "-q"],
+                cwd=str(worktree.path),
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+
+        pkg_json = worktree.path / "package.json"
+        if pkg_json.is_file():
+            try:
+                pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+                test_script = str((pkg.get("scripts") or {}).get("test") or "").strip()
+            except (OSError, json.JSONDecodeError):
+                test_script = ""
+            npm_bin = shutil.which("npm")
+            if npm_bin and test_script and "no test specified" not in test_script.lower():
+                return subprocess.run(
+                    [*self._native_arch_prefix(), npm_bin, "test"],
+                    cwd=str(worktree.path),
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    check=False,
+                )
+        return None
 
     def _sync_and_resolve_base_ref(self, repo_root: Path) -> str:
         """Fetch origin/<base_branch>, fast-forward clean local base branch, and return best base_ref."""
@@ -1458,10 +1499,11 @@ class HostCoordinator:
                 f"{prompt_summary}{learnings_block}\n\n"
                 f"[Experiment Track `{spec.track}` — {spec.hypothesis}]\n"
                 "[System Note: Never use `file://` URLs in your summary; refer to files by repo-relative path. "
-                f"If you build or update a web UI or HTML page, start the server briefly on port {spec.app_port} "
-                "(or an ephemeral port) and capture a screenshot into `.artifacts/screenshots/app_preview.png` using "
-                "`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new "
-                "--screenshot=.artifacts/screenshots/app_preview.png --window-size=1280,800 <url>`]"
+                f"If you build or update a web UI or HTML page, ensure it starts cleanly on PORT/APP_PORT (hint: {spec.app_port}); "
+                "if you capture `.artifacts/screenshots/app_preview.png` with Chrome on macOS, ALWAYS use "
+                "`/usr/bin/arch -arm64 \"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\" --headless=new "
+                "--disable-gpu --no-first-run --no-default-browser-check --user-data-dir=$(mktemp -d) "
+                "--screenshot=.artifacts/screenshots/app_preview.png --window-size=1280,800 <url>` with a 15s timeout (never `--virtual-time-budget`).]"
             )
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
@@ -1746,10 +1788,11 @@ class HostCoordinator:
                 augmented_prompt = (
                     f"{env.payload.summary}{learnings_block}\n\n"
                     "[System Note: Never use `file://` URLs in your summary; refer to files by repo-relative path "
-                    "(e.g. `SPEC.md`). If you build a web UI or HTML page, also start it briefly on an ephemeral port "
-                    "and capture a screenshot into `.artifacts/screenshots/app_preview.png` using "
-                    "`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new "
-                    "--screenshot=.artifacts/screenshots/app_preview.png --window-size=1280,800 <url>`]"
+                    "(e.g. `SPEC.md`). If you build a web UI or HTML page, ensure it starts cleanly on PORT/APP_PORT; "
+                    "if you capture `.artifacts/screenshots/app_preview.png` with Chrome on macOS, ALWAYS use "
+                    "`/usr/bin/arch -arm64 \"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\" --headless=new "
+                    "--disable-gpu --no-first-run --no-default-browser-check --user-data-dir=$(mktemp -d) "
+                    "--screenshot=.artifacts/screenshots/app_preview.png --window-size=1280,800 <url>` with a 15s timeout (never `--virtual-time-budget`).]"
                 )
                 if is_feedback:
                     augmented_prompt = f"{augmented_prompt}{FEEDBACK_CLARIFY_PROMPT_NOTE}"

@@ -446,8 +446,40 @@ async def run_container_verification(
     repo_root: Path,
 ) -> tuple[int | None, str, bool]:
     """Verify tests inside hardened --network=none Docker container when available, else secret-scrubbed host."""
-    has_python_tests = (handle.path / "pyproject.toml").exists() or (handle.path / "tests").is_dir()
+    import sys
+
+    tests_dir = handle.path / "tests"
+    has_py_files = tests_dir.is_dir() and (any(tests_dir.rglob("test_*.py")) or any(tests_dir.rglob("*_test.py")))
+    has_python_tests = (handle.path / "pyproject.toml").exists() or has_py_files
+
     if not has_python_tests:
+        pkg_json = handle.path / "package.json"
+        if pkg_json.is_file():
+            try:
+                pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+                test_script = str((pkg.get("scripts") or {}).get("test") or "").strip()
+            except (OSError, json.JSONDecodeError):
+                test_script = ""
+            npm_bin = shutil.which("npm")
+            if npm_bin and test_script and "no test specified" not in test_script.lower():
+                scrubbed_env = {k: v for k, v in os.environ.items() if k not in containers.config.secret_env_keys}
+                scrubbed_env["APP_PORT"] = str(8000 + handle.port_slot)
+                prefix = (
+                    ["/usr/bin/arch", "-arm64"]
+                    if sys.platform == "darwin" and Path("/usr/bin/arch").exists()
+                    else []
+                )
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [*prefix, npm_bin, "test"],
+                    cwd=str(handle.path),
+                    env=scrubbed_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    check=False,
+                )
+                return proc.returncode, (proc.stdout + "\n" + proc.stderr).strip(), False
         return None, "", False
 
     if await asyncio.to_thread(_docker_daemon_ready):
@@ -459,8 +491,6 @@ async def run_container_verification(
             timeout_seconds=180,
         )
         return res.exit_code, (res.stdout + "\n" + res.stderr).strip(), True
-
-    import sys
 
     venv_pytest = repo_root / ".venv" / "bin" / "pytest"
     orch_pytest = Path(sys.executable).with_name("pytest")
