@@ -29,6 +29,6 @@ orchestrator = "orchestrator.cli:main"
 where = ["src"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 testpaths = ["tests_runtime"]
 asyncio_mode = "auto"

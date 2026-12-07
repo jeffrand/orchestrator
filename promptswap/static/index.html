@@ -1,0 +1,397 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PromptSwap — Replace Apps with Community-Voted Canonical Prompts</title>
+  <meta name="description" content="Write, vote on, and crown canonical prompts that replace paid apps. Many prompts to one app.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234338ca'/%3E%3Cpath d='M20 7h5v5M7 25 25 7M25 20v5h-5M19 19l6 6M7 7l5 5' fill='none' stroke='%23fff' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const saved = localStorage.getItem("color-scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="./static/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#workspace">Skip to app workspace</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top" id="brandLink" aria-label="PromptSwap home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 3h5v5"></path>
+            <path d="M4 20 21 3"></path>
+            <path d="M21 16v5h-5"></path>
+            <path d="M15 15l6 6"></path>
+            <path d="M4 4l5 5"></path>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <strong>PromptSwap</strong>
+          <span class="brand-sub">Apps &rarr; Prompts</span>
+        </span>
+      </a>
+
+      <div class="search-wrap" role="search">
+        <label class="visually-hidden" for="searchInput">Search apps or prompts</label>
+        <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="11" cy="11" r="8"></circle>
+          <path d="m21 21-4.3-4.3"></path>
+        </svg>
+        <input
+          id="searchInput"
+          type="search"
+          placeholder="Search apps, features, or prompts..."
+          autocomplete="off"
+        >
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-secondary" id="openAddAppBtn">
+          + Add App
+        </button>
+        <button type="button" class="btn btn-primary" id="openWritePromptBtn">
+          + Write Prompt
+        </button>
+        <button type="button" class="btn btn-icon theme-toggle" id="themeToggle" title="Toggle color theme">
+          <span class="theme-opt theme-opt-dark">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+            <span class="visually-hidden">Switch to dark theme</span>
+          </span>
+          <span class="theme-opt theme-opt-light">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <span class="visually-hidden">Switch to light theme</span>
+          </span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <section class="intro-strip" aria-label="Overview and filters">
+    <div class="intro-inner">
+      <div class="intro-copy">
+        <h1>Replace paid apps with community-voted canonical prompts.</h1>
+        <p>Many competing prompts per app. Upvote what works, endorse or pin the canonical prompt, fill variables, and copy in one click.</p>
+      </div>
+      <dl class="stats-bar" id="statsBar" aria-label="Directory statistics">
+        <div class="stat-pill">
+          <dt>Apps Replaced</dt>
+          <dd id="statApps">&mdash;</dd>
+        </div>
+        <div class="stat-pill">
+          <dt>Prompts</dt>
+          <dd id="statPrompts">&mdash;</dd>
+        </div>
+        <div class="stat-pill">
+          <dt>Votes Cast</dt>
+          <dd id="statVotes">&mdash;</dd>
+        </div>
+        <div class="stat-pill stat-pill-accent">
+          <dt>Replaced Value</dt>
+          <dd id="statSavings">&mdash;</dd>
+        </div>
+      </dl>
+    </div>
+
+    <div class="filter-bar">
+      <div class="category-pills" id="categoryPills" role="group" aria-label="Filter by category"></div>
+      <div class="sort-wrap">
+        <label for="appSortSelect">Sort apps</label>
+        <select id="appSortSelect">
+          <option value="popular">Most Voted</option>
+          <option value="prompts">Most Prompts</option>
+          <option value="savings">Highest $/mo Replaced</option>
+          <option value="newest">Newest</option>
+        </select>
+      </div>
+    </div>
+  </section>
+
+  <div class="layout-shell">
+    <aside class="directory-pane" aria-label="Apps directory">
+      <div class="pane-header">
+        <h2>Apps Directory</h2>
+        <span class="pane-count" id="directoryCount">0 apps</span>
+      </div>
+      <div class="app-list" id="appList" role="list"></div>
+    </aside>
+
+    <main class="workspace-pane" id="workspace" tabindex="-1" aria-label="Selected app prompts">
+      <div class="workspace-loading" id="workspaceContent">
+        <p>Loading apps and canonical prompts&hellip;</p>
+      </div>
+    </main>
+  </div>
+
+  <!-- Write / Fork Prompt Modal -->
+  <dialog id="promptDialog" class="modal-dialog" closedby="any" aria-labelledby="promptDialogTitle">
+    <div class="modal-header">
+      <div>
+        <h2 id="promptDialogTitle">Write a Replacement Prompt</h2>
+        <p class="modal-subtitle" id="promptDialogSubtitle">Add a new prompt competing to become the canonical replacement.</p>
+      </div>
+      <button type="button" class="btn btn-icon modal-close" data-close-dialog="promptDialog" aria-label="Close dialog">&times;</button>
+    </div>
+
+    <form id="promptForm" class="modal-form" novalidate>
+      <input type="hidden" id="promptForkedFrom" name="forked_from_id" value="">
+
+      <div class="fork-banner" id="forkBanner" hidden>
+        <span>Forking from <strong id="forkSourceLabel"></strong></span>
+        <button type="button" class="btn-link" id="clearForkBtn">Detach fork</button>
+      </div>
+
+      <div class="form-row-2">
+        <div class="field">
+          <label for="promptAppSelect">App Being Replaced</label>
+          <span id="promptAppHint" class="field-hint">Choose which app this prompt replaces.</span>
+          <select id="promptAppSelect" name="app_slug" required aria-describedby="promptAppHint" data-error="promptAppError"></select>
+          <div id="promptAppError" class="error-msg">
+            <span role="img" aria-label="Error">&#9888;</span> Please select an app.
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="promptModelSelect">Best Target Model</label>
+          <span id="promptModelHint" class="field-hint">Select Any LLM if model-agnostic.</span>
+          <select id="promptModelSelect" name="target_model" aria-describedby="promptModelHint"></select>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="promptTitleInput">Prompt Title</label>
+        <span id="promptTitleHint" class="field-hint">3–100 characters describing your replacement approach.</span>
+        <input
+          id="promptTitleInput"
+          name="title"
+          type="text"
+          required
+          minlength="3"
+          maxlength="100"
+          placeholder="e.g., Strict Executive Copy Editor with Inline Diff"
+          aria-describedby="promptTitleHint"
+          data-error="promptTitleError"
+        >
+        <div id="promptTitleError" class="error-msg">
+          <span role="img" aria-label="Error">&#9888;</span> Enter a title between 3 and 100 characters.
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="promptSummaryInput">One-Line Summary</label>
+        <span id="promptSummaryHint" class="field-hint">Explain how this prompt differs from other prompts for the same app.</span>
+        <input
+          id="promptSummaryInput"
+          name="summary"
+          type="text"
+          required
+          minlength="5"
+          maxlength="220"
+          placeholder="e.g., Fixes grammar and outputs a concise before/after diff table."
+          aria-describedby="promptSummaryHint"
+          data-error="promptSummaryError"
+        >
+        <div id="promptSummaryError" class="error-msg">
+          <span role="img" aria-label="Error">&#9888;</span> Enter a summary between 5 and 220 characters.
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="promptBodyInput">Prompt Text</label>
+        <span id="promptBodyHint" class="field-hint">At least 20 characters. Wrap user inputs in <code>{{variable_name}}</code> to enable the interactive variable filler.</span>
+        <textarea
+          id="promptBodyInput"
+          name="prompt_body"
+          rows="8"
+          required
+          minlength="20"
+          maxlength="12000"
+          placeholder="Act as an expert replacing...&#10;&#10;Input: {{your_text}}"
+          aria-describedby="promptBodyHint"
+          data-error="promptBodyError"
+        ></textarea>
+        <div id="promptBodyError" class="error-msg">
+          <span role="img" aria-label="Error">&#9888;</span> Prompt text must be at least 20 characters long.
+        </div>
+      </div>
+
+      <div class="form-row-2">
+        <div class="field">
+          <label for="promptFeaturesInput">App Features Replaced (comma-separated)</label>
+          <span id="promptFeaturesHint" class="field-hint">Up to 8 concise feature tags.</span>
+          <input
+            id="promptFeaturesInput"
+            name="replaces_features"
+            type="text"
+            maxlength="240"
+            placeholder="Tone check, Diff view, Clarity score"
+            aria-describedby="promptFeaturesHint"
+          >
+        </div>
+
+        <div class="field">
+          <label for="promptAuthorInput">Your Handle</label>
+          <span id="promptAuthorHint" class="field-hint">Optional attribution shown on the prompt card.</span>
+          <input
+            id="promptAuthorInput"
+            name="author"
+            type="text"
+            maxlength="40"
+            placeholder="e.g., alex_dev"
+            aria-describedby="promptAuthorHint"
+          >
+        </div>
+      </div>
+
+      <div class="form-server-error" id="promptFormServerError" role="alert" hidden></div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-close-dialog="promptDialog">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="submitPromptBtn">Publish Prompt</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Add New App Modal -->
+  <dialog id="appDialog" class="modal-dialog" closedby="any" aria-labelledby="appDialogTitle">
+    <div class="modal-header">
+      <div>
+        <h2 id="appDialogTitle">Add an App to Replace</h2>
+        <p class="modal-subtitle">Create an app entry and optionally seed it with the first canonical prompt.</p>
+      </div>
+      <button type="button" class="btn btn-icon modal-close" data-close-dialog="appDialog" aria-label="Close dialog">&times;</button>
+    </div>
+
+    <form id="appForm" class="modal-form" novalidate>
+      <div class="form-row-2">
+        <div class="field">
+          <label for="appNameInput">App Name</label>
+          <span id="appNameHint" class="field-hint">2–60 characters (e.g., Expensify, Loom, Superhuman).</span>
+          <input
+            id="appNameInput"
+            name="name"
+            type="text"
+            required
+            minlength="2"
+            maxlength="60"
+            placeholder="e.g., Expensify"
+            aria-describedby="appNameHint"
+            data-error="appNameError"
+          >
+          <div id="appNameError" class="error-msg">
+            <span role="img" aria-label="Error">&#9888;</span> Enter an app name (2–60 characters).
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="appCategorySelect">Category</label>
+          <span id="appCategoryHint" class="field-hint">Used for directory filtering.</span>
+          <select id="appCategorySelect" name="category" required aria-describedby="appCategoryHint"></select>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="appTaglineInput">What functionality are prompts replacing?</label>
+        <span id="appTaglineHint" class="field-hint">6–180 characters describing the core job-to-be-done.</span>
+        <input
+          id="appTaglineInput"
+          name="tagline"
+          type="text"
+          required
+          minlength="6"
+          maxlength="180"
+          placeholder="e.g., Extract receipt line items into categorized expense reports automatically."
+          aria-describedby="appTaglineHint"
+          data-error="appTaglineError"
+        >
+        <div id="appTaglineError" class="error-msg">
+          <span role="img" aria-label="Error">&#9888;</span> Enter a tagline between 6 and 180 characters.
+        </div>
+      </div>
+
+      <div class="form-row-2">
+        <div class="field">
+          <label for="appCostInput">Typical Monthly Price Replaced ($/mo)</label>
+          <span id="appCostHint" class="field-hint">Whole USD amount (0 if free/freemium).</span>
+          <input
+            id="appCostInput"
+            name="monthly_cost"
+            type="number"
+            min="0"
+            max="9999"
+            value="10"
+            aria-describedby="appCostHint"
+            data-error="appCostError"
+          >
+          <div id="appCostError" class="error-msg">
+            <span role="img" aria-label="Error">&#9888;</span> Enter a whole dollar amount from 0 to 9999.
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="appDomainInput">App Domain (optional)</label>
+          <span id="appDomainHint" class="field-hint">For reference only (e.g., expensify.com).</span>
+          <input
+            id="appDomainInput"
+            name="website_domain"
+            type="text"
+            maxlength="120"
+            placeholder="expensify.com"
+            aria-describedby="appDomainHint"
+          >
+        </div>
+      </div>
+
+      <fieldset class="optional-fieldset">
+        <legend>Initial Prompt (optional &mdash; becomes first Canonical prompt)</legend>
+        <div class="field">
+          <label for="appFirstPromptTitle">Prompt Title</label>
+          <span id="appFirstPromptTitleHint" class="field-hint">Leave blank to add prompts later.</span>
+          <input
+            id="appFirstPromptTitle"
+            name="first_prompt_title"
+            type="text"
+            maxlength="100"
+            placeholder="e.g., Receipt Photo/Text to Expense CSV Extractor"
+            aria-describedby="appFirstPromptTitleHint"
+          >
+        </div>
+        <div class="field">
+          <label for="appFirstPromptBody">Prompt Text</label>
+          <span id="appFirstPromptBodyHint" class="field-hint">Use <code>{{placeholder}}</code> tokens for fill-in fields.</span>
+          <textarea
+            id="appFirstPromptBody"
+            name="first_prompt_body"
+            rows="4"
+            maxlength="12000"
+            placeholder="Extract merchant, date, category, tax, and total from {{receipt_text}} into CSV..."
+            aria-describedby="appFirstPromptBodyHint"
+          ></textarea>
+        </div>
+      </fieldset>
+
+      <div class="form-server-error" id="appFormServerError" role="alert" hidden></div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-close-dialog="appDialog">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="submitAppBtn">Create App</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toast-region" id="toastRegion" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="./static/app.js"></script>
+</body>
+</html>
