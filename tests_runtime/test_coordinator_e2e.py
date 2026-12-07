@@ -151,10 +151,23 @@ async def test_coordinator_bounded_self_heal_and_applied_learnings(
         assert final_env.kind == "verdict"
         assert (final_env.payload.model_extra or {}).get("workflow_status") == "in_review"
         assert final_env.payload.repair_history is not None
-        assert len(final_env.payload.repair_history) == 1
-        assert final_env.payload.repair_history[0]["attempt"] == 2
-        assert final_env.payload.repair_history[0]["trigger"] == "pytest_failed"
-        assert final_env.payload.repair_history[0]["outcome"] == "passed"
+        assert len(final_env.payload.repair_history) == 2
+        attempt1, attempt2 = final_env.payload.repair_history
+        assert attempt1["attempt"] == 1
+        assert attempt1["trigger"] == "pytest_failed"
+        assert attempt1["outcome"] == "failed"
+        assert "Tests failed (exit 1)" in attempt1["summary"]
+        assert "AssertionError: expected True" in attempt1["summary"]
+        assert any("AssertionError: expected True" in d for d in attempt1["defects"])
+        assert attempt1["before_screenshots"] == []
+
+        assert attempt2["attempt"] == 2
+        assert attempt2["trigger"] == "pytest_failed"
+        assert attempt2["outcome"] == "passed"
+        assert "Attempt 2 resolved pytest_failed" in attempt2["summary"]
+        assert "1 file changed" in attempt2["diff_stat"]
+        assert attempt2["files_changed"] == ["limiter.py"]
+        assert attempt2["after_screenshots"] == []
         assert final_env.payload.applied_learnings is not None
         assert any("retry headers" in r["rule"] for r in final_env.payload.applied_learnings)
     finally:
@@ -181,7 +194,14 @@ async def test_coordinator_ux_audit_self_heal_and_screenshots(
         resume_session_id: str | None = None,
     ) -> tuple[int, str, str]:
         runner_calls.append({"prompt": prompt, "resume_session_id": resume_session_id})
-        (worktree.path / "index.html").write_text("<html><body><h1>Fixed</h1></body></html>", encoding="utf-8")
+        if resume_session_id:
+            (worktree.path / "index.html").write_text(
+                "<html><head><meta name='viewport' content='width=device-width, initial-scale=1'></head>"
+                "<body><h1>Fixed</h1></body></html>\n",
+                encoding="utf-8",
+            )
+        else:
+            (worktree.path / "index.html").write_text("<html><body><h1>Draft</h1></body></html>\n", encoding="utf-8")
         return 0, "Updated UI", "agy-ux-sess-1"
 
     async def fake_start_preview(self: HostCoordinator, *_a: Any, **_kw: Any) -> str:
@@ -192,13 +212,13 @@ async def test_coordinator_ux_audit_self_heal_and_screenshots(
         out_dir.mkdir(parents=True, exist_ok=True)
         desk = out_dir / "desktop_preview.png"
         mob = out_dir / "mobile_preview.png"
-        desk.write_bytes(b"\x89PNG\r\n\x1a\ndesk")
-        mob.write_bytes(b"\x89PNG\r\n\x1a\nmob")
         if ux_calls["n"] == 1:
+            desk.write_bytes(b"\x89PNG\r\n\x1a\ndesk-v1")
+            mob.write_bytes(b"\x89PNG\r\n\x1a\nmob-v1")
             return {
                 "passed": False,
                 "overall_score": 4,
-                "defects": ["Missing viewport meta tag"],
+                "defects": ["Missing viewport meta tag", "Low contrast footer link"],
                 "repair_instructions": ["Add <meta name='viewport' content='width=device-width, initial-scale=1'>"],
                 "personas": [],
                 "desktop_screenshot": str(desk),
@@ -210,9 +230,11 @@ async def test_coordinator_ux_audit_self_heal_and_screenshots(
                 "interactive_elements": 2,
                 "mode": "empirical",
             }
+        desk.write_bytes(b"\x89PNG\r\n\x1a\ndesk-v2")
+        mob.write_bytes(b"\x89PNG\r\n\x1a\nmob-v2")
         return {
             "passed": True,
-            "overall_score": 9,
+            "overall_score": 9.3,
             "defects": [],
             "repair_instructions": [],
             "personas": [],
@@ -268,10 +290,35 @@ async def test_coordinator_ux_audit_self_heal_and_screenshots(
         assert final_env.payload.ux_audit is not None
         assert final_env.payload.ux_audit["passed"] is True
         assert final_env.payload.repair_history is not None
-        assert final_env.payload.repair_history[0]["trigger"] == "ux_audit_failed"
-        assert final_env.payload.repair_history[0]["outcome"] == "passed"
-        assert any(a.endswith("desktop_preview.png") for a in final_env.payload.artifacts)
-        assert any(a.endswith("mobile_preview.png") for a in final_env.payload.artifacts)
+        assert len(final_env.payload.repair_history) == 2
+        attempt1, attempt2 = final_env.payload.repair_history
+        assert attempt1["attempt"] == 1
+        assert attempt1["trigger"] == "ux_audit_failed"
+        assert attempt1["outcome"] == "failed"
+        assert "UX audit failed (score 4/10)" in attempt1["summary"]
+        assert "Missing viewport meta tag" in attempt1["summary"]
+        assert attempt1["defects"] == ["Missing viewport meta tag", "Low contrast footer link"]
+        assert attempt1["before_screenshots"] == [
+            "before_heal_desktop_preview.png",
+            "before_heal_mobile_preview.png",
+        ]
+
+        assert attempt2["attempt"] == 2
+        assert attempt2["trigger"] == "ux_audit_failed"
+        assert attempt2["outcome"] == "passed"
+        assert "Attempt 2 resolved ux_audit_failed (score 9.3/10); verification passed." == attempt2["summary"]
+        assert "1 file changed" in attempt2["diff_stat"]
+        assert attempt2["files_changed"] == ["index.html"]
+        assert attempt2["after_screenshots"] == ["desktop_preview.png", "mobile_preview.png"]
+
+        shots_dir = WorktreeManager(temp_git_repo).worktree_path(tid, "track-main") / ".artifacts" / "screenshots"
+        assert (shots_dir / "before_heal_desktop_preview.png").read_bytes() == b"\x89PNG\r\n\x1a\ndesk-v1"
+        assert (shots_dir / "before_heal_mobile_preview.png").read_bytes() == b"\x89PNG\r\n\x1a\nmob-v1"
+        assert (shots_dir / "desktop_preview.png").read_bytes() == b"\x89PNG\r\n\x1a\ndesk-v2"
+        assert (shots_dir / "mobile_preview.png").read_bytes() == b"\x89PNG\r\n\x1a\nmob-v2"
+
+        assert final_env.payload.artifacts[0].endswith("desktop_preview.png")
+        assert final_env.payload.artifacts[1].endswith("mobile_preview.png")
     finally:
         await bus.close()
 
@@ -916,7 +963,12 @@ async def test_greenfield_task_triggers_clarify_gate_without_worktree_and_resume
         assert (final_env.payload.model_extra or {}).get("workflow_status") == "in_review"
         assert (final_env.payload.model_extra or {}).get("pr_url") == "https://github.com/org/repo/pull/701"
         assert final_env.payload.repair_history is not None
-        assert final_env.payload.repair_history[0]["outcome"] == "passed"
+        assert len(final_env.payload.repair_history) == 2
+        assert final_env.payload.repair_history[0]["attempt"] == 1
+        assert final_env.payload.repair_history[0]["outcome"] == "failed"
+        assert final_env.payload.repair_history[0]["trigger"] == "pytest_failed"
+        assert final_env.payload.repair_history[1]["attempt"] == 2
+        assert final_env.payload.repair_history[1]["outcome"] == "passed"
     finally:
         await bus.close()
 
@@ -1294,7 +1346,11 @@ async def test_standard_waiting_for_input_resume_runs_self_heal_skips_steer_lear
         assert final_env.source == "swarm"
         assert final_env.actor.id == "coordinator:claude"
         assert final_env.payload.repair_history is not None
-        assert len(final_env.payload.repair_history) == 1
+        assert len(final_env.payload.repair_history) == 2
+        assert final_env.payload.repair_history[0]["attempt"] == 1
+        assert final_env.payload.repair_history[0]["outcome"] == "failed"
+        assert final_env.payload.repair_history[1]["attempt"] == 2
+        assert final_env.payload.repair_history[1]["outcome"] == "passed"
         # browser_verification must be normalized dict (with url & errors), NOT raw ux_audit
         bv = final_env.payload.browser_verification
         assert bv is not None
@@ -2038,3 +2094,37 @@ async def test_clarify_double_resume_guard_and_stage_handoff_context_injection(
         assert "SQLite with automatic schema migration." in s2_prompt
     finally:
         await bus.close()
+
+
+def test_compute_repair_diff_tracks_uncommitted_committed_and_ignores_artifacts(temp_git_repo: Path) -> None:
+    wt = WorktreeManager(temp_git_repo).create_worktree("repair-diff-1009", "track-main")
+    (wt.path / "README.md").write_text("# Attempt 1\nline 2\n", encoding="utf-8")
+    (wt.path / ".artifacts" / "screenshots").mkdir(parents=True, exist_ok=True)
+    (wt.path / ".artifacts" / "screenshots" / "desktop_preview.png").write_bytes(b"PNG1")
+
+    # 1) Uncommitted repair delta: edits existing file + adds new file + updates artifact (ignored)
+    pre_state = HostCoordinator._snapshot_worktree_state(wt.path)
+    (wt.path / "README.md").write_text("# Attempt 2\nline 2\nline 3\n", encoding="utf-8")
+    (wt.path / "styles.css").write_text("body { color: #fff; }\n", encoding="utf-8")
+    (wt.path / ".artifacts" / "screenshots" / "desktop_preview.png").write_bytes(b"PNG2")
+
+    diff_stat, files_changed = HostCoordinator._compute_repair_diff(wt.path, pre_state)
+    assert files_changed == ["README.md", "styles.css"]
+    assert "2 files changed" in diff_stat
+    assert "3 insertions(+)" in diff_stat
+    assert "1 deletion(-)" in diff_stat
+
+    # 2) Committed repair delta: git commit during repair still produces accurate diff_stat & files_changed
+    pre_commit_state = HostCoordinator._snapshot_worktree_state(wt.path)
+    (wt.path / "fix.py").write_text("FIXED = True\n", encoding="utf-8")
+    subprocess.run(["git", "add", "fix.py"], cwd=wt.path, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "repair"],
+        cwd=wt.path,
+        check=True,
+        capture_output=True,
+    )
+    commit_stat, commit_files = HostCoordinator._compute_repair_diff(wt.path, pre_commit_state)
+    assert "fix.py" in commit_files
+    assert "file" in commit_stat and "changed" in commit_stat
+

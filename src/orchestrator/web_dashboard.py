@@ -849,6 +849,7 @@ DASHBOARD_HTML = """<!doctype html>
   .badge-count.indigo { background:#6366f133; color:#a5b4fc; border-color:#6366f166; }
   #root { width:100%; max-width:100%; overflow-x:hidden; }
   .mc-layout { display:grid; grid-template-columns:320px minmax(0,1fr); height:calc(100vh - 88px); min-height:480px; }
+  .mc-layout > *, .main-grid > * { min-width:0; }
   @media (max-width:900px) { .mc-layout { grid-template-columns:1fr; height:auto; } }
   .rail { border-right:1px solid var(--border); background:var(--surface); overflow-y:auto; padding:12px; }
   .group-hdr { font-size:10px; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); margin:12px 4px 6px; font-weight:600; }
@@ -901,7 +902,7 @@ DASHBOARD_HTML = """<!doctype html>
   .phase-group { border:1px solid var(--border); border-radius:7px; padding:7px 10px; margin-bottom:8px; background:var(--card); font-size:12px; color:var(--muted); }
   .step-card { border-left:3px solid var(--green); background:var(--card); border-radius:7px; padding:10px 12px; margin-bottom:10px; font-size:12.5px; line-height:1.5; }
   .step-card.is-tool { border-left-color:var(--accent); font-family:ui-monospace,monospace; font-size:11.5px; }
-  .section-card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px 14px; margin-bottom:12px; }
+  .section-card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px 14px; margin-bottom:12px; min-width:0; max-width:100%; }
   .section-title { font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.05em; color:var(--muted); margin:0 0 8px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
   .risk-box { background:#d2992214; border:1px solid #d2992266; border-left:4px solid var(--yellow); border-radius:8px; padding:10px 13px; margin-top:12px; font-size:12.5px; }
   .risk-box ul { margin:6px 0 0 18px; padding:0; }
@@ -922,7 +923,22 @@ DASHBOARD_HTML = """<!doctype html>
   .persona-card.PASS { border-left:3px solid var(--green); }
   .persona-card.WARN { border-left:3px solid var(--yellow); }
   .persona-card.FAIL { border-left:3px solid var(--red); }
-  .heal-item { display:flex; gap:10px; align-items:flex-start; padding:8px 10px; background:#0b101b; border:1px solid var(--border); border-radius:7px; margin-bottom:7px; font-size:12px; }
+  .heal-item { display:flex; flex-direction:column; gap:6px; padding:9px 11px; background:#0b101b; border:1px solid var(--border); border-radius:7px; margin-bottom:7px; font-size:12px; min-width:0; }
+  .heal-item.is-failed { border-left:3px solid var(--red); }
+  .heal-item.is-passed { border-left:3px solid var(--green); }
+  .heal-item-hdr { display:flex; gap:7px; align-items:center; flex-wrap:wrap; }
+  .heal-summary { color:var(--text); line-height:1.45; overflow-wrap:anywhere; }
+  .heal-diff-pill { font-family:ui-monospace,monospace; font-size:10.5px; padding:1px 6px; border-radius:4px; background:#141c2b; border:1px solid var(--border); color:#b8c7de; }
+  .heal-defects { margin:2px 0 0 18px; padding:0; color:#ffa198; font-size:11.5px; line-height:1.45; }
+  .heal-defects li { margin-bottom:2px; }
+  .heal-compare-wrap { margin-top:10px; padding-top:10px; border-top:1px solid var(--border); }
+  .heal-compare-hdr { font-size:11.5px; font-weight:700; text-transform:uppercase; letter-spacing:0.04em; color:var(--muted); margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+  .heal-compare-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-bottom:10px; }
+  .heal-compare-grid:last-child { margin-bottom:0; }
+  @media (max-width:720px) { .heal-compare-grid { grid-template-columns:1fr; } }
+  .heal-compare-card { background:#0b101b; border:1px solid var(--border); border-radius:8px; padding:10px; min-width:0; }
+  .heal-compare-card.is-before { border-color:#f8514966; }
+  .heal-compare-card.is-after { border-color:#3fb95066; }
   .rule-item { padding:7px 10px; background:#0b101b; border:1px solid var(--border); border-left:3px solid var(--purple); border-radius:6px; margin-bottom:6px; font-size:12px; }
   .md h1,.md h2,.md h3 { margin:6px 0 4px; font-size:13.5px; }
   .md code { background:#0b101b; padding:1px 5px; border-radius:4px; font-family:ui-monospace,monospace; font-size:11.5px; }
@@ -952,7 +968,9 @@ DASHBOARD_HTML = """<!doctype html>
   .stage-hdr .tag { white-space:nowrap; flex-shrink:0; }
   .stage-hdr .dot { margin-top:5px; }
   .stage-actions { display:flex; gap:6px; flex-wrap:wrap; margin-top:auto; padding-top:8px; border-top:1px solid #1f2b40; }
-  .plan-crumb { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; background:#6366f114; border:1px solid #6366f144; border-radius:8px; padding:7px 11px; margin-bottom:12px; font-size:12px; color:#c7d2fe; }
+  .plan-crumb { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; background:#6366f114; border:1px solid #6366f144; border-radius:8px; padding:7px 11px; margin-bottom:12px; font-size:12px; color:#c7d2fe; min-width:0; max-width:100%; }
+  .plan-crumb > span { flex:1 1 220px; min-width:0; overflow-wrap:anywhere; word-break:break-word; }
+  .plan-crumb button { flex-shrink:0; white-space:nowrap; }
   .planned-prompt-box { background:#0b101b; border:1px dashed #6366f155; border-radius:8px; padding:12px 14px; font-size:12.5px; line-height:1.55; margin-bottom:12px; }
   .rev-item { padding:8px 10px; background:#0b101b; border:1px solid var(--border); border-radius:6px; margin-top:6px; font-size:11.5px; }
   .rev-mut { font-family:ui-monospace,monospace; font-size:11px; color:#b8c7de; margin-top:3px; }
@@ -2180,6 +2198,56 @@ function renderEvalBrief(task) {
     </div>`;
 }
 
+function screenshotBasename(fn) {
+  return String(fn || '').split('/').pop() || '';
+}
+
+function isBeforeHealShot(fn) {
+  return screenshotBasename(fn).toLowerCase().startsWith('before_heal_');
+}
+
+function healOutcomeClass(outcome) {
+  const outLow = String(outcome || '').toLowerCase();
+  if (outLow.includes('pass') || outLow.includes('fix') || outLow.includes('ok') || outLow.includes('repair')) return 'tag-ship';
+  if (outLow.includes('fail') || outLow.includes('err')) return 'tag-kill';
+  return 'tag-warn';
+}
+
+function formatHealCountLabel(repairs) {
+  if (!Array.isArray(repairs) || !repairs.length) return '';
+  if (repairs.length === 1) {
+    const att = Number(repairs[0] && repairs[0].attempt);
+    if (Number.isFinite(att) && att > 1) {
+      const cls = healOutcomeClass(repairs[0].outcome);
+      return cls === 'tag-ship' ? `Healed on Attempt ${att}` : `Attempt ${att}`;
+    }
+    return '1 attempt';
+  }
+  return `${repairs.length} attempts`;
+}
+
+function screenshotLabel(fn) {
+  const lower = String(fn || '').toLowerCase();
+  if (lower.includes('mobile')) return '📱 Mobile (390×844)';
+  if (lower.includes('desktop')) return '🖥️ Desktop (1280×800)';
+  return screenshotBasename(fn);
+}
+
+function matchAfterShot(beforeFn, mainShots) {
+  if (!Array.isArray(mainShots) || !mainShots.length) return '';
+  const base = screenshotBasename(beforeFn).toLowerCase();
+  const stripped = base.replace(/^before_heal_(?:attempt_?\\d+_|a?\\d+_)?/, '');
+  const exact = mainShots.find(s => screenshotBasename(s).toLowerCase() === stripped);
+  if (exact) return exact;
+  if (base.includes('mobile')) {
+    return mainShots.find(s => screenshotBasename(s).toLowerCase().includes('mobile')) || '';
+  }
+  if (base.includes('desktop')) {
+    return mainShots.find(s => screenshotBasename(s).toLowerCase().includes('desktop')) || '';
+  }
+  return mainShots.length === 1 ? mainShots[0] : '';
+}
+
 function renderVisualProof(task) {
   const parts = [];
 
@@ -2230,41 +2298,104 @@ function renderVisualProof(task) {
       </div>`);
   }
 
-  // 2. Desktop + Mobile Screenshots
-  const shots = Array.isArray(task.screenshots) ? task.screenshots : [];
-  if (shots.length) {
-    const cards = shots.map(fn => {
+  // 2. Desktop + Mobile Screenshots (final captures only; before_heal_* shown in Self-Heal Before → After block)
+  const repairs = Array.isArray(task.repair_history) ? task.repair_history : [];
+  const rawShots = Array.isArray(task.screenshots) ? task.screenshots : [];
+  const beforeShotList = [];
+  const beforeShotSet = new Set();
+  const addBeforeShot = (fn) => {
+    const base = screenshotBasename(fn);
+    if (!base || beforeShotSet.has(base)) return;
+    beforeShotSet.add(base);
+    beforeShotList.push(base);
+  };
+  rawShots.forEach(fn => {
+    if (isBeforeHealShot(fn)) addBeforeShot(fn);
+  });
+  repairs.forEach(r => {
+    if (r && Array.isArray(r.before_screenshots)) {
+      r.before_screenshots.forEach(addBeforeShot);
+    }
+  });
+  const mainShots = rawShots.filter(fn => !isBeforeHealShot(fn) && !beforeShotSet.has(screenshotBasename(fn)));
+  if (mainShots.length) {
+    const cards = mainShots.map(fn => {
       const lower = String(fn).toLowerCase();
       const isMobile = lower.includes('mobile');
-      const isDesktop = lower.includes('desktop');
-      const label = isMobile ? '📱 Mobile (390×844)' : (isDesktop ? '🖥️ Desktop (1280×800)' : fn);
+      const label = screenshotLabel(fn);
       return `<div class="proof-card">
-        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted);margin-bottom:6px">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted);margin-bottom:6px;gap:6px;flex-wrap:wrap">
           <strong>${esc(label)}</strong><span>${esc(fn)}</span>
         </div>
         <img class="proof-img ${isMobile ? 'is-mobile' : ''}" src="/api/artifacts/${encodeURIComponent(task.task_id)}/${encodeURIComponent(fn)}" alt="${esc(fn)}" />
       </div>`;
     }).join('');
-    parts.push(`<div class="section-card"><div class="section-title"><span>Live Browser Captures</span><span>${shots.length} screenshot${shots.length>1?'s':''}</span></div><div class="proof-grid">${cards}</div></div>`);
+    parts.push(`<div class="section-card"><div class="section-title"><span>Live Browser Captures</span><span>${mainShots.length} screenshot${mainShots.length>1?'s':''}</span></div><div class="proof-grid">${cards}</div></div>`);
   }
 
-  // 3. Self-Heal Attempt Timeline
-  const repairs = Array.isArray(task.repair_history) ? task.repair_history : [];
-  if (repairs.length) {
+  // 3. Self-Heal Attempt Timeline + Before → After Comparison
+  if (repairs.length || beforeShotList.length) {
+    const healCountLabel = repairs.length ? formatHealCountLabel(repairs) : `${beforeShotList.length} before-heal capture${beforeShotList.length>1?'s':''}`;
+    const repairRowsHtml = repairs.map(r => {
+      const outcome = String(r.outcome || 'unknown');
+      const cls = healOutcomeClass(outcome);
+      const itemCls = cls === 'tag-kill' ? 'is-failed' : (cls === 'tag-ship' ? 'is-passed' : '');
+      const diffStat = r.diff_stat ? String(r.diff_stat).trim() : '';
+      const diffHtml = diffStat ? `<span class="heal-diff-pill">${esc(diffStat)}</span>` : '';
+      const summaryHtml = r.summary ? `<div class="heal-summary">${esc(r.summary)}</div>` : '';
+      const rDefects = Array.isArray(r.defects)
+        ? r.defects.filter(d => d !== null && d !== undefined && String(d).trim())
+        : [];
+      const defectsListHtml = rDefects.length
+        ? `<ul class="heal-defects">${rDefects.map(d => `<li>${esc(d)}</li>`).join('')}</ul>`
+        : '';
+      return `<div class="heal-item ${itemCls}">
+        <div class="heal-item-hdr">
+          <span class="tag">Attempt ${esc(r.attempt ?? '?')}</span>
+          <span class="tag tag-warn">${esc(r.trigger || 'check')}</span>
+          <span class="tag ${cls}">${esc(outcome)}</span>
+          ${diffHtml}
+        </div>
+        ${summaryHtml}
+        ${defectsListHtml}
+      </div>`;
+    }).join('');
+
+    let beforeAfterHtml = '';
+    if (beforeShotList.length) {
+      const pairsHtml = beforeShotList.map(beforeFn => {
+        const afterFn = matchAfterShot(beforeFn, mainShots);
+        const beforeIsMobile = String(beforeFn).toLowerCase().includes('mobile');
+        const beforeCard = `<div class="heal-compare-card is-before">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted);margin-bottom:6px;gap:6px;flex-wrap:wrap">
+            <span style="display:inline-flex;align-items:center;gap:6px"><span class="tag tag-kill">BEFORE HEAL</span><strong>${esc(screenshotLabel(beforeFn))}</strong></span>
+            <span>${esc(beforeFn)}</span>
+          </div>
+          <img class="proof-img ${beforeIsMobile ? 'is-mobile' : ''}" src="/api/artifacts/${encodeURIComponent(task.task_id)}/${encodeURIComponent(beforeFn)}" alt="${esc(beforeFn)}" />
+        </div>`;
+        const afterCard = afterFn ? (() => {
+          const afterIsMobile = String(afterFn).toLowerCase().includes('mobile');
+          return `<div class="heal-compare-card is-after">
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted);margin-bottom:6px;gap:6px;flex-wrap:wrap">
+              <span style="display:inline-flex;align-items:center;gap:6px"><span class="tag tag-ship">AFTER HEAL</span><strong>${esc(screenshotLabel(afterFn))}</strong></span>
+              <span>${esc(afterFn)}</span>
+            </div>
+            <img class="proof-img ${afterIsMobile ? 'is-mobile' : ''}" src="/api/artifacts/${encodeURIComponent(task.task_id)}/${encodeURIComponent(afterFn)}" alt="${esc(afterFn)}" />
+          </div>`;
+        })() : '';
+        return `<div class="heal-compare-grid">${beforeCard}${afterCard}</div>`;
+      }).join('');
+      beforeAfterHtml = `<div class="heal-compare-wrap">
+        <div class="heal-compare-hdr"><span>Before → After Self-Heal</span><span>${beforeShotList.length} comparison${beforeShotList.length>1?'s':''}</span></div>
+        ${pairsHtml}
+      </div>`;
+    }
+
     parts.push(`
       <div class="section-card">
-        <div class="section-title"><span>🩹 Self-Heal Attempt Timeline</span><span>${repairs.length} attempt${repairs.length>1?'s':''}</span></div>
-        ${repairs.map(r => {
-          const outcome = String(r.outcome || 'unknown');
-          const outLow = outcome.toLowerCase();
-          const cls = (outLow.includes('pass') || outLow.includes('fix') || outLow.includes('ok')) ? 'tag-ship' : (outLow.includes('fail') ? 'tag-kill' : 'tag-warn');
-          return `<div class="heal-item">
-            <span class="tag">Attempt ${esc(r.attempt ?? '?')}</span>
-            <span class="tag tag-warn">${esc(r.trigger || 'check')}</span>
-            <span class="tag ${cls}">${esc(outcome)}</span>
-            <div style="flex:1;color:var(--text)">${esc(r.summary || '')}</div>
-          </div>`;
-        }).join('')}
+        <div class="section-title"><span>🩹 Self-Heal Attempt Timeline</span><span>${esc(healCountLabel)}</span></div>
+        ${repairRowsHtml}
+        ${beforeAfterHtml}
       </div>`);
   }
 
@@ -2408,7 +2539,7 @@ function renderInspector(task) {
     ? `<span class="tag ${task.ux_audit.passed ? 'tag-ship' : 'tag-kill'}">${task.ux_audit.passed ? 'UX ✓' : 'UX ✕'}</span>`
     : '';
   const healBadge = (task.repair_history && task.repair_history.length)
-    ? `<span class="tag tag-warn">🩹 ${task.repair_history.length}</span>`
+    ? `<span class="tag tag-warn">🩹 ${esc(formatHealCountLabel(task.repair_history))}</span>`
     : '';
   const archTag = isArch ? '<span class="tag tag-muted">Archived</span>' : '';
   const abandonedTag = task.stage === 'abandoned' ? '<span class="tag tag-muted">Abandoned</span>' : '';
@@ -2692,7 +2823,9 @@ function render() {
         const brief = t.decision_brief || t.eval || {};
         const ev = brief.decision ? `<span class="tag ${brief.decision.includes('KILL')?'tag-kill':'tag-ship'}">${esc(brief.decision)}</span>` : '';
         const uxPill = t.ux_audit ? `<span class="tag ${t.ux_audit.passed?'tag-ship':'tag-kill'}">UX ${esc(t.ux_audit.overall_score ?? '')}</span>` : '';
-        const healPill = (t.repair_history && t.repair_history.length) ? `<span class="tag tag-warn">🩹${t.repair_history.length}</span>` : '';
+        const healPill = (t.repair_history && t.repair_history.length)
+          ? `<span class="tag tag-warn" title="${esc(formatHealCountLabel(t.repair_history))}">🩹 ${esc(formatHealCountLabel(t.repair_history))}</span>`
+          : '';
         const isArch = !!t.archived;
         const isPlanned = t.stage === 'planned';
         const isAbandoned = t.stage === 'abandoned';
@@ -2910,7 +3043,9 @@ function renderTranscript(data) {
   }
   const safeMetaPrUrl = safeHttpUrl(meta.pr_url);
   const prLink = safeMetaPrUrl ? `<a href="${esc(safeMetaPrUrl)}" target="_blank" rel="noopener">Review PR ↗</a>` : '';
-  const shots = (data.screenshots || []).map(fn => `<img src="/api/artifacts/${encodeURIComponent(data.task_id)}/${encodeURIComponent(fn)}" alt="${esc(fn)}" />`).join('');
+  const rawShots = Array.isArray(data.screenshots) ? data.screenshots : [];
+  const mainShots = rawShots.filter(fn => !String(fn || '').split('/').pop().toLowerCase().startsWith('before_heal_'));
+  const shots = mainShots.map(fn => `<img src="/api/artifacts/${encodeURIComponent(data.task_id)}/${encodeURIComponent(fn)}" alt="${esc(fn)}" />`).join('');
 
   const ux = data.ux_audit;
   const uxHtml = ux ? `<div class="meta-card"><strong>UX &amp; Persona Audit:</strong> <span class="tag ${ux.passed?'tag-pass':'tag-fail'}">${ux.passed?'PASS':'FAIL'}</span> Visual ${esc(ux.visual_polish)}/10 · Layout ${esc(ux.layout_contrast)}/10 · Spec ${esc(ux.spec_match)}/10</div>` : '';
@@ -2922,8 +3057,19 @@ function renderTranscript(data) {
   const briefHtml = (ev.verdict_rationale || (ev.risks_for_human && ev.risks_for_human.length) || jBadge)
     ? `<div class="meta-card"><strong>Decision Brief (${esc(ev.decision||'PENDING')}):</strong>${jBadge} ${esc(ev.verdict_rationale || ev.evidence || '')}${(ev.risks_for_human||[]).length ? `<div style="margin-top:4px;color:var(--yellow)">⚠️ Risks: ${esc(ev.risks_for_human.join(' • '))}</div>` : ''}</div>`
     : '';
-  const healHtml = (data.repair_history && data.repair_history.length)
-    ? `<div class="meta-card"><strong>🩹 Self-Heal Timeline:</strong> ${data.repair_history.map(r => `Attempt ${esc(r.attempt)} (${esc(r.trigger)}: ${esc(r.outcome)})`).join(' → ')}</div>`
+  const repairs = Array.isArray(data.repair_history) ? data.repair_history : [];
+  const healHeaderLabel = repairs.length === 1 && Number(repairs[0] && repairs[0].attempt) > 1
+    ? (/(pass|fix|ok|repair)/i.test(String(repairs[0].outcome || '')) ? `Healed on Attempt ${repairs[0].attempt}` : `Attempt ${repairs[0].attempt}`)
+    : `${repairs.length} attempt${repairs.length > 1 ? 's' : ''}`;
+  const healHtml = repairs.length
+    ? `<div class="meta-card"><strong>🩹 Self-Heal Timeline (${esc(healHeaderLabel)}):</strong><div style="margin-top:6px;display:flex;flex-direction:column;gap:6px">${repairs.map(r => {
+        const outcome = String(r.outcome || 'unknown');
+        const outCls = /(pass|fix|ok|repair)/i.test(outcome) ? 'tag-pass' : (/(fail|err)/i.test(outcome) ? 'tag-fail' : 'tag-warn');
+        const diffPill = r.diff_stat ? ` <span class="tag">${esc(r.diff_stat)}</span>` : '';
+        const defs = Array.isArray(r.defects) ? r.defects.filter(d => d !== null && d !== undefined && String(d).trim()) : [];
+        const defsHtml = defs.length ? `<ul style="margin:4px 0 0 18px;padding:0;color:#ffa198;font-size:11.5px">${defs.map(d => `<li>${esc(d)}</li>`).join('')}</ul>` : '';
+        return `<div><span class="tag">Attempt ${esc(r.attempt ?? '?')}</span> <span class="tag tag-warn">${esc(r.trigger || 'check')}</span> <span class="tag ${outCls}">${esc(outcome)}</span>${diffPill}${r.summary ? ` <span style="margin-left:4px">${esc(r.summary)}</span>` : ''}${defsHtml}</div>`;
+      }).join('')}</div></div>`
     : '';
   const clHtml = data.changelog
     ? `<div class="meta-card"><strong>📢 Changelog:</strong> ${esc(data.changelog.headline || data.changelog.title || '')}</div>`
@@ -4002,40 +4148,77 @@ def make_handler(
             }
             fwd_headers["Accept-Encoding"] = "identity"
 
+            wants_sse = "text/event-stream" in (self.headers.get("Accept") or "").lower()
+            client_timeout: float | httpx.Timeout = (
+                httpx.Timeout(connect=10.0, read=None, write=10.0, pool=10.0)
+                if wants_sse
+                else 30.0
+            )
+            headers_sent = False
             try:
-                with httpx.Client(follow_redirects=False, timeout=30.0) as client:
-                    upstream_resp = client.request(
+                with httpx.Client(follow_redirects=False, timeout=client_timeout) as client:
+                    with client.stream(
                         method=method,
                         url=upstream_url,
                         headers=fwd_headers,
                         content=req_body,
-                    )
-            except httpx.HTTPError as exc:
-                self.send_error(HTTPStatus.BAD_GATEWAY, f"Upstream preview error: {exc}")
+                    ) as upstream_resp:
+                        content_type = upstream_resp.headers.get("content-type", "")
+                        is_sse = "text/event-stream" in content_type.lower()
+                        if is_sse:
+                            self.send_response(upstream_resp.status_code)
+                            for k, v in upstream_resp.headers.multi_items():
+                                kl = k.lower()
+                                if kl in _RESP_STRIP_HEADERS or kl in {"cache-control", "x-accel-buffering"}:
+                                    continue
+                                if kl == "location":
+                                    v = _rewrite_location_header(v, target_id, port)
+                                self.send_header(k, v)
+                            self.send_header("Cache-Control", "no-cache")
+                            self.send_header("X-Accel-Buffering", "no")
+                            self.send_header("Connection", "keep-alive")
+                            if set_cookie:
+                                self.send_header(
+                                    "Set-Cookie",
+                                    f"{_PREVIEW_COOKIE_NAME}={quote(target_id, safe='')}; Path=/; SameSite=Lax",
+                                )
+                            self.end_headers()
+                            headers_sent = True
+                            self.close_connection = True
+                            for chunk in upstream_resp.iter_raw():
+                                if chunk:
+                                    self.wfile.write(chunk)
+                                    self.wfile.flush()
+                            return
+
+                        resp_body = upstream_resp.read()
+                        if "text/html" in content_type.lower():
+                            resp_body = rewrite_html_for_preview(resp_body, f"/preview/{target_id}")
+
+                        self.send_response(upstream_resp.status_code)
+                        for k, v in upstream_resp.headers.multi_items():
+                            kl = k.lower()
+                            if kl in _RESP_STRIP_HEADERS:
+                                continue
+                            if kl == "location":
+                                v = _rewrite_location_header(v, target_id, port)
+                            self.send_header(k, v)
+                        if set_cookie:
+                            self.send_header(
+                                "Set-Cookie",
+                                f"{_PREVIEW_COOKIE_NAME}={quote(target_id, safe='')}; Path=/; SameSite=Lax",
+                            )
+                        self.send_header("Content-Length", str(len(resp_body)))
+                        self.end_headers()
+                        headers_sent = True
+                        if resp_body:
+                            self.wfile.write(resp_body)
+            except (BrokenPipeError, ConnectionResetError, OSError):
                 return
-
-            resp_body = upstream_resp.content
-            content_type = upstream_resp.headers.get("content-type", "")
-            if "text/html" in content_type.lower():
-                resp_body = rewrite_html_for_preview(resp_body, f"/preview/{target_id}")
-
-            self.send_response(upstream_resp.status_code)
-            for k, v in upstream_resp.headers.multi_items():
-                kl = k.lower()
-                if kl in _RESP_STRIP_HEADERS:
-                    continue
-                if kl == "location":
-                    v = _rewrite_location_header(v, target_id, port)
-                self.send_header(k, v)
-            if set_cookie:
-                self.send_header(
-                    "Set-Cookie",
-                    f"{_PREVIEW_COOKIE_NAME}={quote(target_id, safe='')}; Path=/; SameSite=Lax",
-                )
-            self.send_header("Content-Length", str(len(resp_body)))
-            self.end_headers()
-            if resp_body:
-                self.wfile.write(resp_body)
+            except httpx.HTTPError as exc:
+                if not headers_sent:
+                    self.send_error(HTTPStatus.BAD_GATEWAY, f"Upstream preview error: {exc}")
+                return
 
         def _serve_sse(self) -> None:
             self.send_response(HTTPStatus.OK)
@@ -4082,6 +4265,8 @@ def make_handler(
 
 class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer that suppresses expected client-disconnect socket errors."""
+
+    daemon_threads = True
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         import sys

@@ -2046,5 +2046,261 @@ if (!editChecklist.includes('type="checkbox" value="st-1" checked')) {
         assert res.returncode == 0, f"Node hardening UI check failed: {res.stderr}"
 
 
+def test_preview_proxy_streams_sse_without_buffering(redis_url: str, tmp_path: Path) -> None:
+    import json
+    import os
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import httpx
+    import redis as sync_redis
+
+    from orchestrator.preview import PREVIEWS_REDIS_KEY, PreviewManager
+    from orchestrator.projects import ProjectRegistry
+    from orchestrator.web_dashboard import _QuietThreadingHTTPServer, make_handler
+
+    assert _QuietThreadingHTTPServer.daemon_threads is True
+
+    r = sync_redis.from_url(redis_url, decode_responses=True)
+    r.flushdb()
+
+    got_first_chunk = threading.Event()
+    release_stream = threading.Event()
+
+    class SSEUpstreamHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/api/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    self.wfile.write(b'data: {"status":"connected"}\n\n')
+                    self.wfile.flush()
+                    # Wait until the client confirms receipt of chunk 1 BEFORE sending chunk 2,
+                    # proving the proxy streamed chunk 1 immediately without buffering until EOF.
+                    got_first_chunk.wait(timeout=5.0)
+                    self.wfile.write(b'data: {"status":"tick","seq":2}\n\n')
+                    self.wfile.flush()
+                    # Keep the upstream open until the test finishes reading both chunks.
+                    release_stream.wait(timeout=5.0)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                return
+            if self.path == "/":
+                body = b"<!doctype html><html><head><title>Orbit</title></head><body><h1>Orbit</h1></body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_error(404)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), SSEUpstreamHandler)
+    upstream.daemon_threads = True
+    upstream_port = upstream.server_address[1]
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+
+    # Register the running upstream directly in Redis so _proxy_preview_request forwards to it.
+    r.hset(
+        PREVIEWS_REDIS_KEY,
+        "orbit-sse",
+        json.dumps(
+            {
+                "target_id": "orbit-sse",
+                "project": "orbit-sse",
+                "status": "running",
+                "pid": os.getpid(),
+                "port": upstream_port,
+            }
+        ),
+    )
+
+    reg = ProjectRegistry(tmp_path / "projects.json")
+    mgr = PreviewManager(redis_url)
+    dash = _QuietThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        make_handler(redis_url, registry=reg, preview_manager=mgr),
+    )
+    dash_port = dash.server_address[1]
+    dash_thread = threading.Thread(target=dash.serve_forever, daemon=True)
+    dash_thread.start()
+    base = f"http://127.0.0.1:{dash_port}"
+
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            with client.stream(
+                "GET",
+                f"{base}/preview/orbit-sse/api/events",
+                headers={"Accept": "text/event-stream"},
+            ) as resp:
+                assert resp.status_code == 200
+                assert "text/event-stream" in resp.headers.get("content-type", "").lower()
+                assert resp.headers.get("cache-control") == "no-cache"
+                assert resp.headers.get("x-accel-buffering") == "no"
+                assert "content-length" not in resp.headers
+                assert "orchestrator_preview_target=orbit-sse" in resp.headers.get("set-cookie", "")
+
+                lines = resp.iter_lines()
+                first_data = ""
+                for line in lines:
+                    if line.startswith("data:"):
+                        first_data = line
+                        break
+                assert first_data == 'data: {"status":"connected"}'
+
+                # Verify a concurrent non-SSE HTML request succeeds while SSE is open
+                with httpx.Client(timeout=5.0) as other_client:
+                    html_resp = other_client.get(f"{base}/preview/orbit-sse/")
+                    assert html_resp.status_code == 200
+                    assert '<base href="/preview/orbit-sse/">' in html_resp.text
+                    assert int(html_resp.headers["content-length"]) == len(html_resp.content)
+
+                # Signal upstream to send the second SSE chunk now that chunk 1 arrived live
+                got_first_chunk.set()
+                second_data = ""
+                for line in lines:
+                    if line.startswith("data:"):
+                        second_data = line
+                        break
+                assert second_data == 'data: {"status":"tick","seq":2}'
+                release_stream.set()
+    finally:
+        got_first_chunk.set()
+        release_stream.set()
+        dash.shutdown()
+        dash.server_close()
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def test_dashboard_plan_crumb_wrap_and_self_heal_before_after_ui() -> None:
+    import re
+    import shutil
+
+    from orchestrator.web_dashboard import DASHBOARD_HTML, TASK_TRANSCRIPT_HTML
+
+    # 1. CSS guards preventing View Plan clipping in Initiative breadcrumb bar
+    assert ".mc-layout > *, .main-grid > * { min-width:0; }" in DASHBOARD_HTML
+    assert ".panel { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:14px 16px; min-width:0; max-width:100%; }" in DASHBOARD_HTML
+    assert ".plan-crumb {" in DASHBOARD_HTML and "min-width:0;" in DASHBOARD_HTML
+    assert ".plan-crumb > span { flex:1 1 220px; min-width:0; overflow-wrap:anywhere;" in DASHBOARD_HTML
+    assert ".plan-crumb button { flex-shrink:0; white-space:nowrap; }" in DASHBOARD_HTML
+
+    # 2. Self-Heal Before -> After comparison & timeline contracts
+    assert "Before → After Self-Heal" in DASHBOARD_HTML
+    assert "BEFORE HEAL" in DASHBOARD_HTML
+    assert "AFTER HEAL" in DASHBOARD_HTML
+    assert "Healed on Attempt" in DASHBOARD_HTML
+    assert "Healed on Attempt" in TASK_TRANSCRIPT_HTML
+
+    if shutil.which("node"):
+        script = re.search(r"<script>(.*?)</script>", DASHBOARD_HTML, re.S)
+        assert script is not None
+        fns = script.group(1).split("async function refresh()")[0]
+        probe = (
+            'const window = { location: { pathname: "/", search: "" } };\n'
+            + fns
+            + """
+// A. Attempt 1 -> Attempt 2 with diff_stat, defects, and before_heal_* visual comparison
+const healedTask = {
+  task_id: "orbit-heal-1234",
+  title: "Orbit Telemetry Live UI",
+  project: "orbit",
+  stage: "in_review",
+  runner: "agy",
+  screenshots: [
+    "before_heal_desktop.png",
+    "before_heal_mobile.png",
+    "desktop.png",
+    "mobile.png",
+  ],
+  repair_history: [
+    {
+      attempt: 1,
+      trigger: "ux_audit_failed",
+      outcome: "failed",
+      summary: "Status pill stuck on CONNECTING and mobile header overflowed.",
+      defects: ["Status badge stuck on CONNECTING", "Horizontal overflow at 390px"],
+      before_screenshots: [".artifacts/screenshots/before_heal_desktop.png"],
+    },
+    {
+      attempt: 2,
+      trigger: "ux_audit_failed",
+      outcome: "passed",
+      summary: "Fixed SSE streaming and wrapped mobile header controls.",
+      diff_stat: "2 files changed, 28 insertions(+), 6 deletions(-)",
+    },
+  ],
+  steps: [],
+  events: [],
+};
+
+const proofHtml = renderVisualProof(healedTask);
+if (!proofHtml.includes("2 attempts")) throw new Error("Expected '2 attempts' header label");
+if (!proofHtml.includes("Attempt 1") || !proofHtml.includes("Attempt 2")) throw new Error("Missing Attempt 1/2 tags");
+if (!proofHtml.includes("tag-kill")) throw new Error("Missing red tag-kill for failed attempt");
+if (!proofHtml.includes("tag-ship")) throw new Error("Missing green tag-ship for passed attempt");
+if (!proofHtml.includes("2 files changed, 28 insertions(+), 6 deletions(-)")) throw new Error("Missing diff_stat pill");
+if (!proofHtml.includes("<li>Status badge stuck on CONNECTING</li>")) throw new Error("Missing defects bullet list");
+if (!proofHtml.includes("Before → After Self-Heal")) throw new Error("Missing Before -> After Self-Heal block");
+if (!proofHtml.includes("BEFORE HEAL") || !proofHtml.includes("AFTER HEAL")) throw new Error("Missing BEFORE/AFTER HEAL badges");
+
+// Verify before_heal_* screenshots are NOT duplicated in main Live Browser Captures grid
+const capturesStart = proofHtml.indexOf("Live Browser Captures");
+const healStart = proofHtml.indexOf("Self-Heal Attempt Timeline");
+if (!(capturesStart >= 0 && healStart > capturesStart)) throw new Error("Expected Live Browser Captures before Self-Heal section");
+const mainCapturesSlice = proofHtml.slice(capturesStart, healStart);
+if (mainCapturesSlice.includes("before_heal_")) {
+  throw new Error("before_heal_* screenshots must be excluded from main Live Browser Captures grid");
+}
+if (!mainCapturesSlice.includes("2 screenshots")) {
+  throw new Error("Main Live Browser Captures grid should show only the 2 final screenshots");
+}
+const healSlice = proofHtml.slice(healStart);
+if (!healSlice.includes("before_heal_desktop.png") || !healSlice.includes("before_heal_mobile.png")) {
+  throw new Error("Self-Heal comparison block missing before_heal_* screenshots");
+}
+if (!healSlice.includes("desktop.png") || !healSlice.includes("mobile.png")) {
+  throw new Error("Self-Heal comparison block missing paired after-heal screenshots");
+}
+
+// B. Legacy single-entry Attempt 2 shows 'Healed on Attempt 2' instead of '1 attempt'
+const legacyTask = {
+  task_id: "legacy-heal-5678",
+  title: "Legacy Self-Heal",
+  project: "orbit",
+  stage: "in_review",
+  runner: "agy",
+  screenshots: ["desktop.png"],
+  repair_history: [
+    { attempt: 2, trigger: "pytest_failed", outcome: "passed", summary: "Attempt 2 resolved pytest_failed." },
+  ],
+  steps: [],
+  events: [],
+};
+const legacyProof = renderVisualProof(legacyTask);
+if (!legacyProof.includes("Healed on Attempt 2")) {
+  throw new Error("Legacy Attempt 2 task should show 'Healed on Attempt 2'");
+}
+if (legacyProof.includes(">1 attempt<")) {
+  throw new Error("Legacy Attempt 2 task must not show confusing '1 attempt'");
+}
+const legacyInsp = renderInspector(legacyTask);
+if (!legacyInsp.includes("🩹 Healed on Attempt 2")) {
+  throw new Error("Inspector badge should show '🩹 Healed on Attempt 2' for legacy Attempt 2");
+}
+"""
+        )
+        res = subprocess.run(["node", "-e", probe], capture_output=True, text=True)
+        assert res.returncode == 0, f"Node self-heal UI check failed: {res.stderr}"
+
+
+
 
 

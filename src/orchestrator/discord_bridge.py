@@ -1003,6 +1003,13 @@ class DiscordGatewayClient:
         if resolved_proj is None and repo_root is not None:
             resolved_repo = repo_root
         mgr = DiscoveryManager(self.config.redis_url, self.config)
+        raw_explore_llm = os.environ.get("ORCHESTRATOR_EXPLORE_USE_LLM", "").strip().lower()
+        if raw_explore_llm in {"0", "false"}:
+            use_llm = False
+        elif raw_explore_llm in {"1", "true"}:
+            use_llm = True
+        else:
+            use_llm = bool(getattr(self, "mention_use_llm", True))
         try:
             session = await asyncio.to_thread(
                 mgr.create_and_build_prototypes,
@@ -1011,6 +1018,7 @@ class DiscordGatewayClient:
                 repo_root=resolved_repo,
                 channel_id=channel_id,
                 user_id=user_id,
+                use_llm=use_llm,
             )
         except Exception as exc:
             return f"Failed to build throwaway prototypes for `{resolved_proj_name}`: `{exc}`", None, None

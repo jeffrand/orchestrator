@@ -70,11 +70,18 @@ def test_discovery_full_lifecycle_live_previews_promote_and_kill(redis_url: str,
         assert index_a == repo_root / ".orchestrator" / "explores" / explore_id / "option-a" / "index.html"
         assert index_b == repo_root / ".orchestrator" / "explores" / explore_id / "option-b" / "index.html"
 
+        assert opt_a["generation_mode"] == "fallback"
+        assert opt_b["generation_mode"] == "fallback"
+
         html_a = index_a.read_text(encoding="utf-8")
         html_b = index_b.read_text(encoding="utf-8")
         assert html_a != html_b
         assert "High-Velocity Power Workspace" in html_a
         assert "Calm Guided Editorial" in html_b
+        assert "<h1>Interactive Billing Usage Explorer</h1>" in html_a
+        assert "<h1>Interactive Billing Usage Explorer</h1>" in html_b
+        assert "ITEM-101" not in html_a and "ITEM-101" not in html_b
+        assert "quick-start flow" not in html_a and "quick-start flow" not in html_b
         assert "<script>" in html_a and "<script>" in html_b
 
         assert opt_a["preview_target_id"] == f"{explore_id}-a"
@@ -146,6 +153,48 @@ def test_discovery_full_lifecycle_live_previews_promote_and_kill(redis_url: str,
             mgr.kill_explore(explore_id)
 
 
+def _make_valid_llm_html(title: str, marker: str) -> str:
+    return (
+        "<!DOCTYPE html>\n"
+        "<html lang='en'>\n"
+        "<head>\n"
+        "  <meta charset='utf-8'>\n"
+        "  <meta name='viewport' content='width=device-width, initial-scale=1'>\n"
+        f"  <title>{title}</title>\n"
+        "  <style>\n"
+        "    :root { --bg: #0b1220; --surface: #111a2c; --text: #f1f5f9; --accent: #38bdf8; }\n"
+        "    body { margin: 0; font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); padding: 24px; }\n"
+        "    .toolbar { display: flex; gap: 12px; margin-bottom: 16px; }\n"
+        "    .card { background: var(--surface); border: 1px solid #24324a; border-radius: 10px; padding: 16px; margin-bottom: 12px; }\n"
+        "    button { background: var(--accent); color: #04121f; border: 0; border-radius: 6px; padding: 8px 14px; font-weight: 600; cursor: pointer; }\n"
+        "  </style>\n"
+        "</head>\n"
+        "<body>\n"
+        f"  <header><h1>{title}</h1><p>{marker}</p></header>\n"
+        "  <main>\n"
+        "    <div class='toolbar'>\n"
+        "      <input id='filter' type='search' placeholder='Filter domain records...'>\n"
+        "      <button id='addBtn' type='button'>Add Event</button>\n"
+        "    </div>\n"
+        "    <section id='list' class='card'></section>\n"
+        "  </main>\n"
+        "  <script>\n"
+        "    (function() {\n"
+        "      const state = { records: ['Severity-1 API Latency Spike', 'Database Failover Verified'], query: '' };\n"
+        "      function render() {\n"
+        "        const list = document.getElementById('list');\n"
+        "        list.textContent = state.records.filter(r => r.toLowerCase().includes(state.query)).join(' | ');\n"
+        "      }\n"
+        "      document.getElementById('filter').addEventListener('input', e => { state.query = e.target.value.toLowerCase(); render(); });\n"
+        "      document.getElementById('addBtn').addEventListener('click', () => { state.records.push('Mitigation Applied'); render(); });\n"
+        "      render();\n"
+        "    })();\n"
+        "  </script>\n"
+        "</body>\n"
+        "</html>"
+    )
+
+
 def test_discovery_llm_customization_and_timeout_fallback(
     redis_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -154,18 +203,22 @@ def test_discovery_llm_customization_and_timeout_fallback(
     repo_root.mkdir()
     mgr = DiscoveryManager(redis_url)
 
+    monkeypatch.delenv("ORCHESTRATOR_EXPLORE_LLM_TIMEOUT", raising=False)
     monkeypatch.setattr("orchestrator.discovery.shutil.which", lambda name: "/usr/local/bin/agy" if name == "agy" else None)
 
-    custom_html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>Custom LLM A</title></head><body><h1>Custom Power Proto</h1><button onclick='alert(1)'>Go</button><script>window.__demo=1;</script></body></html>"
-    call_count = {"n": 0}
+    custom_html = _make_valid_llm_html("Team Incident Timeline — Power Workspace", "Custom Power Proto")
     seen_cmds: list[list[str]] = []
+    seen_timeouts: list[float | None] = []
+    lock = threading.Lock()
 
     def fake_run(cmd, **kwargs):
-        call_count["n"] += 1
-        seen_cmds.append(cmd)
-        if call_count["n"] == 1:
+        with lock:
+            seen_cmds.append(cmd)
+            seen_timeouts.append(kwargs.get("timeout"))
+        prompt_arg = cmd[cmd.index("-p") + 1] if "-p" in cmd else ""
+        if "Option A" in prompt_arg:
             return MagicMock(returncode=0, stdout=json.dumps({"result": custom_html}), stderr="")
-        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 12.0))
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 75.0))
 
     monkeypatch.setattr("orchestrator.discovery.subprocess.run", fake_run)
 
@@ -180,12 +233,15 @@ def test_discovery_llm_customization_and_timeout_fallback(
             use_llm=True,
         )
         explore_id = session["explore_id"]
-        assert call_count["n"] == 2
+        assert len(seen_cmds) == 2
+        assert all(t == 75.0 for t in seen_timeouts)
         for cmd in seen_cmds:
             assert "/usr/local/bin/agy" in cmd
             assert "--mode" in cmd and "auto" in cmd
             assert "--dangerously-skip-permissions" in cmd
             assert "--effort" in cmd and "low" in cmd
+        assert session["options"]["a"]["generation_mode"] == "llm"
+        assert session["options"]["b"]["generation_mode"] == "fallback"
         html_a = Path(session["options"]["a"]["index_path"]).read_text(encoding="utf-8")
         html_b = Path(session["options"]["b"]["index_path"]).read_text(encoding="utf-8")
         assert "Custom Power Proto" in html_a
@@ -194,6 +250,218 @@ def test_discovery_llm_customization_and_timeout_fallback(
     finally:
         if explore_id:
             mgr.kill_explore(explore_id)
+
+
+def test_extract_html_from_llm_envelopes_jsonl_fenced_and_rejections() -> None:
+    from orchestrator.discovery import _extract_html_from_llm
+
+    valid_html = _make_valid_llm_html("Revenue Analytics Console", "Domain-Specific Console")
+    assert len(valid_html) >= 800
+
+    # 1. Standard JSON envelope
+    env_json = json.dumps({"result": valid_html})
+    assert _extract_html_from_llm(env_json) == valid_html
+
+    # 2. Nested assistant content array JSON envelope
+    nested_json = json.dumps({"message": {"content": [{"type": "text", "text": valid_html}]}})
+    assert _extract_html_from_llm(nested_json) == valid_html
+
+    # 3. JSONL streaming events with complete result event at the end
+    jsonl_result = "\n".join(
+        [
+            json.dumps({"type": "system", "subtype": "init"}),
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Drafting..."}]}}),
+            json.dumps({"type": "result", "subtype": "success", "result": valid_html}),
+        ]
+    )
+    assert _extract_html_from_llm(jsonl_result) == valid_html
+
+    # 4. JSONL streaming events split across content_block_delta chunks
+    split_1 = len(valid_html) // 3
+    split_2 = (2 * len(valid_html)) // 3
+    jsonl_deltas = "\n".join(
+        [
+            json.dumps({"type": "message_start", "message": {"id": "m1"}}),
+            json.dumps({"type": "content_block_delta", "delta": {"type": "text_delta", "text": valid_html[:split_1]}}),
+            json.dumps({"type": "content_block_delta", "delta": {"type": "text_delta", "text": valid_html[split_1:split_2]}}),
+            json.dumps({"type": "content_block_delta", "delta": {"type": "text_delta", "text": valid_html[split_2:]}}),
+            json.dumps({"type": "message_stop"}),
+        ]
+    )
+    assert _extract_html_from_llm(jsonl_deltas) == valid_html
+
+    # 5. Markdown fenced HTML with surrounding prose
+    fenced = f"Here is your interactive prototype:\n```html\n{valid_html}\n```\nEnjoy!"
+    assert _extract_html_from_llm(fenced) == valid_html
+
+    # 6. Legitimate domain prototype about error monitoring is NOT rejected as an error page
+    error_monitor_html = _make_valid_llm_html("Error Monitoring Dashboard", "Tracks production exceptions")
+    assert _extract_html_from_llm(error_monitor_html) == error_monitor_html
+
+    # 7. Rejections: empty, short, missing <script>, missing <style>, HTTP error page, traceback
+    assert _extract_html_from_llm("") is None
+    assert _extract_html_from_llm("not html at all") is None
+
+    short_html = "<!DOCTYPE html><html><head><style>body{margin:0}</style></head><body><h1>Hi</h1><script>1</script></body></html>"
+    assert _extract_html_from_llm(short_html) is None
+
+    no_script = valid_html.replace("<script>", "<div data-code>").replace("</script>", "</div>")
+    assert len(no_script) >= 800
+    assert _extract_html_from_llm(no_script) is None
+
+    no_style = valid_html.replace("<style>", "<template>").replace("</style>", "</template>")
+    assert len(no_style) >= 800
+    assert _extract_html_from_llm(no_style) is None
+
+    bad_gateway_html = _make_valid_llm_html("502 Bad Gateway", "Upstream proxy failed")
+    assert _extract_html_from_llm(bad_gateway_html) is None
+
+    traceback_html = _make_valid_llm_html("Incident Console", "Traceback (most recent call last): RuntimeError")
+    assert _extract_html_from_llm(traceback_html) is None
+
+
+def test_discovery_parallel_llm_generation_and_timeout_env(
+    redis_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orchestrator.discovery import _resolve_explore_llm_timeout
+
+    monkeypatch.delenv("ORCHESTRATOR_EXPLORE_LLM_TIMEOUT", raising=False)
+    assert _resolve_explore_llm_timeout() == 75.0
+    monkeypatch.setenv("ORCHESTRATOR_EXPLORE_LLM_TIMEOUT", "95.5")
+    assert _resolve_explore_llm_timeout() == 95.5
+    monkeypatch.setenv("ORCHESTRATOR_EXPLORE_LLM_TIMEOUT", "invalid")
+    assert _resolve_explore_llm_timeout() == 75.0
+
+    _flush_redis(redis_url)
+    repo_root = tmp_path / "parallel_repo"
+    repo_root.mkdir()
+    mgr = DiscoveryManager(redis_url)
+
+    # Barrier(2) only succeeds if Option A and Option B execute concurrently in separate threads
+    barrier = threading.Barrier(2, timeout=3.0)
+    thread_ids: list[int] = []
+    lock = threading.Lock()
+
+    def fake_customize(*, option_label: str, archetype: str, goal: str, project: str, fallback_html: str, **kwargs: Any) -> str:
+        with lock:
+            thread_ids.append(threading.get_ident())
+        barrier.wait()
+        return _make_valid_llm_html(f"{option_label} — Parallel Prototype", f"Generated for {option_label}")
+
+    monkeypatch.setattr("orchestrator.discovery._maybe_customize_html_with_llm", fake_customize)
+
+    explore_id: str | None = None
+    try:
+        session = mgr.create_and_build_prototypes(
+            "subscription usage portal",
+            project="billing-web",
+            repo_root=repo_root,
+            channel_id="333",
+            user_id="444",
+            use_llm=True,
+        )
+        explore_id = session["explore_id"]
+        assert len(set(thread_ids)) == 2
+        assert session["options"]["a"]["generation_mode"] == "llm"
+        assert session["options"]["b"]["generation_mode"] == "llm"
+        html_a = Path(session["options"]["a"]["index_path"]).read_text(encoding="utf-8")
+        html_b = Path(session["options"]["b"]["index_path"]).read_text(encoding="utf-8")
+        assert "Generated for Option A" in html_a
+        assert "Generated for Option B" in html_b
+    finally:
+        if explore_id:
+            mgr.kill_explore(explore_id)
+
+
+def test_discovery_fallback_templates_clean_headings_and_zero_boilerplate() -> None:
+    from orchestrator.discovery import _build_demo_items, _format_display_title, _render_option_a_html, _render_option_b_html
+
+    assert _format_display_title("real-time analytics dashboard for support ops") == "Real-Time Analytics Dashboard for Support Ops"
+    assert _format_display_title("api rate-limit monitor for ios") == "API Rate-Limit Monitor for iOS"
+
+    goals = [
+        ("real-time analytics dashboard for support ops", "Real-Time Analytics Dashboard for Support Ops"),
+        ("interactive billing usage explorer", "Interactive Billing Usage Explorer"),
+        ("mobile specialty coffee ordering flow", "Mobile Specialty Coffee Ordering Flow"),
+        ("custom studio lighting cue scheduler", "Custom Studio Lighting Cue Scheduler"),
+    ]
+    for raw_goal, expected_title in goals:
+        items = _build_demo_items(raw_goal, "demo-app")
+        assert len(items) == 4
+        for item in items:
+            assert not str(item["id"]).startswith("ITEM-")
+            assert "quick-start flow" not in str(item["title"]).lower()
+
+        questions = DiscoveryManager.generate_tradeoff_questions(raw_goal)
+        html_a = _render_option_a_html(explore_id="exp-clean-1234", goal=raw_goal, project="demo-app", questions=questions)
+        html_b = _render_option_b_html(explore_id="exp-clean-1234", goal=raw_goal, project="demo-app", questions=questions)
+        for rendered in (html_a, html_b):
+            assert f"<h1>{expected_title}</h1>" in rendered
+            assert f"<h1>{raw_goal}</h1>" not in rendered
+            assert "ITEM-101" not in rendered
+            assert "ITEM-102" not in rendered
+            assert "ITEM-" not in rendered
+            assert "quick-start flow" not in rendered.lower()
+
+
+@pytest.mark.asyncio
+async def test_discord_bridge_execute_explore_use_llm_env_toggle(
+    redis_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orchestrator.discord_bridge import DiscordGatewayClient, DiscordRestClient
+    from orchestrator.ic1 import RedisEventBus
+    from orchestrator.projects import ProjectConfig, ProjectRegistry
+
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    projects = ProjectRegistry(tmp_path / "projects.json")
+    projects.register(ProjectConfig(name="demo", channel_id="chan_demo", repo_root=str(app_dir)))
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="http://127.0.0.1:8765",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest, projects=projects)
+
+    seen_use_llm: list[bool] = []
+
+    def fake_create(self, goal: str, **kwargs: Any) -> dict[str, Any]:
+        seen_use_llm.append(bool(kwargs.get("use_llm")))
+        return {
+            "explore_id": "exp-test-1234",
+            "goal": goal,
+            "project": kwargs["project"],
+            "status": "active",
+            "tradeoff_questions": ["Q1?", "Q2?", "Q3?"],
+            "options": {
+                "a": {"name": "High-Velocity Power Workspace", "summary": "Opt A", "public_url": "http://127.0.0.1:8765/preview/exp-test-1234-a/"},
+                "b": {"name": "Calm Guided Editorial Experience", "summary": "Opt B", "public_url": "http://127.0.0.1:8765/preview/exp-test-1234-b/"},
+            },
+        }
+
+    monkeypatch.setattr(DiscoveryManager, "create_and_build_prototypes", fake_create)
+    try:
+        monkeypatch.delenv("ORCHESTRATOR_EXPLORE_USE_LLM", raising=False)
+        await gw._execute_explore("chan_demo", "user_1", "billing portal")
+
+        monkeypatch.setenv("ORCHESTRATOR_EXPLORE_USE_LLM", "0")
+        await gw._execute_explore("chan_demo", "user_1", "billing portal")
+
+        monkeypatch.setenv("ORCHESTRATOR_EXPLORE_USE_LLM", "false")
+        await gw._execute_explore("chan_demo", "user_1", "billing portal")
+
+        monkeypatch.setenv("ORCHESTRATOR_EXPLORE_USE_LLM", "FALSE")
+        await gw._execute_explore("chan_demo", "user_1", "billing portal")
+
+        assert seen_use_llm == [True, False, False, False]
+    finally:
+        await rest.close()
+        await bus.close()
 
 
 def test_discovery_prototype_html_escapes_xss_and_avoids_innerhtml() -> None:

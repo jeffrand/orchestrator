@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import html
 import inspect
 import json
@@ -1318,6 +1319,272 @@ class HostCoordinator:
 
         return header + "\nDiagnose the failure above, apply a focused fix, and verify all checks pass."
 
+    @staticmethod
+    def _snapshot_before_heal_screenshots(
+        worktree_path: Path,
+        ux_shots: list[str],
+        *,
+        overwrite: bool = True,
+    ) -> list[str]:
+        """Copy failing pre-heal screenshots to `before_heal_<basename>` before repair overwrites them."""
+        shots_dir = worktree_path / ".artifacts" / "screenshots"
+        if not shots_dir.is_dir():
+            return []
+
+        image_exts = {".png", ".webp", ".jpg", ".jpeg", ".gif"}
+        candidate_names: list[str] = []
+        for raw_shot in ux_shots:
+            name = Path(str(raw_shot)).name
+            if name and not name.startswith("before_heal_") and name not in candidate_names:
+                candidate_names.append(name)
+        for item in sorted(shots_dir.iterdir()):
+            if (
+                item.is_file()
+                and item.suffix.lower() in image_exts
+                and not item.name.startswith("before_heal_")
+                and item.name not in candidate_names
+            ):
+                candidate_names.append(item.name)
+
+        preserved: list[str] = []
+        for fname in candidate_names:
+            src = shots_dir / fname
+            try:
+                if not src.is_file() or src.stat().st_size <= 0:
+                    continue
+                dest_name = f"before_heal_{fname}"
+                dest = shots_dir / dest_name
+                if overwrite or not dest.exists():
+                    shutil.copy2(src, dest)
+                preserved.append(dest_name)
+            except OSError:
+                continue
+        return preserved
+
+    @staticmethod
+    def _extract_failure_details(
+        trigger: str,
+        *,
+        test_proc: subprocess.CompletedProcess[str] | None = None,
+        ux_audit: dict[str, Any] | None = None,
+    ) -> tuple[str, list[str]]:
+        """Extract a concrete failure summary and up to 4 defect lines for self-heal receipts."""
+        if trigger == "ux_audit_failed" and isinstance(ux_audit, dict):
+            score = ux_audit.get("overall_score", 0)
+            defects = [
+                str(d).strip()[:220]
+                for d in (ux_audit.get("defects") or [])
+                if str(d).strip()
+            ][:4]
+            if defects:
+                defect_snip = "; ".join(defects[:2])[:220]
+                summary = f"UX audit failed (score {score}/10): {defect_snip}"
+            else:
+                summary = f"UX audit failed (score {score}/10)."
+            return summary, defects
+
+        if trigger == "pytest_failed" and test_proc is not None:
+            combined = "\n".join(
+                part for part in ((test_proc.stdout or ""), (test_proc.stderr or "")) if part
+            )
+            raw_lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+            priority_markers = (
+                "FAILED ",
+                "ERROR ",
+                "E   ",
+                "FAIL ",
+                "AssertionError",
+                "Error:",
+                "Exception",
+            )
+            defects: list[str] = []
+            for ln in raw_lines:
+                if any(m in ln for m in priority_markers):
+                    clipped = ln[:220]
+                    if clipped not in defects:
+                        defects.append(clipped)
+                    if len(defects) >= 4:
+                        break
+            if not defects:
+                for ln in raw_lines:
+                    if set(ln) <= {"=", "-", "_"}:
+                        continue
+                    clipped = ln[:220]
+                    if clipped not in defects:
+                        defects.append(clipped)
+                    if len(defects) >= 4:
+                        break
+            if defects:
+                summary = f"Tests failed (exit {test_proc.returncode}): {defects[0][:180]}"
+            else:
+                summary = f"Tests failed (exit {test_proc.returncode})."
+            return summary, defects
+
+        return f"Verification failed ({trigger}).", []
+
+    @staticmethod
+    def _snapshot_worktree_state(worktree_path: Path) -> tuple[str, dict[str, tuple[str, bytes | None]]]:
+        """Snapshot HEAD sha and dirty/untracked non-artifact file contents before a repair attempt."""
+        head_proc = HostCoordinator._run_subprocess_timeout(
+            ["git", "rev-parse", "HEAD"],
+            cwd=worktree_path,
+            timeout=30,
+        )
+        head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+        porcelain = HostCoordinator._run_subprocess_timeout(
+            ["git", "status", "--porcelain", "-uall"],
+            cwd=worktree_path,
+            timeout=30,
+        )
+        skip_prefixes = (".artifacts/", ".git/", ".venv/", "node_modules/", "__pycache__/")
+        files: dict[str, tuple[str, bytes | None]] = {}
+        if porcelain.returncode == 0:
+            for raw_line in porcelain.stdout.splitlines():
+                if len(raw_line) < 4:
+                    continue
+                status_code = raw_line[:2]
+                rel_file = raw_line[3:].strip()
+                if " -> " in rel_file:
+                    rel_file = rel_file.split(" -> ", 1)[1].strip()
+                rel_file = rel_file.strip('"')
+                if not rel_file or any(rel_file.startswith(p) for p in skip_prefixes):
+                    continue
+                fpath = worktree_path / rel_file
+                raw_bytes: bytes | None = None
+                if fpath.is_file():
+                    try:
+                        st = fpath.stat()
+                        if st.st_size <= 1024 * 1024:
+                            raw_bytes = fpath.read_bytes()
+                        else:
+                            raw_bytes = f"__large__:{st.st_size}:{st.st_mtime_ns}".encode("utf-8")
+                    except OSError:
+                        raw_bytes = None
+                files[rel_file] = (status_code, raw_bytes)
+        return head_sha, files
+
+    @staticmethod
+    def _count_line_delta(before: bytes | None, after: bytes | None) -> tuple[int, int]:
+        before_lines = (before or b"").decode("utf-8", errors="replace").splitlines()
+        after_lines = (after or b"").decode("utf-8", errors="replace").splitlines()
+        ins = 0
+        dels = 0
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, before_lines, after_lines).get_opcodes():
+            if tag in ("insert", "replace"):
+                ins += j2 - j1
+            if tag in ("delete", "replace"):
+                dels += i2 - i1
+        return ins, dels
+
+    @staticmethod
+    def _format_shortstat(file_count: int, insertions: int, deletions: int) -> str:
+        if file_count <= 0:
+            return ""
+        parts = [f"{file_count} file{'s' if file_count != 1 else ''} changed"]
+        if insertions > 0:
+            parts.append(f"{insertions} insertion{'s' if insertions != 1 else ''}(+)")
+        if deletions > 0:
+            parts.append(f"{deletions} deletion{'s' if deletions != 1 else ''}(-)")
+        return ", ".join(parts)
+
+    @staticmethod
+    def _compute_repair_diff(
+        worktree_path: Path,
+        pre_state: tuple[str, dict[str, tuple[str, bytes | None]]],
+    ) -> tuple[str, list[str]]:
+        """Compute concise `(diff_stat, files_changed)` for changes made during a repair attempt."""
+        pre_head, pre_files = pre_state
+        post_head, post_files = HostCoordinator._snapshot_worktree_state(worktree_path)
+        skip_prefixes = (".artifacts/", ".git/", ".venv/", "node_modules/", "__pycache__/")
+
+        if pre_head and post_head and post_head != pre_head:
+            stat_proc = HostCoordinator._run_subprocess_timeout(
+                ["git", "diff", "--shortstat", pre_head],
+                cwd=worktree_path,
+                timeout=30,
+            )
+            names_proc = HostCoordinator._run_subprocess_timeout(
+                ["git", "diff", "--name-only", pre_head],
+                cwd=worktree_path,
+                timeout=30,
+            )
+            changed_files: list[str] = []
+            if names_proc.returncode == 0:
+                for ln in names_proc.stdout.splitlines():
+                    rel = ln.strip()
+                    if rel and not any(rel.startswith(p) for p in skip_prefixes) and rel not in changed_files:
+                        changed_files.append(rel)
+            extra_untracked_ins = 0
+            extra_untracked_count = 0
+            for rel, (status_code, raw_bytes) in sorted(post_files.items()):
+                if status_code == "??" and rel not in changed_files:
+                    pre_entry = pre_files.get(rel)
+                    if pre_entry is None or pre_entry[1] != raw_bytes:
+                        changed_files.append(rel)
+                        extra_untracked_count += 1
+                        ins, _ = HostCoordinator._count_line_delta(
+                            pre_entry[1] if pre_entry else None, raw_bytes
+                        )
+                        extra_untracked_ins += ins
+            diff_stat = stat_proc.stdout.strip() if stat_proc.returncode == 0 else ""
+            if not diff_stat and extra_untracked_count:
+                diff_stat = HostCoordinator._format_shortstat(extra_untracked_count, extra_untracked_ins, 0)
+            return diff_stat, changed_files[:8]
+
+        changed_files = []
+        total_ins = 0
+        total_dels = 0
+        for rel in sorted(set(pre_files) | set(post_files)):
+            pre_entry = pre_files.get(rel)
+            post_entry = post_files.get(rel)
+            if pre_entry is not None and post_entry is not None:
+                if pre_entry[1] == post_entry[1] and pre_entry[0] == post_entry[0]:
+                    continue
+                changed_files.append(rel)
+                ins, dels = HostCoordinator._count_line_delta(pre_entry[1], post_entry[1])
+                total_ins += ins
+                total_dels += dels
+            elif pre_entry is None and post_entry is not None:
+                changed_files.append(rel)
+                if post_entry[0] == "??":
+                    ins, _ = HostCoordinator._count_line_delta(None, post_entry[1])
+                    total_ins += ins
+                else:
+                    numstat = HostCoordinator._run_subprocess_timeout(
+                        ["git", "diff", "--numstat", "HEAD", "--", rel],
+                        cwd=worktree_path,
+                        timeout=30,
+                    )
+                    if numstat.returncode != 0 or not numstat.stdout.strip():
+                        numstat = HostCoordinator._run_subprocess_timeout(
+                            ["git", "diff", "--numstat", "--", rel],
+                            cwd=worktree_path,
+                            timeout=30,
+                        )
+                    for line in numstat.stdout.splitlines():
+                        cols = line.split("\t")
+                        if len(cols) >= 2:
+                            if cols[0].isdigit():
+                                total_ins += int(cols[0])
+                            if cols[1].isdigit():
+                                total_dels += int(cols[1])
+            elif pre_entry is not None and post_entry is None:
+                changed_files.append(rel)
+                fpath = worktree_path / rel
+                after_bytes: bytes | None = None
+                if fpath.is_file():
+                    try:
+                        if fpath.stat().st_size <= 1024 * 1024:
+                            after_bytes = fpath.read_bytes()
+                    except OSError:
+                        after_bytes = None
+                ins, dels = HostCoordinator._count_line_delta(pre_entry[1], after_bytes)
+                total_ins += ins
+                total_dels += dels
+
+        diff_stat = HostCoordinator._format_shortstat(len(changed_files), total_ins, total_dels)
+        return diff_stat, changed_files[:8]
+
     async def _run_verify_and_self_heal(
         self,
         *,
@@ -1381,6 +1648,32 @@ class HostCoordinator:
             ):
                 break
 
+            if attempt == 1:
+                before_shot_names = await asyncio.to_thread(
+                    self._snapshot_before_heal_screenshots, handle.path, ux_shots, overwrite=True
+                )
+                initial_summary, top_defects = self._extract_failure_details(
+                    trigger, test_proc=test_proc, ux_audit=ux_audit
+                )
+                repair_history.append(
+                    {
+                        "attempt": 1,
+                        "trigger": trigger,
+                        "outcome": "failed",
+                        "summary": initial_summary,
+                        "defects": top_defects,
+                        "before_screenshots": before_shot_names,
+                    }
+                )
+            elif trigger == "ux_audit_failed" and ux_shots:
+                preserved = await asyncio.to_thread(
+                    self._snapshot_before_heal_screenshots, handle.path, ux_shots, overwrite=False
+                )
+                if preserved and repair_history and not repair_history[-1].get("before_screenshots"):
+                    repair_history[-1]["before_screenshots"] = preserved
+
+            pre_git_state = await asyncio.to_thread(self._snapshot_worktree_state, handle.path)
+
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
                 TaskEventEnvelope(
@@ -1426,6 +1719,10 @@ class HostCoordinator:
             if new_sid:
                 conversation_id = new_sid
 
+            repair_diff_stat, repair_files_changed = await asyncio.to_thread(
+                self._compute_repair_diff, handle.path, pre_git_state
+            )
+
             test_proc = await asyncio.to_thread(self.run_repo_tests, repo_root, handle)
             tests_ok = test_proc is None or test_proc.returncode == 0
             if rc == 0 and tests_ok:
@@ -1451,24 +1748,53 @@ class HostCoordinator:
 
             next_trigger = _detect_repair_trigger()
             step_passed = rc == 0 and next_trigger is None
+            after_shot_names = [Path(s).name for s in ux_shots if s]
+            step_defects: list[str] = []
             if step_passed:
-                step_summary = f"Attempt {attempt + 1} resolved {trigger}; verification passed."
+                if (
+                    trigger == "ux_audit_failed"
+                    and isinstance(ux_audit, dict)
+                    and ux_audit.get("overall_score") is not None
+                ):
+                    score = ux_audit.get("overall_score")
+                    step_summary = (
+                        f"Attempt {attempt + 1} resolved {trigger} (score {score}/10); verification passed."
+                    )
+                elif (
+                    isinstance(ux_audit, dict)
+                    and ux_audit.get("passed")
+                    and ux_audit.get("overall_score") is not None
+                ):
+                    score = ux_audit.get("overall_score")
+                    step_summary = (
+                        f"Attempt {attempt + 1} resolved {trigger} (UX score {score}/10); verification passed."
+                    )
+                else:
+                    step_summary = f"Attempt {attempt + 1} resolved {trigger}; verification passed."
             elif rc != 0:
                 step_summary = f"Attempt {attempt + 1} runner exited {rc}."
             elif next_trigger == "pytest_failed" and test_proc is not None:
-                step_summary = f"Attempt {attempt + 1} pytest still failing (exit {test_proc.returncode})."
+                _, step_defects = self._extract_failure_details("pytest_failed", test_proc=test_proc)
+                first_fail = f": {step_defects[0][:160]}" if step_defects else ""
+                step_summary = f"Attempt {attempt + 1} pytest still failing (exit {test_proc.returncode}){first_fail}."
             else:
                 score = ux_audit.get("overall_score", 0) if isinstance(ux_audit, dict) else 0
-                step_summary = f"Attempt {attempt + 1} UX audit still failing (score {score}/10)."
+                _, step_defects = self._extract_failure_details("ux_audit_failed", ux_audit=ux_audit)
+                defect_snip = f": {'; '.join(step_defects[:2])[:160]}" if step_defects else ""
+                step_summary = f"Attempt {attempt + 1} UX audit still failing (score {score}/10){defect_snip}."
 
-            repair_history.append(
-                {
-                    "attempt": attempt + 1,
-                    "trigger": trigger,
-                    "outcome": "passed" if step_passed else "failed",
-                    "summary": step_summary,
-                }
-            )
+            step_entry: dict[str, Any] = {
+                "attempt": attempt + 1,
+                "trigger": trigger,
+                "outcome": "passed" if step_passed else "failed",
+                "summary": step_summary,
+                "diff_stat": repair_diff_stat,
+                "files_changed": repair_files_changed,
+                "after_screenshots": after_shot_names,
+            }
+            if step_defects:
+                step_entry["defects"] = step_defects
+            repair_history.append(step_entry)
             mcp_q = await self.bus.client.hget("discord:task_questions", tid)
             asked_question = bool(mcp_q) or (
                 step_passed and (is_feedback or self._output_asks_question(output_text))
@@ -3717,8 +4043,9 @@ class HostCoordinator:
             )
             artifacts = await self._collect_review_artifacts(handle, tid, track)
             for shot in reversed(ux_shots):
-                if shot not in artifacts:
-                    artifacts.insert(0, shot)
+                if shot in artifacts:
+                    artifacts.remove(shot)
+                artifacts.insert(0, shot)
             artifacts = artifacts[:10]
 
             parts = [f"Runner `{runner_name}` exited `{rc}` on `{handle.branch}`."]
@@ -3732,8 +4059,9 @@ class HostCoordinator:
             if ux_line:
                 parts.append(ux_line)
             if repair_history:
+                repair_count = sum(1 for r in repair_history if int(r.get("attempt") or 0) > 1) or len(repair_history)
                 parts.append(
-                    f"Self-Heal: {len(repair_history)} repair attempt(s) — last outcome `{repair_history[-1]['outcome']}`."
+                    f"Self-Heal: {repair_count} repair attempt(s) — last outcome `{repair_history[-1]['outcome']}`."
                 )
             if diff_stat.stdout.strip():
                 parts.append(f"Diff:\n```text\n{diff_stat.stdout.strip()[:400]}\n```")
@@ -4375,8 +4703,9 @@ class HostCoordinator:
             if ux_line:
                 summary_lines.append(ux_line)
             if repair_history:
+                repair_count = sum(1 for r in repair_history if int(r.get("attempt") or 0) > 1) or len(repair_history)
                 summary_lines.append(
-                    f"Self-Heal: {len(repair_history)} repair attempt(s) — last outcome `{repair_history[-1]['outcome']}`."
+                    f"Self-Heal: {repair_count} repair attempt(s) — last outcome `{repair_history[-1]['outcome']}`."
                 )
 
             pr_info = None
@@ -4404,8 +4733,9 @@ class HostCoordinator:
             )
             artifacts = await self._collect_review_artifacts(handle, tid, track)
             for shot in reversed(ux_shots):
-                if shot not in artifacts:
-                    artifacts.insert(0, shot)
+                if shot in artifacts:
+                    artifacts.remove(shot)
+                artifacts.insert(0, shot)
             artifacts = artifacts[:10]
             if wf_status == "in_review":
                 await self._record_stage_handoff(
