@@ -218,7 +218,7 @@ def test_discovery_llm_customization_and_timeout_fallback(
         prompt_arg = cmd[cmd.index("-p") + 1] if "-p" in cmd else ""
         if "Option A" in prompt_arg:
             return MagicMock(returncode=0, stdout=json.dumps({"result": custom_html}), stderr="")
-        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 75.0))
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 110.0))
 
     monkeypatch.setattr("orchestrator.discovery.subprocess.run", fake_run)
 
@@ -234,7 +234,7 @@ def test_discovery_llm_customization_and_timeout_fallback(
         )
         explore_id = session["explore_id"]
         assert len(seen_cmds) == 2
-        assert all(t == 75.0 for t in seen_timeouts)
+        assert all(t == 110.0 for t in seen_timeouts)
         for cmd in seen_cmds:
             assert "/usr/local/bin/agy" in cmd
             assert "--mode" in cmd and "auto" in cmd
@@ -326,11 +326,11 @@ def test_discovery_parallel_llm_generation_and_timeout_env(
     from orchestrator.discovery import _resolve_explore_llm_timeout
 
     monkeypatch.delenv("ORCHESTRATOR_EXPLORE_LLM_TIMEOUT", raising=False)
-    assert _resolve_explore_llm_timeout() == 75.0
+    assert _resolve_explore_llm_timeout() == 110.0
     monkeypatch.setenv("ORCHESTRATOR_EXPLORE_LLM_TIMEOUT", "95.5")
     assert _resolve_explore_llm_timeout() == 95.5
     monkeypatch.setenv("ORCHESTRATOR_EXPLORE_LLM_TIMEOUT", "invalid")
-    assert _resolve_explore_llm_timeout() == 75.0
+    assert _resolve_explore_llm_timeout() == 110.0
 
     _flush_redis(redis_url)
     repo_root = tmp_path / "parallel_repo"

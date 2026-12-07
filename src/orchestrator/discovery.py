@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,7 +31,7 @@ from orchestrator.preview import PreviewManager
 logger = logging.getLogger(__name__)
 
 EXPLORES_REDIS_KEY = "discord:explores"
-DEFAULT_EXPLORE_LLM_TIMEOUT_SEC = 75.0
+DEFAULT_EXPLORE_LLM_TIMEOUT_SEC = 110.0
 MIN_LLM_HTML_CHARS = 800
 
 _POOLS: dict[str, sync_redis.ConnectionPool] = {}
@@ -1683,6 +1684,7 @@ def _build_explore_llm_prompt(
         "- Zero external CDN links, zero external scripts, zero external stylesheets or web fonts (100% self-contained inline <style> and <script>).\n"
         "- Include <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"> and clean responsive CSS.\n"
         "- Render user-entered text safely with textContent/DOM APIs (no unsafe innerHTML injection).\n"
+        "- Keep the full single-file document concise and well-structured (~140–220 lines) so it renders immediately without bloat.\n"
         "- Output ONLY valid HTML starting with <!DOCTYPE html> and ending with </html> (no surrounding commentary)."
     )
 
@@ -1717,15 +1719,22 @@ def _maybe_customize_html_with_llm(
         effort=effort,
         skip_permissions=True,
     )
+    model = os.environ.get("ORCHESTRATOR_EXPLORE_LLM_MODEL", "gemini-4-neon-low").strip()
+    if model and "--model" not in cmd:
+        cmd = [*cmd, "--model", model]
+    if "--disable-slash-commands" not in cmd:
+        cmd = [*cmd, "--disable-slash-commands"]
     try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=effective_timeout,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory(prefix="orch-explore-llm-") as tmp_dir:
+            proc = subprocess.run(
+                cmd,
+                cwd=tmp_dir,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=effective_timeout,
+                check=False,
+            )
     except subprocess.TimeoutExpired:
         logger.warning(
             "Explore LLM generation timed out for %s after %.1fs; using fallback template.",
