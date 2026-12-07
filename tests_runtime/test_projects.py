@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 
 import httpx
 import pytest
@@ -153,3 +154,83 @@ def test_cli_project_add_and_ensure_previews(tmp_path: Path, monkeypatch: pytest
     assert (plain_repo / ".orchestrator" / "preview.json").is_file()
     plain_cfg = json.loads((plain_repo / ".orchestrator" / "preview.json").read_text(encoding="utf-8"))
     assert plain_cfg["kind"] == "placeholder"
+
+
+def test_setup_project_repo_defers_github_creation_by_default(tmp_path: Path, monkeypatch) -> None:
+    """Adding a project must NOT create a GitHub repo eagerly during setup/planning."""
+    gh_calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def _spy_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and "gh" in str(cmd[0]):
+            gh_calls.append([str(c) for c in cmd])
+            return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/test/demo\n", stderr="")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("orchestrator.discord_bridge.shutil.which", lambda name: "/usr/local/bin/gh" if name == "gh" else None)
+    monkeypatch.setattr("orchestrator.discord_bridge.subprocess.run", _spy_run)
+
+    local_dir = tmp_path / "idea-app"
+    repo_path, note = DiscordGatewayClient._setup_project_repo("idea-app", str(local_dir))
+    assert repo_path == local_dir.resolve()
+    assert (repo_path / ".git").is_dir()
+    assert gh_calls == []
+    assert "deferred" in note.lower()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_lazily_creates_github_remote_on_first_pr(tmp_path: Path, monkeypatch) -> None:
+    """GitHub repo is created lazily only when _ensure_github_remote runs on first code PR."""
+    from orchestrator.coordinator import HostCoordinator
+
+    class _StubBus:
+        def __init__(self) -> None:
+            self.published: list[tuple[str, object]] = []
+
+        def discord_outbound_stream(self, tid: str) -> str:
+            return f"discord:outbound:{tid}"
+
+        async def publish(self, stream: str, env: object) -> None:
+            self.published.append((stream, env))
+
+    repo = tmp_path / "lazy-tri"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+    (repo / "README.md").write_text("# lazy-tri\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "Initial commit"], cwd=str(repo), check=True, capture_output=True)
+
+    bus = _StubBus()
+    cfg = OrchestratorConfig(repo_root=repo, redis_url="redis://localhost:6379/0")
+    coord = HostCoordinator(cfg, bus=bus)  # type: ignore[arg-type]
+
+    monkeypatch.setenv("ORCHESTRATOR_AUTO_CREATE_GITHUB_REPO", "1")
+    monkeypatch.setattr("orchestrator.coordinator.shutil.which", lambda name: "/usr/local/bin/gh" if name == "gh" else None)
+
+    created_cmds: list[list[str]] = []
+    origin_url = {"val": ""}
+
+    def _fake_run(cmd, *, cwd=None, timeout=60):
+        cmd_s = [str(c) for c in cmd]
+        if cmd_s[:3] == ["git", "remote", "get-url"]:
+            if origin_url["val"]:
+                return subprocess.CompletedProcess(cmd_s, 0, stdout=origin_url["val"] + "\n", stderr="")
+            return subprocess.CompletedProcess(cmd_s, 2, stdout="", stderr="No such remote 'origin'")
+        if "gh" in cmd_s[0] and cmd_s[1:3] == ["repo", "create"]:
+            created_cmds.append(cmd_s)
+            origin_url["val"] = "https://github.com/jeffrand/lazy-tri.git"
+            return subprocess.CompletedProcess(cmd_s, 0, stdout=origin_url["val"] + "\n", stderr="")
+        return subprocess.CompletedProcess(cmd_s, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(coord, "_run_subprocess_timeout", _fake_run)
+
+    # First call creates private GitHub repo lazily
+    url1 = await coord._ensure_github_remote(repo, tid="lazy-tri-1a2b", project_name="lazy-tri")
+    assert url1 == "https://github.com/jeffrand/lazy-tri.git"
+    assert len(created_cmds) == 1
+    assert "--private" in created_cmds[0] and "--push" in created_cmds[0]
+
+    # Second call is a no-op because origin already exists
+    url2 = await coord._ensure_github_remote(repo, tid="lazy-tri-1a2b", project_name="lazy-tri")
+    assert url2 == "https://github.com/jeffrand/lazy-tri.git"
+    assert len(created_cmds) == 1

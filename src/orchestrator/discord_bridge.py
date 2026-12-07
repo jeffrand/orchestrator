@@ -167,12 +167,12 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
     },
     {
         "name": "project-add",
-        "description": "Create #proj-<name> and create or connect its GitHub/local repo",
+        "description": "Create #proj-<name> with a local workspace (GitHub repo created only on first code PR)",
         "options": [
             {"name": "name", "description": "Short project name (e.g. webapp)", "type": 3, "required": True},
             {
                 "name": "repo",
-                "description": "Existing GitHub repo (owner/name or URL) or local path; omit to create a private GitHub repo",
+                "description": "Optional existing GitHub repo (owner/name or URL) or local path; omit to stay local during planning",
                 "type": 3,
                 "required": False,
             },
@@ -2078,8 +2078,13 @@ class DiscordGatewayClient:
         return None
 
     @staticmethod
-    def _setup_project_repo(raw_name: str, raw_repo: str) -> tuple[Path, str]:
-        """Connect an existing GitHub/local repo or initialize a new repo + private GitHub remote."""
+    def _setup_project_repo(
+        raw_name: str,
+        raw_repo: str,
+        *,
+        create_github_repo: bool = False,
+    ) -> tuple[Path, str]:
+        """Connect an existing GitHub/local repo or initialize a local workspace (deferring GitHub until first PR)."""
         gh_bin = shutil.which("gh")
         is_remote = bool(
             raw_repo
@@ -2151,6 +2156,12 @@ class DiscordGatewayClient:
         )
         if origin_check.returncode == 0 and origin_check.stdout.strip():
             return repo_path, f"Connected local repo with origin `{origin_check.stdout.strip()}`"
+
+        if not create_github_repo:
+            return (
+                repo_path,
+                "Local workspace ready (GitHub repo deferred until first code PR — planning context stays in LLM/Redis)",
+            )
 
         if gh_bin:
             gh_create = subprocess.run(

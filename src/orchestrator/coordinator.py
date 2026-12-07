@@ -2085,6 +2085,68 @@ class HostCoordinator:
 
         return artifacts[:10]
 
+    async def _ensure_github_remote(
+        self,
+        repo_root: Path,
+        *,
+        tid: str,
+        project_name: str | None = None,
+    ) -> str | None:
+        """Lazily create and attach a private GitHub `origin` remote only when first pushing code for a PR."""
+        gh_bin = shutil.which("gh")
+        if not gh_bin:
+            return None
+        origin_check = await asyncio.to_thread(
+            self._run_subprocess_timeout,
+            ["git", "remote", "get-url", "origin"],
+            cwd=repo_root,
+            timeout=15,
+        )
+        if origin_check.returncode == 0 and origin_check.stdout.strip():
+            return origin_check.stdout.strip()
+
+        auto_flag = os.environ.get("ORCHESTRATOR_AUTO_CREATE_GITHUB_REPO", "").strip().lower()
+        if auto_flag in {"0", "false", "no", "off"}:
+            return None
+        # Guard against accidentally creating real GitHub repos from pytest temp directories
+        if os.environ.get("PYTEST_CURRENT_TEST") and auto_flag not in {"1", "true", "yes", "on"}:
+            return None
+
+        repo_name = (project_name or repo_root.name or "").strip()
+        if not repo_name:
+            return None
+        gh_create = await asyncio.to_thread(
+            self._run_subprocess_timeout,
+            [gh_bin, "repo", "create", repo_name, "--private", "--source=.", "--remote=origin", "--push"],
+            cwd=repo_root,
+            timeout=90,
+        )
+        if gh_create.returncode != 0:
+            return None
+        origin_after = await asyncio.to_thread(
+            self._run_subprocess_timeout,
+            ["git", "remote", "get-url", "origin"],
+            cwd=repo_root,
+            timeout=15,
+        )
+        url = (origin_after.stdout or "").strip() or (gh_create.stdout or "").strip()
+        if url:
+            await self.bus.publish(
+                self.bus.discord_outbound_stream(tid),
+                TaskEventEnvelope(
+                    task_id=tid,
+                    track="coordinator",
+                    source="swarm",
+                    kind="status",
+                    actor=EventActor(type="agent", id="coordinator:github"),
+                    payload=EventPayload(
+                        summary=f"🐙 Created private GitHub repo `{url}` for first code PR.",
+                        workflow_status="in_progress",
+                    ),
+                ),
+            )
+        return url or None
+
     async def _ensure_draft_pr(
         self,
         wt_mgr: WorktreeManager,
@@ -2093,13 +2155,19 @@ class HostCoordinator:
         title: str,
         body: str,
     ) -> dict[str, Any] | None:
-        """Commit WIP, push branch if origin exists, and open or reuse a Draft GitHub PR."""
+        """Commit WIP, lazily provision GitHub origin if needed, push branch, and open or reuse a Draft GitHub PR."""
         gh_bin = shutil.which("gh")
         if not gh_bin:
             return None
         wt_path = wt_mgr.worktree_path(tid, track)
         if not wt_path.is_dir():
             return None
+        proj_name = await self.bus.client.hget("discord:task_projects", tid)
+        await self._ensure_github_remote(
+            wt_mgr.repo_root,
+            tid=tid,
+            project_name=str(proj_name).strip() if proj_name else None,
+        )
         try:
             _, pushed = await asyncio.to_thread(
                 wt_mgr.commit_and_push, tid, track, f"wip({tid}): ready for review"
