@@ -1362,3 +1362,371 @@ if (!inspActive.includes("Archive Task")) {
         assert res.returncode == 0, f"Node archive UI check failed: {res.stderr}"
 
 
+@pytest.mark.asyncio
+async def test_living_plans_api_state_surfacing_and_ui(redis_url: str, tmp_path: Path) -> None:
+    """Verify Living Plans REST APIs, planned/abandoned state surfacing before streams, and Node UI renderers."""
+    import json
+    import re
+    import shutil
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    import httpx
+    import redis as sync_redis
+
+    from orchestrator.planner import PlanManager
+    from orchestrator.projects import ProjectConfig, ProjectRegistry
+    from orchestrator.web_dashboard import (
+        DASHBOARD_HTML,
+        WORKFLOW_STATUSES,
+        archive_task,
+        fetch_dashboard_state,
+        make_handler,
+    )
+
+    assert "planned" in WORKFLOW_STATUSES
+    assert "abandoned" in WORKFLOW_STATUSES
+
+    r = sync_redis.from_url(redis_url, decode_responses=True)
+    r.flushdb()
+
+    reg = ProjectRegistry(tmp_path / "projects.json")
+    repo_main = tmp_path / "roadmap-app"
+    repo_arch = tmp_path / "old-app"
+    repo_main.mkdir()
+    repo_arch.mkdir()
+    reg.register(ProjectConfig(name="roadmap-app", channel_id="2001", repo_root=str(repo_main)))
+    reg.register(ProjectConfig(name="old-app", channel_id="2002", repo_root=str(repo_arch), archived=True))
+
+    pm = PlanManager(redis_url)
+    plan = pm.create_plan(
+        goal="Build a collaborative feedback board with voting and analytics",
+        project="roadmap-app",
+        repo_root=str(repo_main),
+        tasks=[
+            {
+                "key": "stage-1",
+                "title": "Core API & Schema",
+                "prompt": "Build REST API and SQLite schema for feedback posts.",
+                "mode": "single",
+                "rationale": "Foundation required by all features.",
+            },
+            {
+                "key": "stage-2",
+                "title": "Voting Engine",
+                "prompt": "Add upvoting endpoints and live vote counter UI.",
+                "depends_on": ["stage-1"],
+                "mode": "single",
+                "rationale": "Let users rank top feature requests.",
+            },
+            {
+                "key": "stage-3",
+                "title": "Dashboard Polish",
+                "prompt": "Polish feedback board layout and filtering.",
+                "depends_on": ["stage-2"],
+                "mode": "experiment",
+                "rationale": "Compare two UX layouts.",
+            },
+        ],
+    )
+    archived_plan = pm.create_plan(
+        goal="Legacy migration",
+        project="old-app",
+        repo_root=str(repo_arch),
+        tasks=[{"title": "Legacy Step", "prompt": "Migrate old records"}],
+    )
+
+    plan_id = plan["plan_id"]
+    t1_id, t2_id, t3_id = [t["task_id"] for t in plan["tasks"]]
+    old_tid = archived_plan["tasks"][0]["task_id"]
+
+    # 1. Surface planned tasks in fetch_dashboard_state BEFORE any worktree or Redis stream exists
+    state0 = fetch_dashboard_state(redis_url, registry=reg, include_archived=False)
+    assert any(p["plan_id"] == plan_id for p in state0["plans"])
+    assert all(p["plan_id"] != archived_plan["plan_id"] for p in state0["plans"])
+    by_id0 = {t["task_id"]: t for t in state0["tasks"]}
+    assert {t1_id, t2_id, t3_id}.issubset(by_id0.keys())
+    assert old_tid not in by_id0
+    assert by_id0[t2_id]["stage"] == "planned"
+    assert by_id0[t2_id]["plan_id"] == plan_id
+    assert by_id0[t2_id]["plan_goal"] == plan["goal"]
+    assert by_id0[t2_id]["plan_order"] == 2
+    assert by_id0[t2_id]["depends_on"] == [t1_id]
+    assert by_id0[t2_id]["events"] == []
+    assert by_id0[t2_id]["steps"] == []
+    assert by_id0[t2_id]["screenshots"] == []
+    assert "upvoting" in by_id0[t2_id]["prompt"]
+
+    # Stream-backed task gets enriched with plan_id, plan_goal, plan_order, and merged depends_on
+    bus = RedisEventBus(redis_url)
+    try:
+        await bus.publish(
+            bus.discord_outbound_stream(t1_id),
+            TaskEventEnvelope(
+                task_id=t1_id,
+                track="track-main",
+                source="antigravity",
+                kind="status",
+                actor=EventActor(type="agent", id="coordinator:agy"),
+                payload=EventPayload(summary="Working on API", project="roadmap-app", workflow_status="in_progress"),
+            ),
+        )
+    finally:
+        await bus.close()
+    pm.sync_task_stage(t1_id, "in_progress")
+
+    state_stream = fetch_dashboard_state(redis_url, registry=reg)
+    t1_entry = next(t for t in state_stream["tasks"] if t["task_id"] == t1_id)
+    assert t1_entry["stage"] == "in_progress"
+    assert t1_entry["plan_id"] == plan_id
+    assert t1_entry["plan_goal"] == plan["goal"]
+    assert t1_entry["plan_order"] == 1
+
+    # Archive filtering still works on planned tasks
+    archive_task(redis_url, t3_id, archived=True)
+    state_arch_hidden = fetch_dashboard_state(redis_url, registry=reg, include_archived=False)
+    assert t3_id not in {t["task_id"] for t in state_arch_hidden["tasks"]}
+    state_arch_shown = fetch_dashboard_state(redis_url, registry=reg, include_archived=True)
+    assert t3_id in {t["task_id"] for t in state_arch_shown["tasks"]}
+    assert any(p["plan_id"] == archived_plan["plan_id"] for p in state_arch_shown["plans"])
+    archive_task(redis_url, t3_id, archived=False)
+
+    # 2. Test all Plan Management REST APIs via live HTTP server
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(redis_url, registry=reg))
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with httpx.Client(base_url=base, timeout=10.0) as client:
+            # GET /api/plans and GET /api/projects/<name>/plans
+            r_plans = client.get("/api/plans")
+            assert r_plans.status_code == 200
+            assert [p["plan_id"] for p in r_plans.json()["plans"]] == [plan_id]
+
+            r_proj_plans = client.get("/api/projects/roadmap-app/plans")
+            assert r_proj_plans.status_code == 200
+            assert len(r_proj_plans.json()["plans"]) == 1
+
+            # Validation guards
+            assert client.get("/api/plans/not-a-valid-plan").status_code == 400
+            assert client.post(f"/api/plans/{plan_id}/tasks/bad..tid/abandon").status_code == 400
+            assert client.post("/api/plans/plan-missing-abcd/advance").status_code == 404
+
+            # POST /api/plans/<id>/tasks -> add_task
+            r_add = client.post(
+                f"/api/plans/{plan_id}/tasks",
+                json={
+                    "title": "Email Digests",
+                    "prompt": "Send weekly digest emails for top posts.",
+                    "depends_on": [t3_id],
+                    "mode": "single",
+                    "browser_verify": False,
+                    "rationale": "Keep stakeholders engaged.",
+                },
+            )
+            assert r_add.status_code == 200
+            add_data = r_add.json()
+            assert add_data["ok"] is True
+            added_task = next(t for t in add_data["plan"]["tasks"] if t["title"] == "Email Digests")
+            t4_id = added_task["task_id"]
+            assert added_task["depends_on"] == [t3_id]
+            assert added_task["browser_verify"] is False
+
+            # PATCH /api/plans/<id>/tasks/<tid> -> update_task
+            r_patch = client.patch(
+                f"/api/plans/{plan_id}/tasks/{t4_id}",
+                json={
+                    "title": "Weekly Digest Notifications",
+                    "prompt": "Send weekly Slack + email digests.",
+                    "mode": "auto",
+                },
+            )
+            assert r_patch.status_code == 200
+            patched_task = next(t for t in r_patch.json()["plan"]["tasks"] if t["task_id"] == t4_id)
+            assert patched_task["title"] == "Weekly Digest Notifications"
+            assert "Slack + email" in patched_task["prompt"]
+
+            # POST /api/plans/<id>/tasks/<tid>/abandon -> abandons t2 AND rewires t3 depends_on from [t2] -> [t1]!
+            r_ab = client.post(
+                f"/api/plans/{plan_id}/tasks/{t2_id}/abandon",
+                json={"reason": "Voting deprioritized for v1"},
+            )
+            assert r_ab.status_code == 200
+            ab_tasks = {t["task_id"]: t for t in r_ab.json()["plan"]["tasks"]}
+            assert ab_tasks[t2_id]["stage"] == "abandoned"
+            assert ab_tasks[t2_id]["abandoned_reason"] == "Voting deprioritized for v1"
+            assert ab_tasks[t3_id]["depends_on"] == [t1_id], f"Expected rewiring to [{t1_id}], got {ab_tasks[t3_id]['depends_on']}"
+
+            # fetch_dashboard_state surfaces the abandoned task cleanly even with no stream
+            state_after_ab = fetch_dashboard_state(redis_url, registry=reg)
+            t2_dash = next(t for t in state_after_ab["tasks"] if t["task_id"] == t2_id)
+            assert t2_dash["stage"] == "abandoned"
+            assert t2_dash["abandoned_reason"] == "Voting deprioritized for v1"
+
+            # POST /api/plans/<id>/tasks/<tid>/run -> publishes command="plan_run_task" on discord:inbound:{tid}
+            r_run = client.post(f"/api/plans/{plan_id}/tasks/{t3_id}/run")
+            assert r_run.status_code == 200
+            assert r_run.json()["command"] == "plan_run_task"
+            inbound_t3 = r.xrange(f"discord:inbound:{t3_id}", "-", "+")
+            assert len(inbound_t3) == 1
+            env_t3 = json.loads(inbound_t3[0][1]["envelope"])
+            assert env_t3["kind"] == "directive"
+            assert env_t3["payload"]["command"] == "plan_run_task"
+            assert env_t3["payload"]["plan_id"] == plan_id
+            assert env_t3["payload"]["target_task_id"] == t3_id
+            assert env_t3["payload"]["project"] == "roadmap-app"
+
+            # Mark t1 done so t3 is ready, then POST /api/plans/<id>/advance
+            pm.sync_task_stage(t1_id, "done")
+            r_adv = client.post(f"/api/plans/{plan_id}/advance")
+            assert r_adv.status_code == 200
+            adv_data = r_adv.json()
+            assert adv_data["command"] == "plan_advance"
+            assert adv_data["task_id"] == t3_id
+            inbound_adv = r.xrange(f"discord:inbound:{t3_id}", "-", "+")
+            assert any(json.loads(f["envelope"])["payload"].get("command") == "plan_advance" for _, f in inbound_adv)
+
+            # POST /api/plans/<id>/replan (heuristic mode so test is fast & deterministic)
+            r_rep = client.post(
+                f"/api/plans/{plan_id}/replan",
+                json={"feedback": "Drop digest notifications and add CSV export", "use_llm": False},
+            )
+            assert r_rep.status_code == 200
+            rep_data = r_rep.json()
+            assert rep_data["ok"] is True
+            assert rep_data["applied_mutations"]
+            rep_titles = [t["title"].lower() for t in rep_data["plan"]["tasks"]]
+            assert any("csv" in title for title in rep_titles)
+            rep_t4 = next(t for t in rep_data["plan"]["tasks"] if t["task_id"] == t4_id)
+            assert rep_t4["stage"] == "abandoned"
+
+            # Auto-advance toggle
+            r_auto = client.post(f"/api/plans/{plan_id}/auto-advance", json={"auto_advance": False})
+            assert r_auto.status_code == 200
+            assert r_auto.json()["plan"]["auto_advance"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # 3. Static Modern Web Guidance + Living Plans HTML contracts
+    assert 'data-view="plans"' in DASHBOARD_HTML
+    assert 'id="plans-badge"' in DASHBOARD_HTML
+    assert '<dialog id="replan-dialog"' in DASHBOARD_HTML
+    assert '<dialog id="edit-plan-task-dialog"' in DASHBOARD_HTML
+    assert '<dialog id="add-plan-task-dialog"' in DASHBOARD_HTML
+    assert "overscroll-behavior:contain" in DASHBOARD_HTML
+    assert "aria-labelledby" in DASHBOARD_HTML
+    assert "autofocus" in DASHBOARD_HTML
+    assert 'role="status" aria-live="polite"' in DASHBOARD_HTML
+
+    # 4. Node JS verification of renderPlansView(), renderDag(), renderInspector(), formatDagBadge()
+    if shutil.which("node"):
+        script = re.search(r"<script>(.*?)</script>", DASHBOARD_HTML, re.S)
+        assert script is not None
+        fns = script.group(1).split("async function refresh()")[0]
+        probe = (
+            'const window = { location: { pathname: "/", search: "" } };\n'
+            + fns
+            + """
+if (formatDagBadge({ task_id: "p-1", stage: "planned" }) !== "Planned") {
+  throw new Error("Expected formatDagBadge planned -> Planned");
+}
+if (formatDagBadge({ task_id: "a-1", stage: "abandoned" }) !== "Abandoned") {
+  throw new Error("Expected formatDagBadge abandoned -> Abandoned");
+}
+
+const samplePlan = {
+  plan_id: "plan-feedback-1234",
+  goal: "Build feedback board with CSV export",
+  project: "roadmap-app",
+  status: "active",
+  auto_advance: true,
+  updated_at: "2026-12-07T02:00:00Z",
+  tasks: [
+    { task_id: "core-api-1111", title: "Core API", prompt: "Build API", stage: "done", depends_on: [], mode: "single", order: 1, rationale: "Base layer" },
+    { task_id: "voting-2222", title: "Voting", prompt: "Add votes", stage: "abandoned", depends_on: ["core-api-1111"], mode: "single", order: 2, abandoned_reason: "Dropped by user" },
+    { task_id: "csv-export-3333", title: "CSV Export", prompt: "Export feedback rows as CSV", stage: "planned", depends_on: ["core-api-1111"], mode: "experiment", order: 3, rationale: "Requested by PM" },
+  ],
+  revisions: [
+    { version: 1, timestamp_utc: "2026-12-07T01:00:00Z", actor: "planner", reason: "Initial plan", applied_mutations: [{ op: "add_task", title: "Core API" }] },
+    { version: 2, timestamp_utc: "2026-12-07T02:00:00Z", actor: "human+planner", reason: "Drop voting and add CSV export", applied_mutations: [{ op: "abandon_task", task_id: "voting-2222", reason: "Dropped by user" }, { op: "add_task", title: "CSV Export" }] },
+  ],
+};
+
+latestData = {
+  projects: [{ name: "roadmap-app", archived: false }],
+  all_projects: [{ name: "roadmap-app", archived: false }],
+  archived_projects: [],
+  archived_task_count: 0,
+  plans: [samplePlan],
+  tasks: [
+    { task_id: "core-api-1111", title: "Core API", project: "roadmap-app", stage: "done", runner: "agy", plan_id: samplePlan.plan_id, plan_goal: samplePlan.goal, plan_order: 1, depends_on: [], steps: [], events: [], screenshots: [] },
+    { task_id: "voting-2222", title: "Voting", project: "roadmap-app", stage: "abandoned", runner: "agy", plan_id: samplePlan.plan_id, plan_goal: samplePlan.goal, plan_order: 2, depends_on: ["core-api-1111"], abandoned_reason: "Dropped by user", steps: [], events: [], screenshots: [] },
+    { task_id: "csv-export-3333", title: "CSV Export", project: "roadmap-app", stage: "planned", runner: "agy", plan_id: samplePlan.plan_id, plan_goal: samplePlan.goal, plan_order: 3, depends_on: ["core-api-1111"], prompt: "Export feedback rows as CSV", rationale: "Requested by PM", mode: "experiment", steps: [], events: [], screenshots: [] },
+  ],
+};
+
+const plansHtml = renderPlansView();
+for (const expected of [
+  "Build feedback board with CSV export",
+  "1 / 2 done",
+  "ACTIVE",
+  "Auto-Advance: ON",
+  "Run Next Ready",
+  "+ Add Task",
+  "Re-plan with AI",
+  "Abandon Remaining",
+  "Run Now",
+  "Edit",
+  "Abandon",
+  "Inspect ↗",
+  "Plan Revision History (2 revisions)",
+  "+ add_task: CSV Export",
+  "✕ abandon_task: voting-2222",
+  "Dropped by user",
+]) {
+  if (!plansHtml.includes(expected)) {
+    throw new Error("renderPlansView missing expected text: " + expected);
+  }
+}
+
+const dagHtml = renderDag(latestData.tasks);
+if (!dagHtml.includes('stroke-dasharray="5 3"') || !dagHtml.includes('#6366f1')) {
+  throw new Error("renderDag missing dashed indigo stroke for planned node");
+}
+if (!dagHtml.includes('stroke-dasharray="4 4"') || !dagHtml.includes(">Abandoned<")) {
+  throw new Error("renderDag missing muted dashed stroke / Abandoned label for abandoned node");
+}
+if (!dagHtml.includes(">Planned<")) {
+  throw new Error("renderDag missing Planned label");
+}
+
+const plannedInsp = renderInspector(latestData.tasks[2]);
+for (const expected of [
+  "Initiative:",
+  "Build feedback board with CSV export",
+  "View Plan",
+  "Export feedback rows as CSV",
+  "Requested by PM",
+  "Run Now",
+  "Edit Scope",
+  "Abandon Task",
+  "Core API (Done)",
+]) {
+  if (!plannedInsp.includes(expected)) {
+    throw new Error("Planned Task Inspector missing expected content: " + expected);
+  }
+}
+
+const doneInsp = renderInspector(latestData.tasks[0]);
+if (!doneInsp.includes("Initiative:") || !doneInsp.includes("View Plan")) {
+  throw new Error("Active/Done task missing Initiative breadcrumb bar");
+}
+"""
+        )
+        res = subprocess.run(["node", "-e", probe], capture_output=True, text=True)
+        assert res.returncode == 0, f"Node Living Plans UI check failed: {res.stderr}"
+
+
+

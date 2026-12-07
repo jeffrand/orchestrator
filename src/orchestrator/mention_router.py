@@ -28,6 +28,8 @@ SUPPORTED_COMMANDS: frozenset[str] = frozenset(
         "help",
         "explore",
         "heal",
+        "plan",
+        "plan_revise",
     }
 )
 
@@ -248,6 +250,37 @@ _HEAL_HTTP_OR_RUNTIME_RE = re.compile(
     re.IGNORECASE,
 )
 
+_NO_AUTO_ADVANCE_RE = re.compile(
+    r"\b(?:no\s+auto[\s-]?advance|without\s+auto[\s-]?advance|manual(?:ly)?\s+advance|(?:don'?t|do\s+not)\s+auto[\s-]?advance)\b",
+    re.IGNORECASE,
+)
+
+_PLAN_RE = re.compile(
+    r"^(?:please\s+|can\s+you\s+|could\s+you\s+|let'?s\s+)?"
+    r"(?:"
+    r"(?:create|make|build|draft|generate|start)\s+(?:a\s+|an\s+)?(?:living\s+|initiative\s+|multi[\s-]?(?:task|stage)\s+)?plan(?:\s+(?:for|to))?(?:[\s,:;-]+(?P<goal_create>.+))?"
+    r"|living\s+plan(?:\s+(?:for|to))?(?:[\s,:;-]+(?P<goal_living>.+))?"
+    r"|(?:break\s+down|decompose)\s+(?:(?P<goal_bd>.+?)\s+into\s+(?:tasks|stages|steps|subtasks)(?:[\s,:;-]+(?P<goal_bd_tail>.+))?|into\s+(?:tasks|stages|steps|subtasks)(?:[\s,:;-]+(?P<goal_bd_after>.+)))"
+    r"|plan\s+out(?:[\s,:;-]+(?P<goal_out>.+))?"
+    r"|plan(?:[\s,:;-]+(?P<goal_lead>.+))"
+    r")$",
+    re.IGNORECASE,
+)
+
+_PLAN_REVISE_RE = re.compile(
+    r"(?:"
+    r"\b(?:revise|change|update|modify|edit|adjust|reorder)\s+(?:the\s+|this\s+)?(?:living\s+)?plan\b"
+    r"|\bre[\s-]?plan\b"
+    r"|\b(?:drop|remove|skip|cut|cancel|delete|split|reorder|defer)\s+(?:stage|step)\s*(?:\d+|[a-z0-9_-]+)\b"
+    r"|\b(?:drop|remove|skip|cut|abandon)\s+(?:the\s+)?remaining\s+(?:tasks?|stages?|steps?|plan)\b"
+    r"|\babandon\s+(?:stage\s+\S+|task\s+(?!because\b)\S+)"
+    r"|\bskip\s+(?!browser\b).+?\s+and\s+add\s+\S+"
+    r"|\b(?:drop|remove)\s+(?!this\b|it\b|the\s+task\b).+?\s+and\s+add\s+\S+"
+    r"|\badd\s+(?:a\s+|an\s+)?(?:new\s+)?(?:follow[\s-]?up\s+|next\s+|extra\s+)?(?:task|stage)(?:\s+(?:for|to|about|:|-|\S+))?"
+    r")",
+    re.IGNORECASE,
+)
+
 
 @dataclass
 class RoutedIntent:
@@ -301,6 +334,23 @@ def should_browser_verify(text: str) -> bool:
 def should_use_experiment_mode(text: str) -> bool:
     """Return True if the user asks for competing approaches, A/B testing, or experiment mode."""
     return bool(text and _EXPERIMENT_MODE_RE.search(text))
+
+
+def is_plan_revision_intent(text: str) -> bool:
+    """Return True if text expresses a Living Plan revision (drop/skip/add/revise stages)."""
+    return bool(text and _PLAN_REVISE_RE.search(text))
+
+
+def _extract_plan_goal(match: re.Match[str], fallback: str) -> str:
+    for group_name in ("goal_create", "goal_living", "goal_bd", "goal_bd_after", "goal_out", "goal_lead"):
+        val = (match.group(group_name) or "").strip()
+        if val:
+            if group_name == "goal_bd":
+                tail = (match.group("goal_bd_tail") or "").strip()
+                if tail:
+                    val = f"{val} {tail}".strip()
+            return val.rstrip(" ?")
+    return fallback.strip()
 
 
 def _heuristic_route(
@@ -397,6 +447,35 @@ def _heuristic_route(
             rationale="Matched 5xx/runtime error self-healing heuristic",
             method="heuristic",
         )
+
+    # 3b. Thread-level Living Plan revision (checked before kill/steer so
+    # "drop stage 3 and add CSV export" / "abandon task ..." routes to plan_revise,
+    # while preserving approve/kill/abort/preview for non-plan thread mentions).
+    if in_thread and _PLAN_REVISE_RE.search(cleaned):
+        opts = {"feedback": cleaned, "message": cleaned}
+        if effective_task_id:
+            opts["task_id"] = effective_task_id
+        return RoutedIntent(
+            command="plan_revise",
+            options=opts,
+            confidence=0.95,
+            rationale="Matched thread-level Living Plan revision heuristic",
+            method="heuristic",
+        )
+
+    # 3c. Channel-level Living Plan initiative creation.
+    if not in_thread:
+        plan_match = _PLAN_RE.match(cleaned)
+        if plan_match:
+            goal = _extract_plan_goal(plan_match, cleaned)
+            auto_advance = not bool(_NO_AUTO_ADVANCE_RE.search(cleaned))
+            return RoutedIntent(
+                command="plan",
+                options={"goal": goal, "auto_advance": auto_advance},
+                confidence=0.95,
+                rationale="Matched Living Plan initiative heuristic",
+                method="heuristic",
+            )
 
     # 4. Approve (only inside a task thread or when a task_id is present/extracted).
     if (in_thread or effective_task_id) and not _NEGATION_OR_CAVEAT_RE.search(cleaned):
@@ -514,12 +593,14 @@ def _build_llm_prompt(
     return (
         "You are a strict intent classifier for a Discord coding orchestrator bot.\n"
         "Classify the user message into exactly one command from:\n"
-        "task, steer, approve, status, preview, kill, abort, dashboard, projects, help, explore, heal.\n\n"
+        "task, steer, approve, status, preview, kill, abort, dashboard, projects, help, explore, heal, plan, plan_revise.\n\n"
         "Rules:\n"
         "- Do not run tools or modify files. Output ONLY a single JSON object with keys:\n"
         '  {"command": "<cmd>", "options": {...}, "rationale": "<short reason>"}\n'
         "- Command option schemas:\n"
         '  - task: {"prompt": "<text>", "browser_verify": true|false|null, "mode": "auto"|"single"|"experiment"}\n'
+        '  - plan: {"goal": "<text>", "auto_advance": true|false}\n'
+        '  - plan_revise: {"feedback": "<text>", "task_id": "<id or null>"}\n'
         '  - steer: {"message": "<text>", "task_id": "<id or null>"}\n'
         '  - approve: {"task_id": "<id or null>"}\n'
         '  - status: {"task_id": "<id or null>"}\n'
@@ -532,7 +613,7 @@ def _build_llm_prompt(
         "- Set browser_verify=true if the user asks to verify/test in a browser or build a website/web app/UI; "
         "false only if they explicitly skip browser verification; otherwise null.\n"
         '- Set mode="experiment" if the user asks for competing approaches, A/B testing, or an experiment.\n'
-        "- Only choose approve or abort when in_thread is true or task_id is present.\n\n"
+        "- Only choose approve, abort, or plan_revise when in_thread is true or task_id is present.\n\n"
         f"Input:\n{payload}\n"
     )
 
@@ -664,6 +745,26 @@ def _normalize_llm_intent(
         err = options.get("error")
         if not isinstance(err, str) or not err.strip():
             options["error"] = cleaned
+    elif command == "plan":
+        goal = options.get("goal")
+        if not isinstance(goal, str) or not goal.strip():
+            options["goal"] = cleaned
+        raw_aa = options.get("auto_advance")
+        if isinstance(raw_aa, bool):
+            options["auto_advance"] = raw_aa
+        else:
+            options["auto_advance"] = not bool(_NO_AUTO_ADVANCE_RE.search(cleaned))
+    elif command == "plan_revise":
+        if not in_thread and not effective_task_id:
+            return None
+        fb = options.get("feedback") or options.get("message")
+        if not isinstance(fb, str) or not fb.strip():
+            fb = cleaned
+        options["feedback"] = fb
+        options["message"] = fb
+        resolved_tid = options.get("task_id") or effective_task_id
+        if resolved_tid:
+            options["task_id"] = resolved_tid
     elif command in {"dashboard", "projects", "help"}:
         options = {}
 

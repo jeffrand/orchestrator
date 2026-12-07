@@ -20,6 +20,7 @@ from orchestrator.discord_bridge import (
 )
 from orchestrator.ic1 import EventActor, EventPayload, RedisEventBus, TaskEventEnvelope
 from orchestrator.ops_healer import OpsHealer
+from orchestrator.planner import PlanManager
 from orchestrator.preview import PREVIEWS_REDIS_KEY, PreviewManager
 from orchestrator.projects import ProjectConfig, ProjectRegistry
 
@@ -1830,3 +1831,510 @@ async def test_clarify_defaults_and_explore_button_handlers(redis_url: str, tmp_
             mgr.kill_explore(eid)
         await rest.close()
         await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_slash_plan_registration_and_mention_plan_routing(redis_url: str, tmp_path: Path) -> None:
+    plan_cmd = next((c for c in SLASH_COMMANDS if c["name"] == "plan"), None)
+    assert plan_cmd is not None
+    opt_map = {o["name"]: o for o in plan_cmd["options"]}
+    assert opt_map["goal"]["type"] == 3 and opt_map["goal"]["required"] is True
+    assert opt_map["project"]["type"] == 3 and opt_map["project"]["required"] is False
+    assert opt_map["auto_advance"]["type"] == 5 and opt_map["auto_advance"]["required"] is False
+
+    app_dir = tmp_path / "prompt-replace"
+    app_dir.mkdir()
+    projects = ProjectRegistry(tmp_path / "projects.json")
+    projects.register(ProjectConfig(name="prompt-replace", channel_id="chan_pr", repo_root=str(app_dir)))
+
+    thread_counter = 0
+    edits: list[dict[str, object]] = []
+    posted_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal thread_counter
+        if request.url.path.endswith("/callback"):
+            return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.url.path.endswith("/threads"):
+            thread_counter += 1
+            return httpx.Response(
+                200,
+                json={"id": f"thread_plan_{thread_counter}"},
+                headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"},
+            )
+        if "@original" in request.url.path:
+            edits.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"id": "msg_orig"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if request.url.path.endswith("/messages"):
+            posted_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"id": "msg_ok"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest, projects=projects, mention_use_llm=False)
+    gw.bot_user_id = "bot_999"
+
+    try:
+        # 1. /plan slash command creates initiative thread, binds tid -> thread_id, publishes command="plan"
+        env_slash = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_plan_1",
+                "token": "tok_plan_1",
+                "channel_id": "chan_pr",
+                "member": {"user": {"id": "user_1"}},
+                "data": {
+                    "name": "plan",
+                    "options": [
+                        {"name": "goal", "value": "Build prompt directory with voting and canonical prompts"},
+                        {"name": "auto_advance", "value": False},
+                    ],
+                },
+            },
+        )
+        assert env_slash is not None
+        assert env_slash.payload.command == "plan"
+        assert env_slash.payload.options["goal"] == "Build prompt directory with voting and canonical prompts"
+        assert env_slash.payload.options["auto_advance"] is False
+        assert env_slash.payload.project == "prompt-replace"
+        assert gw.task_threads[env_slash.task_id] == "thread_plan_1"
+        assert gw.tracked_threads["thread_plan_1"] == env_slash.task_id
+        assert await bus.client.hget("discord:threads", env_slash.task_id) == "thread_plan_1"
+
+        entries = await bus.read_group(
+            bus.discord_inbound_stream(env_slash.task_id),
+            group="coordinator",
+            consumer="c1",
+            block_ms=200,
+        )
+        assert len(entries) == 1
+        assert entries[0][1].payload.command == "plan"
+
+        # 2. @orchestrator plan ... mention in channel routes to command="plan" with auto_advance=True
+        env_mention = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_plan_m1",
+                "channel_id": "chan_pr",
+                "author": {"id": "user_2", "bot": False},
+                "mentions": [{"id": "bot_999"}],
+                "content": "<@bot_999> plan out a SaaS analytics dashboard with billing and CSV export",
+            },
+        )
+        assert env_mention is not None
+        assert env_mention.payload.command == "plan"
+        assert env_mention.payload.options["auto_advance"] is True
+        assert "SaaS analytics dashboard" in env_mention.payload.options["goal"]
+        assert gw.task_threads[env_mention.task_id] == "thread_plan_2"
+        assert any("Routed @mention -> `/plan`" in str(b.get("content", "")) for b in posted_bodies)
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_initiative_thread_plan_revise_and_active_stage_resolution(redis_url: str, tmp_path: Path) -> None:
+    app_dir = tmp_path / "prompt-replace"
+    app_dir.mkdir()
+    projects = ProjectRegistry(tmp_path / "projects.json")
+    projects.register(ProjectConfig(name="prompt-replace", channel_id="chan_pr", repo_root=str(app_dir)))
+
+    posted_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            posted_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"id": "msg_ok"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest, projects=projects, mention_use_llm=False)
+    gw.bot_user_id = "bot_999"
+
+    pm = PlanManager(redis_url)
+    plan = pm.create_plan(
+        goal="Build prompt directory with voting and admin panel",
+        project="prompt-replace",
+        repo_root=str(app_dir),
+        thread_id="thread_init_99",
+        owner_id="user_1",
+        tasks=[
+            {"task_id": "stage1-a1b2", "title": "Core API", "prompt": "Build core API", "stage": "done"},
+            {"task_id": "stage2-c3d4", "title": "Voting UI", "prompt": "Build voting UI", "stage": "in_progress", "depends_on": ["stage1-a1b2"]},
+            {"task_id": "stage3-e5f6", "title": "Admin Panel", "prompt": "Build admin panel", "stage": "planned", "depends_on": ["stage2-c3d4"]},
+        ],
+    )
+    plan_id = str(plan["plan_id"])
+    # Simulate bridge only initially knowing Stage 1 in memory
+    gw.tracked_threads["thread_init_99"] = "stage1-a1b2"
+    gw.task_threads["stage1-a1b2"] = "thread_init_99"
+
+    try:
+        # 1. @mention plan revision in thread routes to command="plan_revise" with plan_id on active Stage 2 tid
+        env_mention_rev = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_rev_1",
+                "channel_id": "thread_init_99",
+                "author": {"id": "user_1", "bot": False},
+                "mentions": [{"id": "bot_999"}],
+                "content": "<@bot_999> drop stage 3 and add CSV export",
+            },
+        )
+        assert env_mention_rev is not None
+        assert env_mention_rev.task_id == "stage2-c3d4"
+        assert env_mention_rev.payload.command == "plan_revise"
+        assert env_mention_rev.payload.plan_id == plan_id
+        assert env_mention_rev.payload.options["plan_id"] == plan_id
+        assert "drop stage 3 and add CSV export" in env_mention_rev.payload.summary
+
+        # 2. Plain thread reply with plan revision intent routes to command="plan_revise" (not code steer)
+        env_reply_rev = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_rev_2",
+                "channel_id": "thread_init_99",
+                "author": {"id": "user_1", "bot": False},
+                "mentions": [],
+                "content": "revise the plan: add a follow-up task for dark mode",
+            },
+        )
+        assert env_reply_rev is not None
+        assert env_reply_rev.task_id == "stage2-c3d4"
+        assert env_reply_rev.payload.command == "plan_revise"
+        assert env_reply_rev.payload.plan_id == plan_id
+        assert env_reply_rev.payload.options["plan_id"] == plan_id
+
+        # 3. Normal single-task thread reply routes to active Stage 2 (not stale Stage 1) as thread_reply
+        env_steer = await gw.handle_dispatch(
+            "MESSAGE_CREATE",
+            {
+                "id": "msg_steer_2",
+                "channel_id": "thread_init_99",
+                "author": {"id": "user_1", "bot": False},
+                "mentions": [],
+                "content": "make the upvote button larger",
+            },
+        )
+        assert env_steer is not None
+        assert env_steer.task_id == "stage2-c3d4"
+        assert env_steer.payload.raw_action == "thread_reply"
+        assert getattr(env_steer.payload, "command", None) is None
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_living_plan_embed_buttons_and_review_card_advance_label(redis_url: str, tmp_path: Path) -> None:
+    posted_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            posted_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"id": f"msg_plan_{len(posted_bodies) + 1}"},
+            headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"},
+        )
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="https://demo.trycloudflare.com",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest)
+
+    pm = PlanManager(redis_url)
+    plan = pm.create_plan(
+        goal="Build fullstack notes app",
+        project="notes",
+        repo_root=str(tmp_path),
+        thread_id="thread_lp_1",
+        tasks=[
+            {"task_id": "notes-api-1111", "title": "Core API", "prompt": "Build API", "stage": "done"},
+            {"task_id": "notes-ui-2222", "title": "Editor UI", "prompt": "Build UI", "stage": "in_review", "depends_on": ["notes-api-1111"]},
+            {"task_id": "notes-sync-3333", "title": "Offline Sync", "prompt": "Add sync", "stage": "planned", "depends_on": ["notes-ui-2222"]},
+        ],
+    )
+    plan_id = str(plan["plan_id"])
+    gw.task_threads["notes-ui-2222"] = "thread_lp_1"
+    gw.tracked_threads["thread_lp_1"] = "notes-ui-2222"
+
+    try:
+        # 1. Outbound plan_snapshot (active with planned task) -> Indigo Living Plan embed + 3 buttons
+        await bus.publish(
+            bus.discord_outbound_stream("notes-ui-2222"),
+            TaskEventEnvelope(
+                task_id="notes-ui-2222",
+                track="coordinator",
+                source="swarm",
+                kind="status",
+                actor=EventActor(type="agent", id="coordinator"),
+                payload=EventPayload(
+                    summary="Living Plan updated",
+                    plan_id=plan_id,
+                    plan_snapshot=plan,
+                ),
+            ),
+        )
+        assert await gw.pump_outbound_once("notes-ui-2222") == 1
+        plan_post = posted_bodies[-1]
+        embed = plan_post["embeds"][0]  # type: ignore[index]
+        assert embed["title"] == "🗺️ Living Plan (1/3 stages)"
+        assert embed["color"] == 0x6366F1
+        assert len(embed["description"]) <= 4096
+        assert "Core API" in embed["description"]
+        assert "Offline Sync" in embed["description"]
+        btns = plan_post["components"][0]["components"]  # type: ignore[index]
+        assert [(b["label"], b["style"], b["custom_id"]) for b in btns] == [
+            ("Run Next Stage", 3, f"orch_plan_advance:{plan_id}"),
+            ("Revise Plan", 1, f"orch_plan_revise:{plan_id}"),
+            ("Abandon Remaining", 4, f"orch_plan_abandon:{plan_id}"),
+        ]
+
+        # 2. Completed plan_snapshot -> Green embed (0x3FB950) and no buttons
+        completed_plan = dict(plan)
+        completed_plan["status"] = "completed"
+        completed_plan["tasks"] = [dict(t, stage="done") for t in plan["tasks"]]
+        comp_embed, comp_rows = gw._build_plan_embed(completed_plan)
+        assert comp_embed["title"] == "🗺️ Living Plan (3/3 stages)"
+        assert comp_embed["color"] == 0x3FB950
+        assert comp_rows == []
+
+        # 3. Review card (in_review) for task in a Plan with upcoming planned stages -> "Approve & Advance Plan" + Next Queued Stage
+        posted_bodies.clear()
+        await bus.publish(
+            bus.discord_outbound_stream("notes-ui-2222"),
+            TaskEventEnvelope(
+                task_id="notes-ui-2222",
+                track="track-main",
+                source="antigravity",
+                kind="verdict",
+                actor=EventActor(type="agent", id="coordinator:agy"),
+                payload=EventPayload(
+                    summary="Editor UI ready for review",
+                    workflow_status="in_review",
+                    plan_id=plan_id,
+                ),
+            ),
+        )
+        assert await gw.pump_outbound_once("notes-ui-2222") == 1
+        review_post = next(b for b in posted_bodies if b.get("embeds"))
+        review_embed = review_post["embeds"][0]  # type: ignore[index]
+        review_btns = review_post["components"][0]["components"]  # type: ignore[index]
+        assert review_btns[0] == {
+            "type": 2,
+            "style": 3,
+            "label": "Approve & Advance Plan",
+            "custom_id": "orch_approve:notes-ui-2222",
+        }
+        next_field = next((f for f in review_embed["fields"] if f["name"] == "Next Queued Stage"), None)
+        assert next_field is not None
+        assert "Offline Sync" in next_field["value"]
+        assert "Offline Sync" in review_embed["footer"]["text"]
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_plan_button_and_modal_interactions(redis_url: str, tmp_path: Path) -> None:
+    callbacks: list[dict[str, object]] = []
+    edits: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/callback"):
+            callbacks.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(204, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+        if "@original" in request.url.path:
+            edits.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"id": "msg_ok"}, headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"})
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest)
+
+    pm = PlanManager(redis_url)
+    plan = pm.create_plan(
+        goal="Build billing portal",
+        project="billing",
+        repo_root=str(tmp_path),
+        thread_id="thread_bill_1",
+        tasks=[
+            {"task_id": "bill-s1-1111", "title": "Invoice Model", "prompt": "Model", "stage": "done"},
+            {"task_id": "bill-s2-2222", "title": "Stripe Webhook", "prompt": "Webhook", "stage": "planned", "depends_on": ["bill-s1-1111"]},
+        ],
+    )
+    plan_id = str(plan["plan_id"])
+
+    try:
+        # 1. Click "Run Next Stage" -> dispatches command="plan_advance"
+        env_adv = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_adv_1",
+                "token": "tok_adv_1",
+                "type": 3,
+                "channel_id": "thread_bill_1",
+                "member": {"user": {"id": "user_1"}},
+                "data": {"custom_id": f"orch_plan_advance:{plan_id}"},
+            },
+        )
+        assert env_adv is not None
+        assert env_adv.payload.command == "plan_advance"
+        assert env_adv.payload.options["plan_id"] == plan_id
+        assert env_adv.payload.plan_id == plan_id
+
+        # 2. Click "Revise Plan" -> opens Type 9 modal "Revise Living Plan"
+        res_modal = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_rev_btn",
+                "token": "tok_rev_btn",
+                "type": 3,
+                "channel_id": "thread_bill_1",
+                "member": {"user": {"id": "user_1"}},
+                "data": {"custom_id": f"orch_plan_revise:{plan_id}"},
+            },
+        )
+        assert res_modal is None
+        modal_cb = callbacks[-1]
+        assert modal_cb["type"] == 9
+        assert modal_cb["data"]["custom_id"] == f"orch_plan_revise_modal:{plan_id}"  # type: ignore[index]
+        assert modal_cb["data"]["title"] == "Revise Living Plan"  # type: ignore[index]
+
+        # 3. Submit modal "orch_plan_revise_modal:{plan_id}" -> dispatches command="plan_revise"
+        env_rev = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_rev_sub",
+                "token": "tok_rev_sub",
+                "type": 5,
+                "channel_id": "thread_bill_1",
+                "member": {"user": {"id": "user_1"}},
+                "data": {
+                    "custom_id": f"orch_plan_revise_modal:{plan_id}",
+                    "components": [
+                        {"type": 1, "components": [{"custom_id": "input_text", "value": "Drop stage 3, add dark mode toggle"}]}
+                    ],
+                },
+            },
+        )
+        assert env_rev is not None
+        assert env_rev.payload.command == "plan_revise"
+        assert env_rev.payload.options["plan_id"] == plan_id
+        assert "Drop stage 3, add dark mode toggle" in env_rev.payload.summary
+
+        # 4. Click "Abandon Remaining" -> dispatches command="plan_abandon_remaining"
+        env_ab = await gw.handle_dispatch(
+            "INTERACTION_CREATE",
+            {
+                "id": "int_ab_1",
+                "token": "tok_ab_1",
+                "type": 3,
+                "channel_id": "thread_bill_1",
+                "member": {"user": {"id": "user_1"}},
+                "data": {"custom_id": f"orch_plan_abandon:{plan_id}"},
+            },
+        )
+        assert env_ab is not None
+        assert env_ab.payload.command == "plan_abandon_remaining"
+        assert env_ab.payload.options["plan_id"] == plan_id
+
+        entries = await bus.read_group(
+            bus.discord_inbound_stream(env_adv.task_id),
+            group="coordinator",
+            consumer="c1",
+            count=10,
+            block_ms=200,
+        )
+        cmds = [e[1].payload.command for e in entries]
+        assert cmds == ["plan_advance", "plan_revise", "plan_abandon_remaining"]
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_multi_task_thread_sync_picks_up_stage2_in_same_thread(redis_url: str, tmp_path: Path) -> None:
+    posted_paths: list[str] = []
+    posted_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            posted_paths.append(request.url.path)
+            posted_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"id": f"msg_s2_{len(posted_bodies) + 1}"},
+            headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"},
+        )
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest)
+
+    try:
+        # Initially only Stage 1 is in memory
+        gw.task_threads["stage1-1111"] = "thread_shared_42"
+        gw.tracked_threads["thread_shared_42"] = "stage1-1111"
+        await bus.client.hset("discord:threads", "stage1-1111", "thread_shared_42")
+
+        # Coordinator auto-advances Stage 2 and writes stage2-2222 -> SAME thread_shared_42 into Redis
+        await bus.client.hset("discord:threads", "stage2-2222", "thread_shared_42")
+        await bus.client.hset("discord:task_titles", "stage2-2222", "Stage 2 Voting UI")
+        await bus.client.hset("discord:task_projects", "stage2-2222", "prompt-replace")
+
+        await bus.publish(
+            bus.discord_outbound_stream("stage2-2222"),
+            TaskEventEnvelope(
+                task_id="stage2-2222",
+                track="track-main",
+                source="antigravity",
+                kind="status",
+                actor=EventActor(type="agent", id="coordinator:agy"),
+                payload=EventPayload(summary="Stage 2 started in shared Initiative thread"),
+            ),
+        )
+
+        # Without restarting or manually mutating gw.task_threads, pump_outbound_once syncs from Redis and posts into thread_shared_42!
+        assert "stage2-2222" not in gw.task_threads
+        posted = await gw.pump_outbound_once("stage2-2222")
+        assert posted == 1
+        assert gw.task_threads["stage2-2222"] == "thread_shared_42"
+        assert gw.task_titles["stage2-2222"] == "Stage 2 Voting UI"
+        assert posted_paths[-1] == "/api/v10/channels/thread_shared_42/messages"
+        assert "Stage 2 Voting UI" in posted_bodies[-1]["embeds"][0]["title"]  # type: ignore[index]
+    finally:
+        await rest.close()
+        await bus.close()
+

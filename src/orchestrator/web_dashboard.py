@@ -20,12 +20,14 @@ import httpx
 import redis as sync_redis
 
 from orchestrator.discovery import DiscoveryManager
-from orchestrator.ic1 import TASK_ID_RE, open_artifact_nofollow
+from orchestrator.ic1 import TASK_ID_RE, EventActor, EventPayload, TaskEventEnvelope, open_artifact_nofollow
 from orchestrator.ops_healer import OpsHealer
+from orchestrator.planner import PLAN_ID_RE, PlanManager, replan_remaining_tasks
 from orchestrator.preview import PREVIEWS_REDIS_KEY, PreviewManager, rewrite_html_for_preview
 from orchestrator.projects import ProjectRegistry
 
 WORKFLOW_STATUSES = [
+    "planned",
     "pending",
     "in_progress",
     "in_testing",
@@ -35,6 +37,7 @@ WORKFLOW_STATUSES = [
     "done",
     "blocked",
     "killed",
+    "abandoned",
 ]
 
 _WRAPPER_RE = re.compile(
@@ -120,6 +123,74 @@ def _redis_client(redis_url: str) -> sync_redis.Redis:
         pool = sync_redis.ConnectionPool.from_url(redis_url, decode_responses=True, max_connections=32)
         _POOLS[redis_url] = pool
     return sync_redis.Redis(connection_pool=pool)
+
+
+def _publish_inbound_directive(
+    redis_url: str,
+    task_id: str,
+    *,
+    command: str,
+    summary: str,
+    plan_id: str | None = None,
+    target_task_id: str | None = None,
+    project: str | None = None,
+    repo_root: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> str:
+    """Publish a validated IC-1 directive onto discord:inbound:{task_id} via sync Redis."""
+    if not TASK_ID_RE.match(task_id):
+        raise ValueError(f"Invalid task_id: {task_id}")
+    payload_kwargs: dict[str, Any] = {
+        "summary": summary or command,
+        "command": command,
+    }
+    if plan_id:
+        payload_kwargs["plan_id"] = plan_id
+    if target_task_id:
+        payload_kwargs["target_task_id"] = target_task_id
+    if project:
+        payload_kwargs["project"] = project
+    if repo_root:
+        payload_kwargs["repo_root"] = repo_root
+    if extra:
+        payload_kwargs.update(extra)
+
+    envelope = TaskEventEnvelope(
+        task_id=task_id,
+        track="coordinator",
+        source="discord",
+        kind="directive",
+        actor=EventActor(type="human", id="mission-control"),
+        payload=EventPayload(**payload_kwargs),
+    )
+    payload_json = envelope.to_json()
+    stream_key = f"discord:inbound:{task_id}"
+    client = _redis_client(redis_url)
+    msg_id = client.xadd(
+        stream_key,
+        {"envelope": payload_json, "task_id": envelope.task_id, "kind": envelope.kind},
+        maxlen=10_000,
+        approximate=True,
+    )
+    client.sadd("discord:active_tasks", task_id)
+    meta_updates: dict[str, str] = {
+        "last_kind": envelope.kind,
+        "last_summary": envelope.payload.summary[:400],
+        "updated_at": envelope.timestamp_utc,
+    }
+    if project:
+        meta_updates["project"] = str(project)
+    if plan_id:
+        meta_updates["plan_id"] = str(plan_id)
+    client.hset(f"discord:task_meta:{task_id}", mapping=meta_updates)
+    try:
+        client.publish(
+            "orchestrator:events",
+            json.dumps({"task_id": task_id, "kind": envelope.kind, "stream": stream_key}),
+        )
+    except Exception:
+        pass
+    return str(msg_id)
 
 
 def clean_display_text(text: str) -> str:
@@ -373,6 +444,19 @@ def fetch_dashboard_state(
     registered = all_projects if include_archived else [p for p in all_projects if not p["archived"]]
 
     client = _redis_client(redis_url)
+    raw_plans = PlanManager(redis_url).list_plans(project=project_name)
+    if project_name is None and not include_archived:
+        plans = [p for p in raw_plans if p.get("project") not in archived_project_names]
+    else:
+        plans = raw_plans
+
+    plan_task_lookup: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    for plan_obj in raw_plans:
+        for pt in plan_obj.get("tasks") or []:
+            pt_id = str(pt.get("task_id") or "")
+            if pt_id:
+                plan_task_lookup[pt_id] = (plan_obj, pt)
+
     threads = client.hgetall("discord:threads")
     task_projects = client.hgetall("discord:task_projects")
     task_titles = client.hgetall("discord:task_titles")
@@ -387,7 +471,11 @@ def fetch_dashboard_state(
         seen_ids.add(key.split("discord:outbound:", 1)[1])
 
     for tid in sorted(seen_ids, reverse=True):
-        proj = task_projects.get(tid)
+        plan_entry = plan_task_lookup.get(tid)
+        plan_obj = plan_entry[0] if plan_entry else None
+        plan_task = plan_entry[1] if plan_entry else None
+
+        proj = task_projects.get(tid) or (str(plan_obj["project"]) if plan_obj and plan_obj.get("project") else None)
         if project_name and proj and proj != project_name:
             continue
 
@@ -434,6 +522,12 @@ def fetch_dashboard_state(
                     )
                 events.append({"stream": stream_key, "msg_id": msg_id, **dumped})
 
+        if plan_task and isinstance(plan_task.get("depends_on"), list):
+            for dep in plan_task["depends_on"]:
+                dep_s = str(dep).strip()
+                if dep_s and dep_s not in depends_on:
+                    depends_on.append(dep_s)
+
         resolved_project = proj or "unassigned"
         if project_name and resolved_project != project_name:
             continue
@@ -448,8 +542,16 @@ def fetch_dashboard_state(
         events.sort(key=lambda e: e.get("timestamp_utc", ""))
         stage = infer_workflow_status(events)
         meta = client.hgetall(f"discord:task_meta:{tid}") or {}
+        if not events:
+            plan_stage = str((plan_task or {}).get("stage") or meta.get("stage") or "")
+            if plan_stage in WORKFLOW_STATUSES:
+                stage = plan_stage
+        elif plan_task and plan_task.get("stage") == "abandoned" and stage in {"pending", "planned"}:
+            stage = "abandoned"
         if not pr_url and meta.get("pr_url"):
             pr_url = str(meta["pr_url"])
+        if not pr_url and plan_task and plan_task.get("pr_url"):
+            pr_url = str(plan_task["pr_url"])
 
         eval_obj: dict[str, Any] = {}
         if tid in task_evals:
@@ -495,11 +597,11 @@ def fetch_dashboard_state(
         tasks.append(
             {
                 "task_id": tid,
-                "title": task_titles.get(tid) or tid,
+                "title": task_titles.get(tid) or (str(plan_task["title"]) if plan_task and plan_task.get("title") else tid),
                 "project": resolved_project,
                 "archived": is_task_archived,
                 "project_archived": is_project_archived,
-                "thread_id": threads.get(tid),
+                "thread_id": threads.get(tid) or (plan_obj.get("thread_id") if plan_obj else None),
                 "stage": stage,
                 "runner": meta.get("runner") or "agy",
                 "tracks": tracks or ["track-main"],
@@ -523,8 +625,84 @@ def fetch_dashboard_state(
                 "subtasks": subtasks[-8:],
                 "steps": steps,
                 "events": events[-50:],
+                "plan_id": (plan_obj.get("plan_id") if plan_obj else None) or meta.get("plan_id") or None,
+                "plan_goal": str(plan_obj.get("goal") or "") if plan_obj else "",
+                "plan_order": plan_task.get("order") if plan_task else None,
+                "prompt": str((plan_task or {}).get("prompt") or meta.get("original_prompt") or ""),
+                "rationale": str((plan_task or {}).get("rationale") or ""),
+                "abandoned_reason": str((plan_task or {}).get("abandoned_reason") or meta.get("abandoned_reason") or ""),
+                "mode": str((plan_task or {}).get("mode") or meta.get("pending_mode") or meta.get("mode") or "auto"),
+                "browser_verify": plan_task.get("browser_verify") if plan_task else None,
             }
         )
+
+    # Surface planned and abandoned tasks from Living Plans even before any worktree or Redis stream exists.
+    synthesized_ids = set(seen_ids)
+    for plan_obj in raw_plans:
+        p_id = plan_obj.get("plan_id")
+        p_goal = str(plan_obj.get("goal") or "")
+        p_proj = str(plan_obj.get("project") or "")
+        p_thread = plan_obj.get("thread_id")
+        for pt in plan_obj.get("tasks") or []:
+            tid = str(pt.get("task_id") or "")
+            if not tid or tid in synthesized_ids:
+                continue
+            synthesized_ids.add(tid)
+            resolved_project = p_proj or task_projects.get(tid) or "unassigned"
+            if project_name and resolved_project != project_name:
+                continue
+            is_task_archived = tid in archived_tasks
+            is_project_archived = resolved_project in archived_project_names
+            if is_task_archived or (project_name is None and is_project_archived):
+                archived_task_count += 1
+                if not include_archived:
+                    continue
+            meta = client.hgetall(f"discord:task_meta:{tid}") or {}
+            pt_stage = str(pt.get("stage") or meta.get("stage") or "planned")
+            if pt_stage not in WORKFLOW_STATUSES:
+                pt_stage = "planned"
+            tasks.append(
+                {
+                    "task_id": tid,
+                    "title": str(pt.get("title") or task_titles.get(tid) or tid),
+                    "project": resolved_project,
+                    "archived": is_task_archived,
+                    "project_archived": is_project_archived,
+                    "thread_id": threads.get(tid) or p_thread,
+                    "stage": pt_stage,
+                    "runner": meta.get("runner") or "agy",
+                    "tracks": ["track-main"],
+                    "hypothesis": meta.get("hypothesis") or "",
+                    "success_criteria": meta.get("success_criteria") or "",
+                    "cost_usd": meta.get("cost_usd"),
+                    "duration_ms": meta.get("duration_ms"),
+                    "pr_url": pt.get("pr_url") or meta.get("pr_url"),
+                    "eval": {},
+                    "decision_brief": None,
+                    "ux_audit": None,
+                    "repair_history": [],
+                    "applied_learnings": [],
+                    "changelog": None,
+                    "has_preview": False,
+                    "preview_url": None,
+                    "screenshots": [],
+                    "eval_screenshots": [],
+                    "parent_task_id": None,
+                    "depends_on": [str(d).strip() for d in (pt.get("depends_on") or []) if str(d).strip()],
+                    "subtasks": [],
+                    "steps": [],
+                    "events": [],
+                    "plan_id": p_id,
+                    "plan_goal": p_goal,
+                    "plan_order": pt.get("order"),
+                    "prompt": str(pt.get("prompt") or meta.get("original_prompt") or ""),
+                    "rationale": str(pt.get("rationale") or ""),
+                    "abandoned_reason": str(pt.get("abandoned_reason") or meta.get("abandoned_reason") or ""),
+                    "mode": str(pt.get("mode") or meta.get("pending_mode") or "auto"),
+                    "browser_verify": pt.get("browser_verify"),
+                }
+            )
+
     return {
         "project": project_name,
         "projects": registered,
@@ -532,6 +710,7 @@ def fetch_dashboard_state(
         "archived_projects": archived_projects,
         "archived_task_count": archived_task_count,
         "include_archived": include_archived,
+        "plans": plans,
         "tasks": tasks,
     }
 
@@ -574,6 +753,8 @@ def fetch_task_transcript(redis_url: str, task_id: str, registry: ProjectRegistr
         events.append(env)
 
     stage = infer_workflow_status(events)
+    if not events and meta.get("stage") in WORKFLOW_STATUSES:
+        stage = str(meta["stage"])
     (
         ux_audit,
         repair_history,
@@ -627,7 +808,7 @@ DASHBOARD_HTML = """<!doctype html>
   :root {
     --bg:#070b12; --surface:#0e1420; --card:#141c2b; --card-hover:#1a2438;
     --border:#223047; --text:#f0f4fa; --muted:#8698b3; --accent:#58a6ff;
-    --green:#3fb950; --red:#f85149; --yellow:#d29922; --purple:#a371f7; --cyan:#39c5cf; --orange:#f0883e;
+    --green:#3fb950; --red:#f85149; --yellow:#d29922; --purple:#a371f7; --cyan:#39c5cf; --orange:#f0883e; --indigo:#6366f1;
   }
   * { box-sizing:border-box; }
   html { overflow-x:hidden; max-width:100%; }
@@ -650,14 +831,21 @@ DASHBOARD_HTML = """<!doctype html>
   .pill.btn-warn:hover { border-color:var(--yellow); color:var(--yellow); }
   .pill.btn-restore { border-color:#3fb95066; color:var(--green); background:#3fb95018; }
   .pill.btn-restore:hover { border-color:var(--green); color:#7ee787; }
-  :where(a:any-link, button, input):focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .pill.btn-primary { border-color:#3fb95088; color:#7ee787; background:#3fb95022; }
+  .pill.btn-primary:hover { border-color:var(--green); color:#aff5b4; }
+  .pill.btn-indigo { border-color:#6366f188; color:#a5b4fc; background:#6366f122; }
+  .pill.btn-indigo:hover { border-color:var(--indigo); color:#c7d2fe; }
+  .pill.btn-danger:hover { border-color:var(--red); color:var(--red); }
+  .pill:disabled { opacity:.45; cursor:not-allowed; }
+  :where(a:any-link, button, input, textarea, select):focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
   .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; max-width:100%; min-width:0; }
-  .search { background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:7px; padding:5px 10px; font-size:12px; width:175px; }
+  .search { background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:7px; padding:5px 10px; font-size:12px; width:155px; }
   .search:focus { border-color:var(--accent); }
   .tabs { display:flex; background:var(--surface); border:1px solid var(--border); border-radius:7px; padding:2px; gap:2px; flex-wrap:wrap; max-width:100%; }
-  .tab { background:transparent; color:var(--muted); border:none; padding:5px 11px; border-radius:5px; font-size:12px; font-weight:500; cursor:pointer; display:inline-flex; align-items:center; gap:5px; }
+  .tab { background:transparent; color:var(--muted); border:none; padding:5px 10px; border-radius:5px; font-size:12px; font-weight:500; cursor:pointer; display:inline-flex; align-items:center; gap:5px; white-space:nowrap; }
   .tab.active { background:var(--card); color:var(--text); }
   .badge-count { background:#d2992233; color:var(--yellow); border:1px solid #d2992266; border-radius:999px; padding:0 6px; font-size:10px; font-weight:700; line-height:1.5; }
+  .badge-count.indigo { background:#6366f133; color:#a5b4fc; border-color:#6366f166; }
   #root { width:100%; max-width:100%; overflow-x:hidden; }
   .mc-layout { display:grid; grid-template-columns:320px minmax(0,1fr); height:calc(100vh - 88px); min-height:480px; }
   @media (max-width:900px) { .mc-layout { grid-template-columns:1fr; height:auto; } }
@@ -666,13 +854,18 @@ DASHBOARD_HTML = """<!doctype html>
   .task-row { padding:10px 11px; border-radius:8px; border:1px solid transparent; cursor:pointer; margin-bottom:6px; background:var(--card); transition:all .12s; }
   .task-row:hover { background:var(--card-hover); border-color:#344869; }
   .task-row.selected { border-color:var(--accent); background:#17243a; }
+  .task-row.is-planned { border:1px dashed #6366f155; background:#11172a; }
+  .task-row.is-planned:hover { border-color:#6366f1aa; background:#161e36; }
+  .task-row.is-abandoned { opacity:.68; border-style:dashed; border-color:#303a4b; }
   .task-row.is-archived { opacity:.76; border-style:dashed; border-color:#2b3b55; }
   .row-top { display:flex; align-items:center; justify-content:space-between; gap:7px; font-size:13px; font-weight:600; }
   .row-title { display:flex; align-items:center; gap:7px; min-width:0; flex:1; }
   .row-title-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .row-actions { display:flex; align-items:center; gap:4px; flex-shrink:0; }
   .row-action-btn { background:transparent; border:1px solid transparent; color:var(--muted); border-radius:5px; min-width:24px; min-height:24px; padding:2px 6px; font-size:11px; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; opacity:.72; transition:all .12s; }
   .task-row:hover .row-action-btn, .task-row:focus-within .row-action-btn, .row-action-btn:focus-visible { opacity:1; border-color:var(--border); background:var(--surface); }
   .row-action-btn:hover { color:var(--yellow); border-color:var(--yellow); }
+  .row-action-btn.run:hover { color:var(--green); border-color:var(--green); }
   .row-action-btn.restore:hover { color:var(--green); border-color:var(--green); }
   .archived-banner { background:#d2992218; border-bottom:1px solid #d2992255; padding:8px 20px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; font-size:12.5px; color:#f2cc60; }
   dialog:modal { overscroll-behavior:contain; background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:12px; padding:18px 20px; width:min(540px, calc(100vw - 32px)); max-height:82vh; overflow-y:auto; box-shadow:0 24px 60px rgba(0,0,0,0.6); }
@@ -741,6 +934,29 @@ DASHBOARD_HTML = """<!doctype html>
   .ops-card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px 14px; margin-bottom:10px; font-size:12.5px; }
   .timeline { display:flex; flex-direction:column; gap:10px; max-width:960px; margin:20px auto; padding:0 20px; }
   .timeline-item { background:var(--surface); border:1px solid var(--border); border-left:3px solid var(--accent); border-radius:8px; padding:12px 14px; font-size:12px; }
+  .plans-wrap { max-width:1180px; margin:0 auto; padding:20px; display:flex; flex-direction:column; gap:18px; }
+  .plan-card { background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:16px 18px; }
+  .plan-card.highlight { border-color:var(--indigo); box-shadow:0 0 0 1px #6366f155; }
+  .plan-hdr { display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px; margin-bottom:8px; }
+  .plan-progress { height:6px; background:#1b2436; border-radius:999px; overflow:hidden; margin:8px 0 4px; }
+  .plan-progress-fill { height:100%; background:linear-gradient(90deg, var(--indigo), var(--green)); border-radius:999px; transition:width .25s ease; }
+  .plan-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:12px 0 14px; padding-bottom:12px; border-bottom:1px solid var(--border); }
+  .stages-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:12px; }
+  .stage-card { background:var(--card); border:1px solid var(--border); border-radius:9px; padding:12px 14px; display:flex; flex-direction:column; gap:7px; }
+  .stage-card.is-planned { border:1px dashed #6366f166; background:#11172a; }
+  .stage-card.is-abandoned { border:1px dashed #3d4859; opacity:.72; }
+  .stage-card.is-done { border-color:#3fb95055; }
+  .stage-card.is-active { border-color:#d2992288; }
+  .stage-hdr { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+  .stage-actions { display:flex; gap:6px; flex-wrap:wrap; margin-top:auto; padding-top:8px; border-top:1px solid #1f2b40; }
+  .plan-crumb { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; background:#6366f114; border:1px solid #6366f144; border-radius:8px; padding:7px 11px; margin-bottom:12px; font-size:12px; color:#c7d2fe; }
+  .planned-prompt-box { background:#0b101b; border:1px dashed #6366f155; border-radius:8px; padding:12px 14px; font-size:12.5px; line-height:1.55; margin-bottom:12px; }
+  .rev-item { padding:8px 10px; background:#0b101b; border:1px solid var(--border); border-radius:6px; margin-top:6px; font-size:11.5px; }
+  .rev-mut { font-family:ui-monospace,monospace; font-size:11px; color:#b8c7de; margin-top:3px; }
+  .dlg-field { display:flex; flex-direction:column; gap:5px; margin-bottom:11px; font-size:12px; color:var(--muted); }
+  .dlg-input, .dlg-textarea, .dlg-select { background:#0b101b; color:var(--text); border:1px solid var(--border); border-radius:7px; padding:8px 10px; font-size:12.5px; font-family:inherit; width:100%; }
+  .dlg-textarea { resize:vertical; min-height:84px; line-height:1.45; }
+  .dlg-input:focus, .dlg-textarea:focus, .dlg-select:focus { border-color:var(--accent); outline:none; }
   @keyframes flow { to { stroke-dashoffset:-18; } }
   .edge-active { stroke-dasharray:6 3; animation:flow .8s linear infinite; }
 </style>
@@ -759,6 +975,7 @@ DASHBOARD_HTML = """<!doctype html>
       <button type="button" id="toggle-archived-btn" class="pill" aria-pressed="false" onclick="toggleShowArchived()">Show Archived <span id="archived-badge" class="badge-count" style="display:none"></span></button>
       <div class="tabs">
         <button class="tab active" data-view="mission" onclick="setView('mission', this)">Mission Control</button>
+        <button class="tab" data-view="plans" onclick="setView('plans', this)">Living Plans <span id="plans-badge" class="badge-count indigo" style="display:none"></span></button>
         <button class="tab" data-view="dag" onclick="setView('dag', this)">Dependency DAG</button>
         <button class="tab" data-view="ops" onclick="setView('ops', this)">Explores / Ops <span id="ops-badge" class="badge-count" style="display:none"></span></button>
         <button class="tab" data-view="timeline" onclick="setView('timeline', this)">Timeline</button>
@@ -787,6 +1004,91 @@ DASHBOARD_HTML = """<!doctype html>
     <button class="pill btn-warn" value="confirm" id="archive-confirm-submit">Archive</button>
   </form>
 </dialog>
+<dialog id="replan-dialog" aria-labelledby="replan-dialog-title" closedby="any">
+  <div class="dlg-hdr">
+    <h1 id="replan-dialog-title">Re-plan Remaining Stages with AI</h1>
+    <form method="dialog" style="margin:0"><button class="pill" value="cancel" aria-label="Close dialog">Close</button></form>
+  </div>
+  <p id="replan-dialog-goal" style="margin:0 0 10px;font-size:12px;color:var(--muted)"></p>
+  <form id="replan-form" onsubmit="submitReplanDialog(event)">
+    <label class="dlg-field">
+      <span>Direction / Scope Feedback</span>
+      <textarea id="replan-feedback-input" class="dlg-textarea" rows="4" placeholder='e.g. "Drop voting and add CSV export"' required></textarea>
+    </label>
+    <div class="dlg-actions">
+      <button type="button" class="pill" value="cancel" autofocus onclick="document.getElementById('replan-dialog').close()">Cancel</button>
+      <button type="submit" class="pill btn-indigo" id="replan-submit-btn">Re-plan with AI</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="edit-plan-task-dialog" aria-labelledby="edit-plan-task-title" closedby="any">
+  <div class="dlg-hdr">
+    <h1 id="edit-plan-task-title">Edit Planned Stage</h1>
+    <form method="dialog" style="margin:0"><button class="pill" value="cancel" aria-label="Close dialog">Close</button></form>
+  </div>
+  <form id="edit-plan-task-form" onsubmit="submitEditPlanTaskDialog(event)">
+    <label class="dlg-field">
+      <span>Stage Title</span>
+      <input id="edit-task-title-input" class="dlg-input" type="text" required />
+    </label>
+    <label class="dlg-field">
+      <span>Prompt / Scope</span>
+      <textarea id="edit-task-prompt-input" class="dlg-textarea" rows="5" required></textarea>
+    </label>
+    <label class="dlg-field">
+      <span>Execution Mode</span>
+      <select id="edit-task-mode-input" class="dlg-select">
+        <option value="auto">auto</option>
+        <option value="single">single</option>
+        <option value="experiment">experiment</option>
+      </select>
+    </label>
+    <label class="dlg-field">
+      <span>Rationale (optional)</span>
+      <input id="edit-task-rationale-input" class="dlg-input" type="text" />
+    </label>
+    <div class="dlg-actions">
+      <button type="button" class="pill" value="cancel" autofocus onclick="document.getElementById('edit-plan-task-dialog').close()">Cancel</button>
+      <button type="submit" class="pill active" id="edit-task-submit-btn">Save Changes</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="add-plan-task-dialog" aria-labelledby="add-plan-task-title" closedby="any">
+  <div class="dlg-hdr">
+    <h1 id="add-plan-task-title">Add Planned Stage</h1>
+    <form method="dialog" style="margin:0"><button class="pill" value="cancel" aria-label="Close dialog">Close</button></form>
+  </div>
+  <form id="add-plan-task-form" onsubmit="submitAddPlanTaskDialog(event)">
+    <label class="dlg-field">
+      <span>Stage Title</span>
+      <input id="add-task-title-input" class="dlg-input" type="text" placeholder="e.g. CSV Export &amp; Analytics" required />
+    </label>
+    <label class="dlg-field">
+      <span>Prompt / Scope</span>
+      <textarea id="add-task-prompt-input" class="dlg-textarea" rows="4" placeholder="Describe what this stage should build and verify..." required></textarea>
+    </label>
+    <label class="dlg-field">
+      <span>Depends On (optional task IDs, comma-separated)</span>
+      <input id="add-task-deps-input" class="dlg-input" type="text" placeholder="Leave blank or enter upstream task IDs" />
+    </label>
+    <label class="dlg-field">
+      <span>Execution Mode</span>
+      <select id="add-task-mode-input" class="dlg-select">
+        <option value="auto">auto</option>
+        <option value="single">single</option>
+        <option value="experiment">experiment</option>
+      </select>
+    </label>
+    <label class="dlg-field">
+      <span>Rationale (optional)</span>
+      <input id="add-task-rationale-input" class="dlg-input" type="text" placeholder="Why this stage matters" />
+    </label>
+    <div class="dlg-actions">
+      <button type="button" class="pill" value="cancel" autofocus onclick="document.getElementById('add-plan-task-dialog').close()">Cancel</button>
+      <button type="submit" class="pill btn-primary" id="add-task-submit-btn">Add Stage</button>
+    </div>
+  </form>
+</dialog>
 <div id="toast-bar" class="toast-bar" role="status" aria-live="polite" aria-atomic="true"></div>
 <script>
 const match = window.location.pathname.match(/^\\/projects\\/([^\\/]+)/);
@@ -799,16 +1101,21 @@ try {
   showArchived = new URLSearchParams(window.location.search).get('archived') === '1'
     || window.sessionStorage.getItem('orch_show_archived') === '1';
 } catch (_) {}
-let latestData = { projects: [], all_projects: [], archived_projects: [], archived_task_count: 0, tasks: [] };
+let latestData = { projects: [], all_projects: [], archived_projects: [], archived_task_count: 0, plans: [], tasks: [] };
 let latestExplores = [];
 let latestIncidents = [];
 let pendingConfirmAction = null;
+let focusedPlanId = null;
+let activeReplanPlanId = null;
+let activeEditPlanRef = null;
+let activeAddPlanId = null;
 let toastTimer = null;
 
 const STATUS_COLORS = {
+  planned:'#6366f1',
   pending:'#8698b3', in_progress:'#d29922', in_testing:'#58a6ff',
   re_integrating:'#a371f7', in_review:'#39c5cf', waiting_for_input:'#f0883e',
-  done:'#3fb950', blocked:'#f85149', killed:'#6e7681'
+  done:'#3fb950', blocked:'#f85149', killed:'#6e7681', abandoned:'#6e7681'
 };
 
 const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
@@ -850,6 +1157,8 @@ function renderTimestamp(iso) {
 
 function formatDagBadge(t) {
   const stage = String(t.stage || 'pending');
+  if (stage === 'planned') return 'Planned';
+  if (stage === 'abandoned') return 'Abandoned';
   const brief = t.decision_brief || t.eval || {};
   const dec = String(brief.decision || '').trim();
   const tracks = Array.isArray(t.tracks) ? t.tracks : [];
@@ -869,6 +1178,48 @@ function formatDagBadge(t) {
   }
   const label = stage.replace(/_/g, ' ');
   return dec ? `${label} • ${dec}` : label;
+}
+
+function stageBadgeMeta(rawStage) {
+  const st = String(rawStage || 'pending').toLowerCase();
+  if (st === 'planned') return { label: 'Planned', cls: 'tag-indigo' };
+  if (st === 'in_progress') return { label: 'In Progress', cls: 'tag-warn' };
+  if (st === 'in_testing') return { label: 'In Testing', cls: '' };
+  if (st === 're_integrating') return { label: 'Re-integrating', cls: 'tag-proj' };
+  if (st === 'in_review') return { label: 'In Review', cls: 'tag-cyan' };
+  if (st === 'waiting_for_input') return { label: 'Waiting', cls: 'tag-orange' };
+  if (st === 'done') return { label: 'Done', cls: 'tag-ship' };
+  if (st === 'blocked') return { label: 'Blocked', cls: 'tag-kill' };
+  if (st === 'killed') return { label: 'Killed', cls: 'tag-kill' };
+  if (st === 'abandoned') return { label: 'Abandoned', cls: 'tag-muted' };
+  return { label: st.replace(/_/g, ' '), cls: 'tag-muted' };
+}
+
+function topoSortPlanTasks(planTasks) {
+  const list = Array.isArray(planTasks) ? [...planTasks] : [];
+  const byId = Object.fromEntries(list.map(t => [t.task_id, t]));
+  const depth = {};
+  function getDepth(tid, seen) {
+    if (depth[tid] !== undefined) return depth[tid];
+    if (seen.has(tid)) return 0;
+    seen.add(tid);
+    const t = byId[tid];
+    if (!t) return 0;
+    const deps = Array.isArray(t.depends_on) ? t.depends_on.filter(d => byId[d]) : [];
+    const d = deps.length ? Math.max(...deps.map(r => getDepth(r, new Set(seen)) + 1)) : 0;
+    depth[tid] = d;
+    return d;
+  }
+  list.forEach(t => getDepth(t.task_id, new Set()));
+  return list.sort((a, b) => {
+    const da = depth[a.task_id] || 0;
+    const db = depth[b.task_id] || 0;
+    if (da !== db) return da - db;
+    const oa = Number(a.order || 999);
+    const ob = Number(b.order || 999);
+    if (oa !== ob) return oa - ob;
+    return String(a.task_id || '').localeCompare(String(b.task_id || ''));
+  });
 }
 
 function incidentStatusMeta(rawStatus) {
@@ -958,6 +1309,20 @@ function updateOpsBadge() {
   const scopedIncidents = activeProject ? latestIncidents.filter(i => i.project === activeProject) : latestIncidents;
   const activeCount = scopedExplores.filter(e => ['active', 'open'].includes(String(e.status || 'active').toLowerCase())).length
     + scopedIncidents.filter(i => ['open', 'healing'].includes(String(i.status || 'open').toLowerCase())).length;
+  if (activeCount > 0) {
+    badge.textContent = String(activeCount);
+    badge.style.display = 'inline-block';
+  } else {
+    badge.style.display = 'none';
+  }
+}
+
+function updatePlansBadge() {
+  const badge = document.getElementById('plans-badge');
+  if (!badge) return;
+  const allPlans = latestData.plans || [];
+  const scopedPlans = activeProject ? allPlans.filter(p => p.project === activeProject) : allPlans;
+  const activeCount = scopedPlans.filter(p => String(p.status || 'active').toLowerCase() === 'active').length;
   if (activeCount > 0) {
     badge.textContent = String(activeCount);
     badge.style.display = 'inline-block';
@@ -1069,6 +1434,260 @@ function handleProjectArchiveClick(btn) {
   }
 }
 
+function handleSelectTaskClick(el) {
+  const tid = el.getAttribute('data-task-id') || '';
+  if (tid) selectTask(tid);
+}
+
+function findPlanTask(planId, taskId) {
+  const plan = (latestData.plans || []).find(p => p.plan_id === planId);
+  if (!plan) return { plan: null, task: null };
+  const task = (plan.tasks || []).find(t => t.task_id === taskId) || null;
+  return { plan, task };
+}
+
+function viewPlanFromTask(btn) {
+  const planId = btn.getAttribute('data-plan-id') || '';
+  focusedPlanId = planId || null;
+  setView('plans');
+}
+
+function inspectTaskFromPlan(btn) {
+  const tid = btn.getAttribute('data-task-id') || '';
+  if (!tid) return;
+  selectedId = tid;
+  const t = (latestData.tasks || []).find(x => x.task_id === tid);
+  inspectorTab = defaultInspectorTab(t);
+  setView('mission');
+}
+
+async function runPlannedTask(ev, btn) {
+  if (ev) ev.stopPropagation();
+  const planId = btn.getAttribute('data-plan-id') || '';
+  const tid = btn.getAttribute('data-task-id') || '';
+  const label = btn.getAttribute('data-task-title') || tid;
+  if (!planId || !tid) return;
+  const resp = await fetch(`/api/plans/${encodeURIComponent(planId)}/tasks/${encodeURIComponent(tid)}/run`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  if (!resp.ok) {
+    showToast(`Failed to launch "${label}".`);
+    return;
+  }
+  await refresh();
+  showToast(`Queued planned stage "${label}" to run now.`);
+}
+
+async function advancePlan(btn) {
+  const planId = btn.getAttribute('data-plan-id') || '';
+  if (!planId) return;
+  const resp = await fetch(`/api/plans/${encodeURIComponent(planId)}/advance`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  if (!resp.ok) {
+    showToast('Failed to advance plan.');
+    return;
+  }
+  await refresh();
+  showToast('Dispatched next ready stage.');
+}
+
+async function abandonPlannedTask(ev, btn) {
+  if (ev) ev.stopPropagation();
+  const planId = btn.getAttribute('data-plan-id') || '';
+  const tid = btn.getAttribute('data-task-id') || '';
+  const label = btn.getAttribute('data-task-title') || tid;
+  if (!planId || !tid) return;
+  const resp = await fetch(`/api/plans/${encodeURIComponent(planId)}/tasks/${encodeURIComponent(tid)}/abandon`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason: 'Abandoned from Mission Control' }),
+  });
+  if (!resp.ok) {
+    showToast(`Failed to abandon "${label}".`);
+    return;
+  }
+  await refresh();
+  showToast(`Abandoned stage "${label}" and rewired downstream dependencies.`);
+}
+
+function confirmAbandonRemaining(btn) {
+  const planId = btn.getAttribute('data-plan-id') || '';
+  const goal = btn.getAttribute('data-plan-goal') || planId;
+  if (!planId) return;
+  const execute = async () => {
+    const resp = await fetch(`/api/plans/${encodeURIComponent(planId)}/abandon-remaining`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Abandoned remaining stages from Mission Control' }),
+    });
+    if (!resp.ok) {
+      showToast('Failed to abandon remaining stages.');
+      return;
+    }
+    await refresh();
+    showToast(`Abandoned all remaining planned stages for "${goal}".`);
+  };
+  const dlg = document.getElementById('archive-confirm-dialog');
+  if (!dlg || typeof dlg.showModal !== 'function') {
+    execute();
+    return;
+  }
+  document.getElementById('archive-confirm-title').textContent = 'Abandon remaining planned stages?';
+  document.getElementById('archive-confirm-desc').textContent =
+    `Marks every remaining unstarted stage in "${goal}" as Abandoned. Already running or completed stages are untouched.`;
+  document.getElementById('archive-confirm-submit').textContent = 'Abandon Remaining';
+  pendingConfirmAction = execute;
+  dlg.returnValue = '';
+  dlg.showModal();
+}
+
+async function togglePlanAutoAdvance(btn) {
+  const planId = btn.getAttribute('data-plan-id') || '';
+  const nextVal = btn.getAttribute('data-next-auto') === '1';
+  if (!planId) return;
+  const resp = await fetch(`/api/plans/${encodeURIComponent(planId)}/auto-advance`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ auto_advance: nextVal }),
+  });
+  if (!resp.ok) {
+    showToast('Failed to update auto-advance setting.');
+    return;
+  }
+  await refresh();
+  showToast(`Auto-advance ${nextVal ? 'enabled' : 'paused'}.`);
+}
+
+function openReplanDialog(btn) {
+  const planId = btn.getAttribute('data-plan-id') || '';
+  const goal = btn.getAttribute('data-plan-goal') || planId;
+  const dlg = document.getElementById('replan-dialog');
+  if (!planId || !dlg) return;
+  activeReplanPlanId = planId;
+  const goalEl = document.getElementById('replan-dialog-goal');
+  if (goalEl) goalEl.textContent = `Initiative: ${goal}`;
+  const inputEl = document.getElementById('replan-feedback-input');
+  if (inputEl) inputEl.value = '';
+  if (typeof dlg.showModal === 'function') dlg.showModal();
+}
+
+async function submitReplanDialog(ev) {
+  if (ev) ev.preventDefault();
+  const planId = activeReplanPlanId;
+  const dlg = document.getElementById('replan-dialog');
+  const inputEl = document.getElementById('replan-feedback-input');
+  const submitBtn = document.getElementById('replan-submit-btn');
+  const feedback = inputEl ? inputEl.value.trim() : '';
+  if (!planId || !feedback) return;
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    const resp = await fetch(`/api/plans/${encodeURIComponent(planId)}/replan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ feedback }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      showToast(data.error || 'AI re-plan failed.');
+      return;
+    }
+    if (dlg) dlg.close();
+    await refresh();
+    const mutCount = Array.isArray(data.applied_mutations) ? data.applied_mutations.length : 0;
+    showToast(data.summary || `Re-planned initiative (${mutCount} change${mutCount === 1 ? '' : 's'}).`);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
+function openEditPlanTaskDialog(ev, btn) {
+  if (ev) ev.stopPropagation();
+  const planId = btn.getAttribute('data-plan-id') || '';
+  const tid = btn.getAttribute('data-task-id') || '';
+  const dlg = document.getElementById('edit-plan-task-dialog');
+  if (!planId || !tid || !dlg) return;
+  const found = findPlanTask(planId, tid);
+  const fallbackTask = (latestData.tasks || []).find(t => t.task_id === tid);
+  const t = found.task || fallbackTask || {};
+  activeEditPlanRef = { planId, taskId: tid };
+  document.getElementById('edit-task-title-input').value = t.title || '';
+  document.getElementById('edit-task-prompt-input').value = t.prompt || '';
+  document.getElementById('edit-task-mode-input').value = t.mode || 'auto';
+  document.getElementById('edit-task-rationale-input').value = t.rationale || '';
+  if (typeof dlg.showModal === 'function') dlg.showModal();
+}
+
+async function submitEditPlanTaskDialog(ev) {
+  if (ev) ev.preventDefault();
+  if (!activeEditPlanRef) return;
+  const { planId, taskId } = activeEditPlanRef;
+  const dlg = document.getElementById('edit-plan-task-dialog');
+  const payload = {
+    title: document.getElementById('edit-task-title-input').value.trim(),
+    prompt: document.getElementById('edit-task-prompt-input').value.trim(),
+    mode: document.getElementById('edit-task-mode-input').value,
+    rationale: document.getElementById('edit-task-rationale-input').value.trim(),
+  };
+  const resp = await fetch(`/api/plans/${encodeURIComponent(planId)}/tasks/${encodeURIComponent(taskId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    showToast('Failed to update planned stage.');
+    return;
+  }
+  if (dlg) dlg.close();
+  await refresh();
+  showToast(`Updated stage "${payload.title}".`);
+}
+
+function openAddPlanTaskDialog(btn) {
+  const planId = btn.getAttribute('data-plan-id') || '';
+  const dlg = document.getElementById('add-plan-task-dialog');
+  if (!planId || !dlg) return;
+  activeAddPlanId = planId;
+  document.getElementById('add-task-title-input').value = '';
+  document.getElementById('add-task-prompt-input').value = '';
+  document.getElementById('add-task-deps-input').value = '';
+  document.getElementById('add-task-mode-input').value = 'auto';
+  document.getElementById('add-task-rationale-input').value = '';
+  if (typeof dlg.showModal === 'function') dlg.showModal();
+}
+
+async function submitAddPlanTaskDialog(ev) {
+  if (ev) ev.preventDefault();
+  const planId = activeAddPlanId;
+  const dlg = document.getElementById('add-plan-task-dialog');
+  if (!planId) return;
+  const rawDeps = document.getElementById('add-task-deps-input').value.trim();
+  const deps = rawDeps ? rawDeps.split(',').map(s => s.trim()).filter(Boolean) : [];
+  const payload = {
+    title: document.getElementById('add-task-title-input').value.trim(),
+    prompt: document.getElementById('add-task-prompt-input').value.trim(),
+    depends_on: deps,
+    mode: document.getElementById('add-task-mode-input').value,
+    rationale: document.getElementById('add-task-rationale-input').value.trim(),
+  };
+  const resp = await fetch(`/api/plans/${encodeURIComponent(planId)}/tasks`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    showToast('Failed to add planned stage.');
+    return;
+  }
+  if (dlg) dlg.close();
+  await refresh();
+  showToast(`Added planned stage "${payload.title}".`);
+}
+
 function renderProjectsDialogList() {
   const listEl = document.getElementById('projects-dialog-list');
   if (!listEl) return;
@@ -1150,6 +1769,7 @@ function renderNav() {
     }
   }
   updateOpsBadge();
+  updatePlansBadge();
 }
 
 function renderDag(tasks) {
@@ -1186,6 +1806,8 @@ function renderDag(tasks) {
   let nodes = '';
   tasks.forEach(t => {
     const p = pos[t.task_id];
+    const isPlanned = t.stage === 'planned';
+    const isAbandoned = t.stage === 'abandoned';
     const col = STATUS_COLORS[t.stage] || '#58a6ff';
     const refs = [...(t.depends_on || []), ...(t.parent_task_id ? [t.parent_task_id] : [])];
     refs.forEach(dep => {
@@ -1194,16 +1816,22 @@ function renderDag(tasks) {
         const x1 = d.x + nodeW, y1 = d.y + nodeH / 2, x2 = p.x, y2 = p.y + nodeH / 2;
         const cx = (x1 + x2) / 2;
         const activeCls = ['in_progress','in_testing'].includes(t.stage) ? 'edge-active' : '';
-        edges += `<path class="${activeCls}" d="M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}" stroke="${col}" stroke-width="2" fill="none" opacity="0.85"/>`;
+        const edgeDash = isPlanned ? ' stroke-dasharray="5 3"' : (isAbandoned ? ' stroke-dasharray="4 4"' : '');
+        const edgeOpacity = isAbandoned ? '0.42' : (isPlanned ? '0.68' : '0.85');
+        edges += `<path class="${activeCls}" d="M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}" stroke="${col}" stroke-width="2"${edgeDash} fill="none" opacity="${edgeOpacity}"/>`;
       }
     });
     const title = (t.title || t.task_id).slice(0, 26);
     const dagBadge = formatDagBadge(t);
+    const rectFill = isPlanned ? '#11182c' : (isAbandoned ? '#10151f' : '#141c2b');
+    const rectDash = isPlanned ? ' stroke-dasharray="5 3"' : (isAbandoned ? ' stroke-dasharray="4 4"' : '');
+    const titleFill = isAbandoned ? '#8698b3' : '#f0f4fa';
+    const nodeOpacity = isAbandoned ? ' opacity="0.7"' : '';
     nodes += `
-      <g style="cursor:pointer" onclick="selectTask('${esc(t.task_id)}')">
-        <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="9" fill="#141c2b" stroke="${t.task_id===selectedId?'#f0f4fa':col}" stroke-width="${t.task_id===selectedId?2.5:1.8}"/>
+      <g style="cursor:pointer"${nodeOpacity} data-task-id="${esc(t.task_id)}" onclick="handleSelectTaskClick(this)">
+        <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="9" fill="${rectFill}" stroke="${t.task_id===selectedId?'#f0f4fa':col}" stroke-width="${t.task_id===selectedId?2.5:1.8}"${rectDash}/>
         <circle cx="${p.x+14}" cy="${p.y+21}" r="4.5" fill="${col}"/>
-        <text x="${p.x+25}" y="${p.y+25}" fill="#f0f4fa" font-size="12" font-weight="600">${esc(title)}</text>
+        <text x="${p.x+25}" y="${p.y+25}" fill="${titleFill}" font-size="12" font-weight="600">${esc(title)}</text>
         <text x="${p.x+14}" y="${p.y+42}" fill="#8698b3" font-size="10">${esc(t.runner || 'agy')} • ${esc(t.project)}</text>
         <text x="${p.x+14}" y="${p.y+57}" fill="${col}" font-size="10" font-weight="600">${esc(dagBadge)}</text>
       </g>`;
@@ -1486,6 +2114,56 @@ function renderVisualProof(task) {
 function renderInspector(task) {
   if (!task) return '<div class="panel"><p style="color:var(--muted)">Select a task to inspect its decision brief, visual proof, UX audit, and live trace.</p></div>';
   const sc = STATUS_COLORS[task.stage] || '#58a6ff';
+  const planBreadcrumb = task.plan_id ? `
+    <div class="plan-crumb">
+      <span>🗺️ <strong>Initiative:</strong> ${esc(task.plan_goal || task.plan_id)}</span>
+      <button type="button" class="pill btn-indigo" data-plan-id="${esc(task.plan_id)}" onclick="viewPlanFromTask(this)">View Plan</button>
+    </div>` : '';
+  const isArch = !!task.archived;
+  const archiveBtn = `<button type="button" class="pill ${isArch ? 'btn-restore' : 'btn-warn'}" data-task-id="${esc(task.task_id)}" data-next-archived="${isArch ? '0' : '1'}" data-task-label="${esc(task.title || task.task_id)}" aria-label="${isArch ? 'Restore' : 'Archive'} task ${esc(task.title || task.task_id)}" onclick="handleTaskArchiveClick(event, this)">${isArch ? 'Restore Task' : 'Archive Task'}</button>`;
+
+  if (task.stage === 'planned') {
+    const deps = Array.isArray(task.depends_on) ? task.depends_on : [];
+    const taskById = Object.fromEntries((latestData.tasks || []).map(x => [x.task_id, x]));
+    const depsHtml = deps.length
+      ? `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">${deps.map(depId => {
+          const dt = taskById[depId];
+          const label = dt ? `${dt.title || depId} (${stageBadgeMeta(dt.stage).label})` : depId;
+          return `<button type="button" class="pill" data-task-id="${esc(depId)}" onclick="handleSelectTaskClick(this)">${esc(label)}</button>`;
+        }).join('')}</div>`
+      : '<span style="color:var(--muted);font-size:12px">No upstream blockers — ready to launch.</span>';
+    const planActions = task.plan_id ? `
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">
+        <button type="button" class="pill btn-primary" data-plan-id="${esc(task.plan_id)}" data-task-id="${esc(task.task_id)}" data-task-title="${esc(task.title || task.task_id)}" onclick="runPlannedTask(event, this)">Run Now</button>
+        <button type="button" class="pill btn-indigo" data-plan-id="${esc(task.plan_id)}" data-task-id="${esc(task.task_id)}" onclick="openEditPlanTaskDialog(event, this)">Edit Scope</button>
+        <button type="button" class="pill btn-warn" data-plan-id="${esc(task.plan_id)}" data-task-id="${esc(task.task_id)}" data-task-title="${esc(task.title || task.task_id)}" onclick="abandonPlannedTask(event, this)">Abandon Task</button>
+      </div>` : '';
+    return `
+      <div class="panel">
+        ${planBreadcrumb}
+        <div class="panel-hdr">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="dot" style="display:inline-block;background:${sc}"></span>
+            <strong style="font-size:15px">${esc(task.title || task.task_id)}</strong>
+            <span class="tag">${esc(task.task_id)}</span>
+            <span class="tag tag-proj">${esc(task.project)}</span>
+            <span class="tag tag-indigo">Planned</span>
+            ${task.plan_order ? `<span class="tag">Stage ${esc(task.plan_order)}</span>` : ''}
+            ${task.mode && task.mode !== 'auto' ? `<span class="tag">${esc(task.mode)}</span>` : ''}
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${archiveBtn}</div>
+        </div>
+        <div class="section-card">
+          <div class="section-title"><span>Planned Stage Prompt</span></div>
+          <div class="planned-prompt-box">${task.prompt ? renderMarkdownSafe(task.prompt) : '<span style="color:var(--muted)">No prompt details recorded yet.</span>'}</div>
+          ${task.rationale ? `<div style="font-size:12.5px;color:var(--muted);margin-bottom:10px"><strong style="color:var(--text)">Rationale:</strong> ${esc(task.rationale)}</div>` : ''}
+          <div class="section-title" style="margin-top:10px"><span>Dependencies</span></div>
+          ${depsHtml}
+          ${planActions}
+        </div>
+      </div>`;
+  }
+
   const prChip = task.pr_url ? `<a class="pill active" href="${esc(task.pr_url)}" target="_blank" rel="noopener">Review PR ↗</a>` : '';
   const previewHref = task.has_preview
     ? `/preview/${encodeURIComponent(task.task_id)}/`
@@ -1494,8 +2172,6 @@ function renderInspector(task) {
     ? `<a class="pill active" href="${previewHref}" target="_blank" rel="noopener">Live Preview ↗</a>`
     : '';
   const fullLink = `<a class="pill" href="/tasks/${encodeURIComponent(task.task_id)}">Full Page Transcript ↗</a>`;
-  const isArch = !!task.archived;
-  const archiveBtn = `<button type="button" class="pill ${isArch ? 'btn-restore' : 'btn-warn'}" data-task-id="${esc(task.task_id)}" data-next-archived="${isArch ? '0' : '1'}" data-task-label="${esc(task.title || task.task_id)}" aria-label="${isArch ? 'Restore' : 'Archive'} task ${esc(task.title || task.task_id)}" onclick="handleTaskArchiveClick(event, this)">${isArch ? 'Restore Task' : 'Archive Task'}</button>`;
 
   let body = '';
   if (inspectorTab === 'eval') {
@@ -1513,9 +2189,14 @@ function renderInspector(task) {
     ? `<span class="tag tag-warn">🩹 ${task.repair_history.length}</span>`
     : '';
   const archTag = isArch ? '<span class="tag tag-muted">Archived</span>' : '';
+  const abandonedTag = task.stage === 'abandoned' ? '<span class="tag tag-muted">Abandoned</span>' : '';
+  const abandonedBanner = (task.stage === 'abandoned' && task.abandoned_reason)
+    ? `<div class="section-card" style="border-style:dashed;color:var(--muted);font-size:12.5px"><strong style="color:var(--text)">Abandoned Reason:</strong> ${esc(task.abandoned_reason)}</div>`
+    : '';
 
   return `
     <div class="panel">
+      ${planBreadcrumb}
       <div class="panel-hdr">
         <div>
           <span class="dot" style="display:inline-block;background:${sc};margin-right:6px"></span>
@@ -1523,10 +2204,11 @@ function renderInspector(task) {
           <span class="tag" style="margin-left:6px">${esc(task.task_id)}</span>
           <span class="tag tag-proj">${esc(task.project)}</span>
           <span class="tag">${esc(task.runner || 'agy')}</span>
-          ${archTag}${uxBadge}${healBadge}
+          ${abandonedTag}${archTag}${uxBadge}${healBadge}
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${prChip}${previewChip}${fullLink}${archiveBtn}</div>
       </div>
+      ${abandonedBanner}
       <div class="inspector-tabs">
         <button class="itab ${inspectorTab==='eval'?'active':''}" onclick="setInspector('eval')">Eval &amp; Ship/Kill Gate</button>
         <button class="itab ${inspectorTab==='proof'?'active':''}" onclick="setInspector('proof')">Visual Proof (${(task.screenshots||[]).length})${task.ux_audit ? ' • UX' : ''}</button>
@@ -1534,6 +2216,144 @@ function renderInspector(task) {
       </div>
       ${body}
     </div>`;
+}
+
+function formatRevisionMutation(m) {
+  if (!m || typeof m !== 'object') return '';
+  const op = String(m.op || '');
+  if (op === 'add_task') return `+ add_task: ${m.title || m.task_id || ''}`;
+  if (op === 'update_task') return `~ update_task: ${m.title || m.task_id || ''}`;
+  if (op === 'abandon_task') return `✕ abandon_task: ${m.task_id || ''}${m.reason ? ` (${m.reason})` : ''}`;
+  if (op === 'abandon_remaining') return `✕ abandon_remaining${m.reason ? ` (${m.reason})` : ''}`;
+  return `${op}${m.task_id ? `: ${m.task_id}` : ''}`;
+}
+
+function renderPlanStageCard(plan, pt, idx, titleById) {
+  const st = String(pt.stage || 'planned').toLowerCase();
+  const meta = stageBadgeMeta(st);
+  const col = STATUS_COLORS[st] || '#58a6ff';
+  const cardCls = st === 'planned' ? 'is-planned' : st === 'abandoned' ? 'is-abandoned' : st === 'done' ? 'is-done' : (['in_progress','in_testing','re_integrating','in_review'].includes(st) ? 'is-active' : '');
+  const deps = Array.isArray(pt.depends_on) ? pt.depends_on : [];
+  const depsHtml = deps.length
+    ? `<div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;font-size:11px;color:var(--muted)"><span>Depends on:</span>${deps.map(d => `<span class="tag">${esc(titleById[d] || d)}</span>`).join('')}</div>`
+    : '<div style="font-size:11px;color:var(--muted)">No dependencies</div>';
+  const promptPreview = pt.prompt ? `<div style="font-size:12px;color:#c9d6e8;line-height:1.45">${esc(truncateText(pt.prompt, 190))}</div>` : '';
+  const rationaleHtml = pt.rationale ? `<div style="font-size:11.5px;color:var(--muted)"><em>${esc(pt.rationale)}</em></div>` : '';
+  const abandonHtml = (st === 'abandoned' && pt.abandoned_reason)
+    ? `<div style="font-size:11.5px;color:var(--muted)"><strong>Reason:</strong> ${esc(pt.abandoned_reason)}</div>`
+    : '';
+  const actionsHtml = st === 'planned'
+    ? `<button type="button" class="pill btn-primary" data-plan-id="${esc(plan.plan_id)}" data-task-id="${esc(pt.task_id)}" data-task-title="${esc(pt.title || pt.task_id)}" onclick="runPlannedTask(event, this)">Run Now</button>
+       <button type="button" class="pill btn-indigo" data-plan-id="${esc(plan.plan_id)}" data-task-id="${esc(pt.task_id)}" onclick="openEditPlanTaskDialog(event, this)">Edit</button>
+       <button type="button" class="pill btn-warn" data-plan-id="${esc(plan.plan_id)}" data-task-id="${esc(pt.task_id)}" data-task-title="${esc(pt.title || pt.task_id)}" onclick="abandonPlannedTask(event, this)">Abandon</button>`
+    : `<button type="button" class="pill active" data-task-id="${esc(pt.task_id)}" onclick="inspectTaskFromPlan(this)">Inspect ↗</button>`;
+
+  return `<div class="stage-card ${cardCls}">
+    <div class="stage-hdr">
+      <div style="display:flex;align-items:center;gap:6px;min-width:0">
+        <span class="dot" style="background:${col}"></span>
+        <span class="tag">Stage ${esc(pt.order || (idx + 1))}</span>
+        <strong style="font-size:13px">${esc(pt.title || pt.task_id)}</strong>
+      </div>
+      <span class="tag ${meta.cls}">${esc(meta.label)}</span>
+    </div>
+    <div style="display:flex;gap:5px;flex-wrap:wrap">
+      <span class="tag">${esc(pt.task_id)}</span>
+      ${pt.mode && pt.mode !== 'auto' ? `<span class="tag tag-proj">${esc(pt.mode)}</span>` : ''}
+    </div>
+    ${depsHtml}
+    ${promptPreview}
+    ${rationaleHtml}
+    ${abandonHtml}
+    <div class="stage-actions">${actionsHtml}</div>
+  </div>`;
+}
+
+function renderPlanCard(plan) {
+  const orderedTasks = topoSortPlanTasks(plan.tasks || []);
+  const titleById = Object.fromEntries(orderedTasks.map((t, i) => [t.task_id, `Stage ${t.order || (i + 1)}: ${t.title || t.task_id}`]));
+  const nonAbandoned = orderedTasks.filter(t => t.stage !== 'abandoned');
+  const doneCount = nonAbandoned.filter(t => t.stage === 'done').length;
+  const totalCount = nonAbandoned.length || orderedTasks.length;
+  const plannedTasks = orderedTasks.filter(t => t.stage === 'planned');
+  const pct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
+  const statusRaw = String(plan.status || 'active').toLowerCase();
+  const statusCls = statusRaw === 'completed' ? 'tag-ship' : statusRaw === 'abandoned' ? 'tag-muted' : statusRaw === 'paused' ? 'tag-warn' : 'tag-indigo';
+  const autoAdv = plan.auto_advance !== false;
+  const readyTasks = plannedTasks.filter(pt => {
+    const deps = Array.isArray(pt.depends_on) ? pt.depends_on : [];
+    return deps.every(d => {
+      const upstream = orderedTasks.find(x => x.task_id === d);
+      return !upstream || upstream.stage === 'done' || upstream.stage === 'abandoned';
+    });
+  });
+
+  const revisions = Array.isArray(plan.revisions) ? plan.revisions : [];
+  const revHtml = revisions.length ? `
+    <details class="phase-group" style="margin-top:14px;margin-bottom:0">
+      <summary>Plan Revision History (${revisions.length} revision${revisions.length === 1 ? '' : 's'})</summary>
+      ${revisions.map((rev, i) => {
+        const ver = rev.version || (i + 1);
+        const muts = Array.isArray(rev.applied_mutations) ? rev.applied_mutations : (Array.isArray(rev.mutations) ? rev.mutations : []);
+        return `<div class="rev-item">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+            <span><strong>v${esc(ver)}</strong> <span class="tag">${esc(rev.actor || 'planner')}</span> ${rev.reason ? `<span>${esc(rev.reason)}</span>` : ''}</span>
+            <span style="color:var(--muted);font-size:11px">${renderTimestamp(rev.timestamp_utc)}</span>
+          </div>
+          ${muts.length ? muts.map(m => `<div class="rev-mut">${esc(formatRevisionMutation(m))}</div>`).join('') : ''}
+        </div>`;
+      }).join('')}
+    </details>` : '';
+
+  const isHighlighted = focusedPlanId && focusedPlanId === plan.plan_id;
+  return `<article class="plan-card ${isHighlighted ? 'highlight' : ''}" data-plan-id="${esc(plan.plan_id)}">
+    <div class="plan-hdr">
+      <div style="min-width:0;flex:1">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong style="font-size:15px">${esc(plan.goal || plan.plan_id)}</strong>
+          <span class="tag">${esc(plan.plan_id)}</span>
+          ${plan.project ? `<span class="tag tag-proj">${esc(plan.project)}</span>` : ''}
+          <span class="tag ${statusCls}">${esc(statusRaw.toUpperCase())}</span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-top:5px">
+          <strong>${doneCount} / ${totalCount} done</strong>${plannedTasks.length ? ` • ${plannedTasks.length} planned` : ''}${plan.updated_at ? ` • Updated ${renderTimestamp(plan.updated_at)}` : ''}
+        </div>
+      </div>
+      <button type="button" class="pill ${autoAdv ? 'btn-indigo' : ''}" data-plan-id="${esc(plan.plan_id)}" data-next-auto="${autoAdv ? '0' : '1'}" onclick="togglePlanAutoAdvance(this)">Auto-Advance: ${autoAdv ? 'ON' : 'OFF'}</button>
+    </div>
+    <div class="plan-progress"><div class="plan-progress-fill" style="width:${pct}%"></div></div>
+    <div class="plan-actions">
+      <button type="button" class="pill btn-primary" data-plan-id="${esc(plan.plan_id)}" ${readyTasks.length ? '' : 'disabled'} onclick="advancePlan(this)">Run Next Ready${readyTasks.length ? ` (${readyTasks.length})` : ''}</button>
+      <button type="button" class="pill active" data-plan-id="${esc(plan.plan_id)}" onclick="openAddPlanTaskDialog(this)">+ Add Task</button>
+      <button type="button" class="pill btn-indigo" data-plan-id="${esc(plan.plan_id)}" data-plan-goal="${esc(plan.goal || plan.plan_id)}" onclick="openReplanDialog(this)">Re-plan with AI</button>
+      ${plannedTasks.length ? `<button type="button" class="pill btn-warn" data-plan-id="${esc(plan.plan_id)}" data-plan-goal="${esc(plan.goal || plan.plan_id)}" onclick="confirmAbandonRemaining(this)">Abandon Remaining</button>` : ''}
+    </div>
+    <div class="stages-grid">
+      ${orderedTasks.map((pt, idx) => renderPlanStageCard(plan, pt, idx, titleById)).join('')}
+    </div>
+    ${revHtml}
+  </article>`;
+}
+
+function renderPlansView() {
+  const searchEl = (typeof document !== 'undefined') ? document.getElementById('search') : null;
+  const q = searchEl ? (searchEl.value || '').trim().toLowerCase() : '';
+  let plans = Array.isArray(latestData.plans) ? latestData.plans : [];
+  if (activeProject) {
+    plans = plans.filter(p => p.project === activeProject);
+  }
+  if (q) {
+    plans = plans.filter(p =>
+      String(p.goal || '').toLowerCase().includes(q)
+      || String(p.plan_id || '').toLowerCase().includes(q)
+      || String(p.project || '').toLowerCase().includes(q)
+      || (p.tasks || []).some(t => String(t.title || '').toLowerCase().includes(q) || String(t.task_id || '').toLowerCase().includes(q))
+    );
+  }
+  if (!plans.length) {
+    return `<div class="plans-wrap"><div class="panel"><p style="margin:0;color:var(--muted);font-size:13px">No Living Plans recorded for this scope yet. Start an initiative with <code>/plan</code> in Discord or submit a multi-stage greenfield goal.</p></div></div>`;
+  }
+  return `<div class="plans-wrap">${plans.map(renderPlanCard).join('')}</div>`;
 }
 
 function renderExploreCard(ex) {
@@ -1635,7 +2455,8 @@ function render() {
     const groups = [
       { label: 'Needs Decision', list: activeTasks.filter(t => ['in_review','waiting_for_input','blocked'].includes(t.stage)) },
       { label: 'Active', list: activeTasks.filter(t => ['pending','in_progress','in_testing','re_integrating'].includes(t.stage)) },
-      { label: 'Shipped / Killed', list: activeTasks.filter(t => ['done','killed'].includes(t.stage)) },
+      { label: 'Planned', list: activeTasks.filter(t => t.stage === 'planned') },
+      { label: 'Shipped / Killed', list: activeTasks.filter(t => ['done','killed','abandoned'].includes(t.stage)) },
       { label: 'Archived', list: archivedTasks },
     ];
     const rail = groups.map(g => {
@@ -1647,21 +2468,41 @@ function render() {
         const uxPill = t.ux_audit ? `<span class="tag ${t.ux_audit.passed?'tag-ship':'tag-kill'}">UX ${esc(t.ux_audit.overall_score ?? '')}</span>` : '';
         const healPill = (t.repair_history && t.repair_history.length) ? `<span class="tag tag-warn">🩹${t.repair_history.length}</span>` : '';
         const isArch = !!t.archived;
+        const isPlanned = t.stage === 'planned';
+        const isAbandoned = t.stage === 'abandoned';
         const archTag = isArch ? '<span class="tag tag-muted">archived</span>' : '';
+        const stageTag = isPlanned ? '<span class="tag tag-indigo">Planned</span>' : (isAbandoned ? '<span class="tag tag-muted">Abandoned</span>' : '');
         const rowTitle = t.title || t.task_id;
-        return `<div class="task-row ${t.task_id===selectedId?'selected':''} ${isArch?'is-archived':''}" onclick="selectTask('${esc(t.task_id)}')">
+        const rowCls = [
+          'task-row',
+          t.task_id === selectedId ? 'selected' : '',
+          isPlanned ? 'is-planned' : '',
+          isAbandoned ? 'is-abandoned' : '',
+          isArch ? 'is-archived' : '',
+        ].filter(Boolean).join(' ');
+        const rowActionBtns = (isPlanned && t.plan_id && !isArch)
+          ? `<span class="row-actions">
+               <button type="button" class="row-action-btn run" data-plan-id="${esc(t.plan_id)}" data-task-id="${esc(t.task_id)}" data-task-title="${esc(rowTitle)}" title="Run planned stage now" aria-label="Run task ${esc(rowTitle)}" onclick="runPlannedTask(event, this)">Run</button>
+               <button type="button" class="row-action-btn" data-plan-id="${esc(t.plan_id)}" data-task-id="${esc(t.task_id)}" data-task-title="${esc(rowTitle)}" title="Abandon planned stage" aria-label="Abandon task ${esc(rowTitle)}" onclick="abandonPlannedTask(event, this)">Abandon</button>
+             </span>`
+          : `<button type="button" class="row-action-btn ${isArch?'restore':''}" data-task-id="${esc(t.task_id)}" data-next-archived="${isArch?'0':'1'}" data-task-label="${esc(rowTitle)}" title="${isArch?'Restore task':'Archive task'}" aria-label="${isArch?'Restore':'Archive'} task ${esc(rowTitle)}" onclick="handleTaskArchiveClick(event, this)">${isArch?'↩':'Archive'}</button>`;
+        return `<div class="${rowCls}" data-task-id="${esc(t.task_id)}" onclick="handleSelectTaskClick(this)">
           <div class="row-top">
             <span class="row-title"><span class="dot" style="background:${col}"></span><span class="row-title-text">${esc(rowTitle)}</span></span>
-            <button type="button" class="row-action-btn ${isArch?'restore':''}" data-task-id="${esc(t.task_id)}" data-next-archived="${isArch?'0':'1'}" data-task-label="${esc(rowTitle)}" title="${isArch?'Restore task':'Archive task'}" aria-label="${isArch?'Restore':'Archive'} task ${esc(rowTitle)}" onclick="handleTaskArchiveClick(event, this)">${isArch?'↩':'Archive'}</button>
+            ${rowActionBtns}
           </div>
-          <div class="row-meta"><span class="tag">${esc(t.runner||'agy')}</span><span class="tag tag-proj">${esc(t.project)}</span>${archTag}${ev}${uxPill}${healPill}</div>
+          <div class="row-meta"><span class="tag">${esc(t.runner||'agy')}</span><span class="tag tag-proj">${esc(t.project)}</span>${stageTag}${archTag}${ev}${uxPill}${healPill}</div>
         </div>`;
       }).join('');
       return `<div class="group-hdr">${g.label} (${g.list.length})</div>${rows}`;
     }).join('') || '<p style="color:var(--muted);font-size:12px">No tasks recorded yet.</p>';
     const sel = tasks.find(t => t.task_id === selectedId);
-    const dagTasks = tasks.slice(0, 12);
+    const dagTasks = (sel && sel.plan_id)
+      ? tasks.filter(t => t.plan_id === sel.plan_id).concat(tasks.filter(t => t.plan_id !== sel.plan_id)).slice(0, 14)
+      : tasks.slice(0, 14);
     root.innerHTML = `<div class="mc-layout"><aside class="rail">${rail}</aside><section class="canvas">${renderInspector(sel)}<div class="panel"><div class="panel-hdr"><strong style="font-size:13px">Execution Pipeline &amp; Dependencies</strong></div>${renderDag(dagTasks)}</div></section></div>`;
+  } else if (currentView === 'plans') {
+    root.innerHTML = renderPlansView();
   } else if (currentView === 'dag') {
     root.innerHTML = `<div style="padding:20px"><div class="panel">${renderDag(tasks)}</div></div>`;
   } else if (currentView === 'ops') {
@@ -1947,6 +2788,7 @@ _RESP_STRIP_HEADERS = frozenset(
 _MC_API_PREFIXES = (
     "/api/tasks",
     "/api/projects",
+    "/api/plans",
     "/api/events",
     "/api/artifacts",
     "/api/eval-screenshots",
@@ -2068,6 +2910,31 @@ def make_handler(
         def do_OPTIONS(self) -> None:  # noqa: N802
             self._dispatch("OPTIONS")
 
+        def _read_json_body(self, *, allow_empty: bool = False) -> tuple[dict[str, Any] | None, bool]:
+            content_len, err_status, err_msg = _parse_content_length(self.headers.get("Content-Length"))
+            if err_status is not None or content_len is None:
+                self.close_connection = True
+                self._send_json(
+                    {"ok": False, "error": err_msg or "Invalid Content-Length"},
+                    status=err_status or HTTPStatus.BAD_REQUEST,
+                )
+                return None, False
+            if content_len == 0:
+                if allow_empty:
+                    return {}, True
+                self._send_json({"ok": False, "error": "Request body required"}, status=HTTPStatus.BAD_REQUEST)
+                return None, False
+            raw_body = self.rfile.read(content_len)
+            try:
+                body = json.loads(raw_body.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json({"ok": False, "error": "Invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
+                return None, False
+            if not isinstance(body, dict):
+                self._send_json({"ok": False, "error": "JSON object expected"}, status=HTTPStatus.BAD_REQUEST)
+                return None, False
+            return body, True
+
         def _dispatch(self, method: str) -> None:
             path, _, raw_query = self.path.partition("?")
 
@@ -2077,6 +2944,317 @@ def make_handler(
 
             if method == "GET" and path == "/api/explores":
                 self._send_json({"explores": DiscoveryManager(redis_url).list_explores()})
+                return
+
+            if method == "GET" and path == "/api/plans":
+                qs_map = parse_qs(raw_query, keep_blank_values=False) if raw_query else {}
+                proj_filter = (qs_map.get("project") or [None])[0]
+                if proj_filter is not None and not _is_safe_preview_target(proj_filter):
+                    self._send_json({"ok": False, "error": "Invalid project name"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                inc_arch = _parse_include_archived(raw_query)
+                plans = PlanManager(redis_url).list_plans(project=proj_filter)
+                if proj_filter is None and not inc_arch:
+                    fresh_reg = _fresh_registry(reg)
+                    archived_names = {p.name for p in fresh_reg.list_projects(include_archived=True) if p.archived}
+                    plans = [p for p in plans if p.get("project") not in archived_names]
+                self._send_json({"plans": plans})
+                return
+
+            if method == "GET" and path.startswith("/api/projects/") and path.endswith("/plans"):
+                proj_name = unquote(path[len("/api/projects/") : -len("/plans")].strip("/"))
+                if not proj_name or not _is_safe_preview_target(proj_name):
+                    self._send_json({"ok": False, "error": "Invalid project name"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({"plans": PlanManager(redis_url).list_plans(project=proj_name)})
+                return
+
+            if path.startswith("/api/plans/"):
+                segments = [unquote(seg) for seg in path[len("/api/plans/") :].split("/") if seg]
+                if not segments:
+                    self._send_json({"ok": False, "error": "Missing plan_id"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                plan_id = segments[0]
+                if not PLAN_ID_RE.match(plan_id):
+                    self._send_json({"ok": False, "error": "Invalid plan_id"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                pm = PlanManager(redis_url)
+
+                if method == "GET" and len(segments) == 1:
+                    plan = pm.get_plan(plan_id)
+                    if plan is None:
+                        self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json({"plan": plan})
+                    return
+
+                if method == "POST" and len(segments) == 2 and segments[1] == "tasks":
+                    body, ok = self._read_json_body(allow_empty=False)
+                    if not ok or body is None:
+                        return
+                    title = str(body.get("title") or "").strip()
+                    prompt = str(body.get("prompt") or "").strip()
+                    if not title or not prompt:
+                        self._send_json(
+                            {"ok": False, "error": "Both 'title' and 'prompt' are required"},
+                            status=HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    mut: dict[str, Any] = {"op": "add_task", "title": title, "prompt": prompt}
+                    if "depends_on" in body and body["depends_on"] is not None:
+                        if not isinstance(body["depends_on"], list):
+                            self._send_json({"ok": False, "error": "'depends_on' must be a list"}, status=HTTPStatus.BAD_REQUEST)
+                            return
+                        mut["depends_on"] = [str(d).strip() for d in body["depends_on"] if str(d).strip()]
+                    if body.get("mode") is not None and str(body.get("mode")).strip():
+                        mode_val = str(body["mode"]).strip()
+                        if mode_val not in {"auto", "single", "experiment"}:
+                            self._send_json({"ok": False, "error": "Invalid mode"}, status=HTTPStatus.BAD_REQUEST)
+                            return
+                        mut["mode"] = mode_val
+                    if "browser_verify" in body:
+                        if body["browser_verify"] is not None and not isinstance(body["browser_verify"], bool):
+                            self._send_json(
+                                {"ok": False, "error": "'browser_verify' must be boolean or null"},
+                                status=HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                        mut["browser_verify"] = body["browser_verify"]
+                    if body.get("rationale") is not None:
+                        mut["rationale"] = str(body["rationale"]).strip()
+                    if pm.get_plan(plan_id) is None:
+                        self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    updated_plan, applied = pm.apply_mutations(
+                        plan_id,
+                        [mut],
+                        actor="human",
+                        reason="Added from Mission Control",
+                    )
+                    self._send_json({"ok": True, "plan": updated_plan, "applied_mutations": applied})
+                    return
+
+                if method == "PATCH" and len(segments) == 3 and segments[1] == "tasks":
+                    tid = segments[2]
+                    if not TASK_ID_RE.match(tid):
+                        self._send_json({"ok": False, "error": "Invalid task_id"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    body, ok = self._read_json_body(allow_empty=False)
+                    if not ok or body is None:
+                        return
+                    plan = pm.get_plan(plan_id)
+                    if plan is None:
+                        self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    if not any(t.get("task_id") == tid for t in (plan.get("tasks") or [])):
+                        self._send_json({"ok": False, "error": f"Unknown task in plan: {tid}"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    mut = {"op": "update_task", "task_id": tid}
+                    for field in ("title", "prompt", "rationale"):
+                        if field in body and body[field] is not None:
+                            mut[field] = str(body[field]).strip()
+                    if "mode" in body and body["mode"] is not None:
+                        mode_val = str(body["mode"]).strip()
+                        if mode_val not in {"auto", "single", "experiment"}:
+                            self._send_json({"ok": False, "error": "Invalid mode"}, status=HTTPStatus.BAD_REQUEST)
+                            return
+                        mut["mode"] = mode_val
+                    if "depends_on" in body and body["depends_on"] is not None:
+                        if not isinstance(body["depends_on"], list):
+                            self._send_json({"ok": False, "error": "'depends_on' must be a list"}, status=HTTPStatus.BAD_REQUEST)
+                            return
+                        mut["depends_on"] = [str(d).strip() for d in body["depends_on"] if str(d).strip()]
+                    if "browser_verify" in body:
+                        if body["browser_verify"] is not None and not isinstance(body["browser_verify"], bool):
+                            self._send_json(
+                                {"ok": False, "error": "'browser_verify' must be boolean or null"},
+                                status=HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                        mut["browser_verify"] = body["browser_verify"]
+                    updated_plan, applied = pm.apply_mutations(
+                        plan_id,
+                        [mut],
+                        actor="human",
+                        reason="Edited in Mission Control",
+                    )
+                    self._send_json({"ok": True, "plan": updated_plan, "applied_mutations": applied})
+                    return
+
+                if method == "POST" and len(segments) == 4 and segments[1] == "tasks" and segments[3] == "abandon":
+                    tid = segments[2]
+                    if not TASK_ID_RE.match(tid):
+                        self._send_json({"ok": False, "error": "Invalid task_id"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    body, ok = self._read_json_body(allow_empty=True)
+                    if not ok or body is None:
+                        return
+                    plan = pm.get_plan(plan_id)
+                    if plan is None:
+                        self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    if not any(t.get("task_id") == tid for t in (plan.get("tasks") or [])):
+                        self._send_json({"ok": False, "error": f"Unknown task in plan: {tid}"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    reason = str(body.get("reason") or "Abandoned from Mission Control").strip() or "Abandoned from Mission Control"
+                    updated_plan, applied = pm.apply_mutations(
+                        plan_id,
+                        [{"op": "abandon_task", "task_id": tid, "reason": reason}],
+                        actor="human",
+                        reason=reason,
+                    )
+                    self._send_json({"ok": True, "plan": updated_plan, "applied_mutations": applied})
+                    return
+
+                if method == "POST" and len(segments) == 4 and segments[1] == "tasks" and segments[3] == "run":
+                    tid = segments[2]
+                    if not TASK_ID_RE.match(tid):
+                        self._send_json({"ok": False, "error": "Invalid task_id"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    body, ok = self._read_json_body(allow_empty=True)
+                    if not ok or body is None:
+                        return
+                    plan = pm.get_plan(plan_id)
+                    if plan is None:
+                        self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    target_task = next((t for t in (plan.get("tasks") or []) if t.get("task_id") == tid), None)
+                    if target_task is None:
+                        self._send_json({"ok": False, "error": f"Unknown task in plan: {tid}"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    msg_id = _publish_inbound_directive(
+                        redis_url,
+                        tid,
+                        command="plan_run_task",
+                        summary=f"Run planned task {target_task.get('title') or tid}",
+                        plan_id=plan_id,
+                        target_task_id=tid,
+                        project=str(plan.get("project") or "") or None,
+                        repo_root=str(plan.get("repo_root") or "") or None,
+                    )
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "plan_id": plan_id,
+                            "task_id": tid,
+                            "command": "plan_run_task",
+                            "msg_id": msg_id,
+                        }
+                    )
+                    return
+
+                if method == "POST" and len(segments) == 2 and segments[1] == "advance":
+                    body, ok = self._read_json_body(allow_empty=True)
+                    if not ok or body is None:
+                        return
+                    plan = pm.get_plan(plan_id)
+                    if plan is None:
+                        self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    ready = pm.next_ready_tasks(plan_id)
+                    candidates = ready or list(plan.get("tasks") or [])
+                    anchor_tid = next(
+                        (str(t.get("task_id")) for t in candidates if t.get("task_id") and TASK_ID_RE.match(str(t["task_id"]))),
+                        None,
+                    )
+                    if not anchor_tid:
+                        self._send_json({"ok": False, "error": "Plan has no valid tasks to advance"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    msg_id = _publish_inbound_directive(
+                        redis_url,
+                        anchor_tid,
+                        command="plan_advance",
+                        summary=f"Advance plan {plan_id}",
+                        plan_id=plan_id,
+                        project=str(plan.get("project") or "") or None,
+                        repo_root=str(plan.get("repo_root") or "") or None,
+                    )
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "plan_id": plan_id,
+                            "task_id": anchor_tid,
+                            "command": "plan_advance",
+                            "ready_count": len(ready),
+                            "msg_id": msg_id,
+                        }
+                    )
+                    return
+
+                if method == "POST" and len(segments) == 2 and segments[1] == "abandon-remaining":
+                    body, ok = self._read_json_body(allow_empty=True)
+                    if not ok or body is None:
+                        return
+                    plan = pm.get_plan(plan_id)
+                    if plan is None:
+                        self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    reason = str(body.get("reason") or "Abandoned remaining from Mission Control").strip() or "Abandoned remaining from Mission Control"
+                    updated_plan, applied = pm.apply_mutations(
+                        plan_id,
+                        [{"op": "abandon_remaining", "reason": reason}],
+                        actor="human",
+                        reason=reason,
+                    )
+                    self._send_json({"ok": True, "plan": updated_plan, "applied_mutations": applied})
+                    return
+
+                if method == "POST" and len(segments) == 2 and segments[1] == "auto-advance":
+                    body, ok = self._read_json_body(allow_empty=False)
+                    if not ok or body is None:
+                        return
+                    if not isinstance(body.get("auto_advance"), bool):
+                        self._send_json({"ok": False, "error": "'auto_advance' must be a boolean"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    updated = pm.set_auto_advance(plan_id, body["auto_advance"])
+                    if updated is None:
+                        self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json({"ok": True, "plan": updated})
+                    return
+
+                if method == "POST" and len(segments) == 2 and segments[1] == "replan":
+                    body, ok = self._read_json_body(allow_empty=True)
+                    if not ok or body is None:
+                        return
+                    plan = pm.get_plan(plan_id)
+                    if plan is None:
+                        self._send_json({"ok": False, "error": f"Unknown plan: {plan_id}"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    feedback = str(body.get("feedback") or "").strip()
+                    replan_kwargs: dict[str, Any] = {
+                        "trigger_reason": "dashboard_replan",
+                        "user_feedback": feedback,
+                    }
+                    if "use_llm" in body:
+                        if not isinstance(body["use_llm"], bool):
+                            self._send_json({"ok": False, "error": "'use_llm' must be a boolean"}, status=HTTPStatus.BAD_REQUEST)
+                            return
+                        replan_kwargs["use_llm"] = body["use_llm"]
+                    replan_res = replan_remaining_tasks(plan, **replan_kwargs)
+                    mutations = list(replan_res.get("mutations") or [])
+                    summary = str(replan_res.get("summary") or "").strip()
+                    if mutations:
+                        updated_plan, applied = pm.apply_mutations(
+                            plan_id,
+                            mutations,
+                            actor="human+planner",
+                            reason=summary or feedback or "Re-planned from Mission Control",
+                        )
+                    else:
+                        updated_plan, applied = plan, []
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "plan": updated_plan,
+                            "summary": summary,
+                            "applied_mutations": applied,
+                            "mode": replan_res.get("mode"),
+                        }
+                    )
+                    return
+
+                self._send_json({"ok": False, "error": "Unsupported plan endpoint"}, status=HTTPStatus.NOT_FOUND)
                 return
 
             if method == "GET" and path == "/api/ops/incidents":

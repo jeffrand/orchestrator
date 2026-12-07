@@ -1304,3 +1304,445 @@ async def test_standard_waiting_for_input_resume_runs_self_heal_skips_steer_lear
         assert "overall_score" not in bv
     finally:
         await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_plan_command_decomposes_into_three_linked_stages_and_executes_stage_one(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.planner import PlanManager
+
+    tid = "init-plan-2001"
+    (temp_git_repo / "app.py").write_text("APP = True\n", encoding="utf-8")
+    runner_calls: list[dict[str, Any]] = []
+
+    def fake_decompose(goal: str, repo_root: Path, **_kw: Any) -> dict[str, Any]:
+        return {
+            "should_decompose": True,
+            "plan_title": "Prompt Directory Initiative",
+            "rationale": "Split into foundation, voting workflows, and UX polish.",
+            "tasks": [
+                {
+                    "key": "stage-1",
+                    "title": "Core Prompt Schema & API",
+                    "prompt": "Build SQLite schema and CRUD API for prompts.",
+                    "depends_on": [],
+                    "mode": "single",
+                    "browser_verify": False,
+                    "rationale": "Foundation data layer first.",
+                },
+                {
+                    "key": "stage-2",
+                    "title": "Voting & Canonical Ranking",
+                    "prompt": "Implement upvote endpoint and canonical badge logic.",
+                    "depends_on": ["stage-1"],
+                    "mode": "single",
+                    "browser_verify": False,
+                    "rationale": "Core community mechanics.",
+                },
+                {
+                    "key": "stage-3",
+                    "title": "Responsive UI Polish",
+                    "prompt": "Polish directory cards, search bar, and mobile layout.",
+                    "depends_on": ["stage-2"],
+                    "mode": "single",
+                    "browser_verify": True,
+                    "rationale": "Final visual verification.",
+                },
+            ],
+            "mode": "heuristic",
+        }
+
+    async def fake_agy(
+        self: HostCoordinator,
+        prompt: str,
+        worktree: Any,
+        task_id: str,
+        track: str,
+        resume_session_id: str | None = None,
+    ) -> tuple[int, str, str]:
+        runner_calls.append({"task_id": task_id, "prompt": prompt})
+        (worktree.path / "schema.sql").write_text("CREATE TABLE prompts(id INT);\n", encoding="utf-8")
+        return 0, "Implemented Stage 1 schema & CRUD API.", "agy-plan-s1"
+
+    async def fake_draft_pr(self: HostCoordinator, *_a: Any, **_kw: Any) -> dict[str, str]:
+        return {"url": "https://github.com/org/repo/pull/801"}
+
+    monkeypatch.setattr("orchestrator.coordinator.decompose_goal_to_plan", fake_decompose)
+    monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: "/bin/agy"))
+    monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: None))
+    monkeypatch.setattr(HostCoordinator, "run_antigravity_streaming", fake_agy)
+    monkeypatch.setattr(HostCoordinator, "run_repo_tests", lambda self, _r, _w: None)
+    monkeypatch.setattr(HostCoordinator, "_ensure_draft_pr", fake_draft_pr)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    try:
+        await bus.client.hset("discord:threads", tid, "thread_initiative_1")
+        await bus.client.hset("discord:task_owners", tid, "owner_plan_1")
+
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="owner_plan_1"),
+                payload=EventPayload(
+                    summary="Build a prompt directory with voting and responsive UI",
+                    command="plan",
+                    options={
+                        "goal": "Build a prompt directory with voting and responsive UI",
+                        "auto_advance": True,
+                    },
+                    project="prompt-dir",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+
+        # Stage 1 executed immediately with focused prompt
+        assert len(runner_calls) == 1
+        assert runner_calls[0]["task_id"] == tid
+        assert "Stage 1/3" in runner_calls[0]["prompt"]
+        assert "SQLite schema and CRUD API" in runner_calls[0]["prompt"]
+
+        # Plan persisted with 3 linked stages; Stage 1 in_review, Stages 2 & 3 planned & bound to SAME thread
+        pm = PlanManager(redis_url)
+        plan = pm.find_plan_for_task(tid)
+        assert plan is not None
+        assert plan["thread_id"] == "thread_initiative_1"
+        assert plan["owner_id"] == "owner_plan_1"
+        assert len(plan["tasks"]) == 3
+
+        s1, s2, s3 = plan["tasks"]
+        assert s1["task_id"] == tid
+        assert s1["stage"] == "in_review"
+        assert s1.get("pr_url") == "https://github.com/org/repo/pull/801"
+        assert s2["stage"] == "planned"
+        assert s2["depends_on"] == [tid]
+        assert s3["stage"] == "planned"
+        assert s3["depends_on"] == [s2["task_id"]]
+
+        assert await bus.client.hget("discord:threads", s2["task_id"]) == "thread_initiative_1"
+        assert await bus.client.hget("discord:threads", s3["task_id"]) == "thread_initiative_1"
+        assert await bus.client.hget("discord:task_owners", s2["task_id"]) == "owner_plan_1"
+
+        # Outbound stream emitted initial Living Plan card AND Stage 1 verdict carrying plan_id
+        raw_entries = await bus.client.xrange(bus.discord_outbound_stream(tid), "-", "+")
+        envelopes = [TaskEventEnvelope.from_json(f["envelope"]) for _, f in raw_entries]
+        plan_cards = [e for e in envelopes if e.payload.plan_snapshot is not None]
+        assert len(plan_cards) >= 1
+        assert plan_cards[0].payload.plan_id == plan["plan_id"]
+        assert len(plan_cards[0].payload.plan_snapshot["tasks"]) == 3
+
+        final_env = envelopes[-1]
+        assert final_env.kind == "verdict"
+        assert final_env.payload.plan_id == plan["plan_id"]
+        assert (final_env.payload.model_extra or {}).get("workflow_status") == "in_review"
+    finally:
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_plan_revise_applies_mutations_and_emits_updated_plan_snapshot(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.planner import PlanManager
+
+    pm = PlanManager(redis_url)
+    plan = pm.create_plan(
+        goal="Build community app",
+        project="comm",
+        repo_root=str(temp_git_repo),
+        thread_id="thread_revise_1",
+        owner_id="u1",
+        tasks=[
+            {"task_id": "stage-one-2010", "title": "Core API", "prompt": "Build API", "stage": "done", "depends_on": []},
+            {"task_id": "stage-two-2011", "title": "Voting System", "prompt": "Add voting", "stage": "planned", "depends_on": ["stage-one-2010"]},
+            {"task_id": "stage-thr-2012", "title": "Dashboard UI", "prompt": "Add UI", "stage": "planned", "depends_on": ["stage-two-2011"]},
+        ],
+    )
+    plan_id = plan["plan_id"]
+    replan_inputs: list[dict[str, Any]] = []
+
+    def fake_replan(p: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        replan_inputs.append({"plan_id": p["plan_id"], **kw})
+        return {
+            "summary": "Dropped Voting System, updated Dashboard UI, and added CSV export.",
+            "mutations": [
+                {"op": "abandon_task", "task_id": "stage-two-2011", "reason": "User dropped voting"},
+                {"op": "update_task", "task_id": "stage-thr-2012", "title": "Analytics Dashboard UI", "prompt": "Add compact analytics UI"},
+                {"op": "add_task", "title": "CSV Export", "prompt": "Export filtered rows as CSV", "depends_on": ["stage-thr-2012"]},
+            ],
+            "mode": "heuristic",
+        }
+
+    monkeypatch.setattr("orchestrator.coordinator.replan_remaining_tasks", fake_replan)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    try:
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id="stage-one-2010",
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Drop voting and add CSV export",
+                    command="plan_revise",
+                    plan_id=plan_id,
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+
+        assert len(replan_inputs) == 1
+        assert replan_inputs[0]["trigger_reason"] == "user_feedback"
+        assert "Drop voting" in replan_inputs[0]["user_feedback"]
+
+        updated = pm.get_plan(plan_id)
+        assert updated is not None
+        by_id = {t["task_id"]: t for t in updated["tasks"]}
+        assert by_id["stage-two-2011"]["stage"] == "abandoned"
+        # Downstream dependency rewired around abandoned Stage 2 -> Stage 1!
+        assert by_id["stage-thr-2012"]["depends_on"] == ["stage-one-2010"]
+        assert by_id["stage-thr-2012"]["title"] == "Analytics Dashboard UI"
+        assert any(t["title"] == "CSV Export" and t["stage"] == "planned" for t in updated["tasks"])
+        assert updated["revisions"][-1]["actor"] == "human+planner"
+
+        raw_entries = await bus.client.xrange(bus.discord_outbound_stream("stage-one-2010"), "-", "+")
+        last_env = TaskEventEnvelope.from_json(raw_entries[-1][1]["envelope"])
+        assert last_env.kind == "status"
+        assert last_env.payload.plan_id == plan_id
+        assert last_env.payload.plan_snapshot is not None
+        assert len(last_env.payload.plan_snapshot["tasks"]) == 4
+        assert "CSV Export" in last_env.payload.summary
+    finally:
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_plan_run_task_poll_inbound_streams_advance_and_abandon_remaining(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.planner import PlanManager
+
+    (temp_git_repo / "app.py").write_text("APP = 1\n", encoding="utf-8")
+    pm = PlanManager(redis_url)
+    plan = pm.create_plan(
+        goal="Multi-stage dashboard",
+        project="dash",
+        repo_root=str(temp_git_repo),
+        thread_id="thread_ctrl_1",
+        owner_id="u2",
+        auto_advance=False,
+        tasks=[
+            {"task_id": "ctrl-one-3001", "title": "Stage 1", "prompt": "Build base", "stage": "done", "depends_on": []},
+            {"task_id": "ctrl-two-3002", "title": "Stage 2 API", "prompt": "Build Stage 2 API", "stage": "planned", "depends_on": ["ctrl-one-3001"], "mode": "single"},
+            {"task_id": "ctrl-thr-3003", "title": "Stage 3 UI", "prompt": "Build Stage 3 UI", "stage": "planned", "depends_on": ["ctrl-two-3002"], "mode": "single"},
+            {"task_id": "ctrl-fou-3004", "title": "Stage 4 Docs", "prompt": "Write docs", "stage": "planned", "depends_on": ["ctrl-thr-3003"], "mode": "single"},
+        ],
+    )
+    plan_id = plan["plan_id"]
+    executed_tasks: list[str] = []
+
+    async def fake_agy(
+        self: HostCoordinator,
+        prompt: str,
+        worktree: Any,
+        task_id: str,
+        track: str,
+        resume_session_id: str | None = None,
+    ) -> tuple[int, str, str]:
+        executed_tasks.append(task_id)
+        (worktree.path / f"{task_id}.py").write_text("DONE = True\n", encoding="utf-8")
+        return 0, f"Completed {task_id}.", f"agy-{task_id}"
+
+    async def fake_draft_pr(self: HostCoordinator, *_a: Any, **_kw: Any) -> dict[str, str]:
+        return {"url": "https://github.com/org/repo/pull/802"}
+
+    monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: "/bin/agy"))
+    monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: None))
+    monkeypatch.setattr(HostCoordinator, "run_antigravity_streaming", fake_agy)
+    monkeypatch.setattr(HostCoordinator, "run_repo_tests", lambda self, _r, _w: None)
+    monkeypatch.setattr(HostCoordinator, "_ensure_draft_pr", fake_draft_pr)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    try:
+        await coord.fast_forward_inbound_groups()
+        # 1) Mission Control publishes plan_run_task onto discord:inbound:{stage2_tid}
+        # poll_inbound_streams discovers & executes it without deadlocking when target_task_id == env.task_id!
+        await bus.publish(
+            bus.discord_inbound_stream("ctrl-two-3002"),
+            TaskEventEnvelope(
+                task_id="ctrl-two-3002",
+                track="coordinator",
+                source="swarm",
+                kind="directive",
+                actor=EventActor(type="human", id="u2"),
+                payload=EventPayload(
+                    summary="Run Stage 2 now",
+                    command="plan_run_task",
+                    plan_id=plan_id,
+                    target_task_id="ctrl-two-3002",
+                    repo_root=str(temp_git_repo),
+                ),
+            ),
+        )
+        count = await coord.poll_inbound_streams(run_inline=True)
+        assert count == 1
+        await coord.drain_background_tasks()
+
+        # Polling again must NOT re-execute the already-handled directive
+        await coord.poll_inbound_streams(run_inline=True)
+        await coord.drain_background_tasks()
+        assert executed_tasks == ["ctrl-two-3002"]
+
+        p_after_run = pm.get_plan(plan_id)
+        assert p_after_run is not None
+        by_id = {t["task_id"]: t for t in p_after_run["tasks"]}
+        assert by_id["ctrl-two-3002"]["stage"] == "in_review"
+        assert await bus.client.hget("discord:threads", "ctrl-two-3002") == "thread_ctrl_1"
+
+        # 2) plan_advance while Stage 2 is still in_review (not done) -> no ready tasks yet
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id="ctrl-one-3001",
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u2"),
+                payload=EventPayload(summary="advance", command="plan_advance", plan_id=plan_id),
+            )
+        )
+        await coord.drain_background_tasks()
+        assert executed_tasks == ["ctrl-two-3002"]
+
+        # Mark Stage 2 done, then plan_advance launches Stage 3!
+        pm.sync_task_stage("ctrl-two-3002", "done")
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id="ctrl-two-3002",
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u2"),
+                payload=EventPayload(summary="advance", command="plan_advance", plan_id=plan_id),
+            )
+        )
+        await coord.drain_background_tasks()
+        assert executed_tasks == ["ctrl-two-3002", "ctrl-thr-3003"]
+
+        # 3) plan_abandon_remaining abandons Stage 4 (only remaining planned task) and emits snapshot
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id="ctrl-thr-3003",
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u2"),
+                payload=EventPayload(
+                    summary="Scope complete for V1",
+                    command="plan_abandon_remaining",
+                    plan_id=plan_id,
+                ),
+            )
+        )
+        p_final = pm.get_plan(plan_id)
+        assert p_final is not None
+        final_by_id = {t["task_id"]: t for t in p_final["tasks"]}
+        assert final_by_id["ctrl-fou-3004"]["stage"] == "abandoned"
+        assert final_by_id["ctrl-thr-3003"]["stage"] == "in_review"
+
+        out_entries = await bus.client.xrange(bus.discord_outbound_stream("ctrl-thr-3003"), "-", "+")
+        abandon_env = TaskEventEnvelope.from_json(out_entries[-1][1]["envelope"])
+        assert abandon_env.payload.plan_id == plan_id
+        assert abandon_env.payload.plan_snapshot is not None
+        assert "Abandoned remaining planned tasks" in abandon_env.payload.summary
+    finally:
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_kill_on_plan_task_syncs_killed_and_replans_without_auto_advance(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.planner import PlanManager
+
+    pm = PlanManager(redis_url)
+    wt_mgr = WorktreeManager(temp_git_repo)
+    wt_mgr.create_worktree("kill-stg1-4001", "track-main")
+    plan = pm.create_plan(
+        goal="Experimental flow",
+        project="exp",
+        repo_root=str(temp_git_repo),
+        thread_id="thread_kill_plan",
+        auto_advance=True,
+        tasks=[
+            {"task_id": "kill-stg1-4001", "title": "Stage 1", "prompt": "Try approach A", "stage": "in_review", "depends_on": []},
+            {"task_id": "kill-stg2-4002", "title": "Stage 2", "prompt": "Follow up", "stage": "planned", "depends_on": ["kill-stg1-4001"]},
+        ],
+    )
+    plan_id = plan["plan_id"]
+    replan_calls: list[str] = []
+
+    def fake_replan(p: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        replan_calls.append(str(kw.get("trigger_reason") or ""))
+        return {
+            "summary": "Adjusted Stage 2 after Stage 1 kill.",
+            "mutations": [
+                {"op": "update_task", "task_id": "kill-stg2-4002", "prompt": "Standalone fallback implementation"},
+            ],
+            "mode": "heuristic",
+        }
+
+    monkeypatch.setattr("orchestrator.coordinator.replan_remaining_tasks", fake_replan)
+    monkeypatch.setattr("orchestrator.coordinator.shutil.which", lambda _name: None)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    try:
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id="kill-stg1-4001",
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(
+                    summary="Approach A had poor latency",
+                    command="kill",
+                    reason="Approach A had poor latency",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        await coord.drain_background_tasks()
+
+        assert replan_calls == ["task_killed"]
+        updated = pm.get_plan(plan_id)
+        assert updated is not None
+        by_id = {t["task_id"]: t for t in updated["tasks"]}
+        assert by_id["kill-stg1-4001"]["stage"] == "killed"
+        # Mutated by replanner, and NOT auto-dispatched on kill
+        assert by_id["kill-stg2-4002"]["stage"] == "planned"
+        assert by_id["kill-stg2-4002"]["prompt"] == "Standalone fallback implementation"
+        assert await bus.client.xlen(bus.discord_inbound_stream("kill-stg2-4002")) == 0
+    finally:
+        await bus.close()

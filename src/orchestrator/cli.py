@@ -34,6 +34,7 @@ async def _run_discord_bridge(config: OrchestratorConfig) -> None:
         await asyncio.gather(
             gw.run_forever(stop_event=stop_event),
             gw.run_outbound_pump(stop_event=stop_event),
+            coord.run_inbound_loop(stop_event=stop_event),
         )
     finally:
         stop_event.set()

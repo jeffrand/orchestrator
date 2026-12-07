@@ -68,6 +68,8 @@ IC1_JSON_SCHEMA: dict[str, Any] = {
                 "changelog": {"type": ["object", "null"]},
                 "clarify_first": {"type": ["boolean", "null"]},
                 "clarify_plan": {"type": ["object", "null"]},
+                "plan_id": {"type": ["string", "null"]},
+                "plan_snapshot": {"type": ["object", "null"]},
             },
         },
         "timestamp_utc": {"type": "string", "minLength": 10},
@@ -196,6 +198,8 @@ class EventPayload(BaseModel):
     changelog: dict[str, Any] | None = None
     clarify_first: bool | None = None
     clarify_plan: dict[str, Any] | None = None
+    plan_id: str | None = None
+    plan_snapshot: dict[str, Any] | None = None
 
     @field_validator("details_path")
     @classmethod
@@ -309,6 +313,8 @@ class RedisEventBus:
                 meta_updates["project"] = str(extra["project"])
             if extra.get("pr_url"):
                 meta_updates["pr_url"] = str(extra["pr_url"])
+            if envelope.payload.plan_id:
+                meta_updates["plan_id"] = envelope.payload.plan_id
             await self.client.hset(f"discord:task_meta:{tid}", mapping=meta_updates)
             await self.client.publish(
                 "orchestrator:events",

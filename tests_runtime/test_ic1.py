@@ -95,3 +95,63 @@ async def test_redis_event_bus_roundtrip_and_ack(redis_url: str) -> None:
         assert acked == 1
     finally:
         await bus.close()
+
+
+def test_ic1_plan_fields_validation_and_backwards_compat() -> None:
+    tid = generate_task_id(prompt="build stage one api")
+    # Backwards compatibility: omitting plan_id and plan_snapshot
+    legacy = TaskEventEnvelope(
+        task_id=tid,
+        source="swarm",
+        kind="status",
+        actor=EventActor(type="agent", id="coord"),
+        payload=EventPayload(summary="Legacy payload without plan fields"),
+    )
+    legacy_rt = TaskEventEnvelope.from_json(legacy.to_json())
+    assert legacy_rt.payload.plan_id is None
+    assert legacy_rt.payload.plan_snapshot is None
+
+    # With plan_id and plan_snapshot
+    snap = {
+        "plan_id": "plan-cafe-finder-1a2b",
+        "status": "active",
+        "version": 2,
+        "tasks": [{"task_id": tid, "stage": "in_progress"}],
+    }
+    planned = TaskEventEnvelope(
+        task_id=tid,
+        source="swarm",
+        kind="status",
+        actor=EventActor(type="agent", id="coord"),
+        payload=EventPayload(
+            summary="Started Stage 1 of Living Plan",
+            plan_id="plan-cafe-finder-1a2b",
+            plan_snapshot=snap,
+        ),
+    )
+    planned_rt = TaskEventEnvelope.from_json(planned.to_json())
+    assert planned_rt.payload.plan_id == "plan-cafe-finder-1a2b"
+    assert planned_rt.payload.plan_snapshot == snap
+
+
+@pytest.mark.asyncio
+async def test_redis_event_bus_persists_plan_id_in_task_meta(redis_url: str) -> None:
+    bus = RedisEventBus(redis_url)
+    try:
+        tid = generate_task_id(prompt="stage two workflows")
+        stream = bus.discord_outbound_stream(tid)
+        env = TaskEventEnvelope(
+            task_id=tid,
+            source="swarm",
+            kind="status",
+            actor=EventActor(type="agent", id="coord"),
+            payload=EventPayload(
+                summary="Stage 2 started",
+                plan_id="plan-demo-a1b2",
+            ),
+        )
+        await bus.publish(stream, env)
+        meta = await bus.client.hgetall(f"discord:task_meta:{tid}")
+        assert meta.get("plan_id") == "plan-demo-a1b2"
+    finally:
+        await bus.close()

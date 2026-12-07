@@ -404,3 +404,147 @@ async def test_approve_resolves_ops_incident_and_stops_task_preview(
         assert updated["pr_url"] == "https://github.com/org/repo/pull/88"
     finally:
         await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_approve_on_plan_stage_one_syncs_done_replans_and_auto_dispatches_stage_two(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.planner import PlanManager
+
+    s1_tid = "plan-s1-5001"
+    s2_tid = "plan-s2-5002"
+    s3_tid = "plan-s3-5003"
+    (temp_git_repo / "app.py").write_text("APP = True\n", encoding="utf-8")
+
+    wt_mgr = WorktreeManager(temp_git_repo)
+    h1 = wt_mgr.create_worktree(s1_tid, "track-main")
+    (h1.path / "models.py").write_text("MODEL = 1\n", encoding="utf-8")
+
+    pm = PlanManager(redis_url)
+    plan = pm.create_plan(
+        goal="Build full-stack prompt directory with voting and UI",
+        project="prompt-dir",
+        repo_root=str(temp_git_repo),
+        thread_id="thread_plan_auto_1",
+        owner_id="owner_auto_1",
+        auto_advance=True,
+        tasks=[
+            {"task_id": s1_tid, "title": "Stage 1 Models", "prompt": "Create prompt models", "stage": "in_review", "depends_on": [], "mode": "single"},
+            {"task_id": s2_tid, "title": "Stage 2 Voting", "prompt": "Add voting endpoints", "stage": "planned", "depends_on": [s1_tid], "mode": "single"},
+            {"task_id": s3_tid, "title": "Stage 3 UI", "prompt": "Build responsive UI", "stage": "planned", "depends_on": [s2_tid], "mode": "single"},
+        ],
+    )
+    plan_id = plan["plan_id"]
+
+    replan_calls: list[dict[str, Any]] = []
+    stage2_runner_calls: list[dict[str, Any]] = []
+
+    def fake_replan(p: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        replan_calls.append({"plan_id": p["plan_id"], **kw})
+        return {
+            "summary": "Refined Stage 2 prompt to reuse new models.py schema.",
+            "mutations": [
+                {
+                    "op": "update_task",
+                    "task_id": s2_tid,
+                    "prompt": "Add voting endpoints using models.py from Stage 1.",
+                }
+            ],
+            "mode": "heuristic",
+        }
+
+    def fake_subprocess_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["pr", "view"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"url": "https://github.com/org/repo/pull/901", "isDraft": True, "state": "OPEN"}),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    async def fake_agy(
+        self: HostCoordinator,
+        prompt: str,
+        worktree: Any,
+        task_id: str,
+        track: str,
+        resume_session_id: str | None = None,
+    ) -> tuple[int, str, str]:
+        stage2_runner_calls.append({"task_id": task_id, "prompt": prompt})
+        (worktree.path / "voting.py").write_text("VOTES = {}\n", encoding="utf-8")
+        return 0, "Implemented Stage 2 voting endpoints.", "agy-plan-s2"
+
+    async def fake_draft_pr(self: HostCoordinator, *_a: Any, **_kw: Any) -> dict[str, str]:
+        return {"url": "https://github.com/org/repo/pull/902"}
+
+    monkeypatch.setattr("orchestrator.coordinator.replan_remaining_tasks", fake_replan)
+    monkeypatch.setattr(WorktreeManager, "commit_and_push", lambda self, _t, _tr, _m: ("aaa1111", True))
+    monkeypatch.setattr("orchestrator.coordinator.shutil.which", lambda name: "/usr/bin/gh" if name == "gh" else None)
+    monkeypatch.setattr("orchestrator.coordinator.subprocess.run", fake_subprocess_run)
+    monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: "/bin/agy"))
+    monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: None))
+    monkeypatch.setattr(HostCoordinator, "run_antigravity_streaming", fake_agy)
+    monkeypatch.setattr(HostCoordinator, "run_repo_tests", lambda self, _r, _w: None)
+    monkeypatch.setattr(HostCoordinator, "_ensure_draft_pr", fake_draft_pr)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    try:
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=s1_tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="owner_auto_1"),
+                payload=EventPayload(
+                    summary="approve",
+                    command="approve",
+                    repo_root=str(temp_git_repo),
+                ),
+            )
+        )
+        await coord.drain_background_tasks()
+
+        # 1) Dynamic replan ran after Stage 1 merged
+        assert len(replan_calls) == 1
+        assert replan_calls[0]["trigger_reason"] == "task_done"
+
+        # 2) Plan synced Stage 1 done (with PR URL), applied mutation, and auto-dispatched Stage 2
+        updated = pm.get_plan(plan_id)
+        assert updated is not None
+        by_id = {t["task_id"]: t for t in updated["tasks"]}
+        assert by_id[s1_tid]["stage"] == "done"
+        assert by_id[s1_tid].get("pr_url") == "https://github.com/org/repo/pull/901"
+        assert "models.py from Stage 1" in by_id[s2_tid]["prompt"]
+        assert by_id[s2_tid]["stage"] == "in_review"
+        assert by_id[s2_tid].get("pr_url") == "https://github.com/org/repo/pull/902"
+        assert by_id[s3_tid]["stage"] == "planned"
+        assert len(updated["revisions"]) >= 2
+
+        # 3) Stage 2 directive published to discord:inbound:{s2_tid} & bound to SAME Initiative thread
+        s2_in = await bus.client.xrange(bus.discord_inbound_stream(s2_tid), "-", "+")
+        assert len(s2_in) == 1
+        s2_dir = TaskEventEnvelope.from_json(s2_in[0][1]["envelope"])
+        assert (s2_dir.payload.model_extra or {}).get("command") == "task"
+        assert (s2_dir.payload.model_extra or {}).get("clarified") is True
+        assert s2_dir.payload.plan_id == plan_id
+        assert await bus.client.hget("discord:threads", s2_tid) == "thread_plan_auto_1"
+
+        # 4) Stage 2 runner actually executed the replanned prompt
+        assert len(stage2_runner_calls) == 1
+        assert stage2_runner_calls[0]["task_id"] == s2_tid
+        assert "models.py from Stage 1" in stage2_runner_calls[0]["prompt"]
+
+        # 5) Stage 1 outbound stream emitted updated plan_snapshot card after approve verdict
+        s1_out = await bus.client.xrange(bus.discord_outbound_stream(s1_tid), "-", "+")
+        s1_envs = [TaskEventEnvelope.from_json(f["envelope"]) for _, f in s1_out]
+        assert any(e.kind == "verdict" and (e.payload.model_extra or {}).get("workflow_status") == "done" for e in s1_envs)
+        assert any(e.kind == "status" and e.payload.plan_snapshot is not None and e.payload.plan_id == plan_id for e in s1_envs)
+    finally:
+        await bus.close()

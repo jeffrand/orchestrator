@@ -11,6 +11,7 @@ from orchestrator.mention_router import (
     RoutedIntent,
     extract_task_id,
     infer_browser_verify,
+    is_plan_revision_intent,
     route_mention_intent,
     should_browser_verify,
     should_use_experiment_mode,
@@ -251,8 +252,8 @@ def test_helper_detectors():
     assert should_browser_verify("just add unit tests") is False
     assert should_use_experiment_mode("run an A/B experiment on checkout UI") is True
     assert should_use_experiment_mode("fix typo in README") is False
-    assert len(SUPPORTED_COMMANDS) == 12
-    assert {"explore", "heal"}.issubset(SUPPORTED_COMMANDS)
+    assert len(SUPPORTED_COMMANDS) == 14
+    assert {"explore", "heal", "plan", "plan_revise"}.issubset(SUPPORTED_COMMANDS)
 
 
 def test_llm_classifier_direct_json_and_flag_preservation(monkeypatch: pytest.MonkeyPatch):
@@ -465,3 +466,85 @@ def test_llm_classifier_passes_greenfield_and_spec_context_and_tristate_bv(monke
     )
     assert skipped.command == "task"
     assert skipped.options["browser_verify"] is False
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_goal_substr"),
+    [
+        ("plan out a prompt directory with voting and search", "prompt directory with voting"),
+        ("create a plan for building a habit tracker web app", "habit tracker web app"),
+        ("break down a SaaS analytics dashboard into tasks", "SaaS analytics dashboard"),
+        ("plan: build auth, billing, and admin dashboard", "build auth, billing, and admin dashboard"),
+        ("plan a multi-tenant notes app", "multi-tenant notes app"),
+    ],
+)
+def test_heuristic_channel_plan_routing(text: str, expected_goal_substr: str):
+    intent = route_mention_intent(
+        text,
+        in_thread=False,
+        project_name="demo",
+        use_llm=False,
+    )
+    assert intent.command == "plan"
+    assert intent.method == "heuristic"
+    assert intent.confidence >= 0.9
+    assert expected_goal_substr in intent.options["goal"]
+    assert intent.options["auto_advance"] is True
+
+    # Non-plan build requests still fall through to task
+    non_plan = route_mention_intent(
+        "build a task planner app",
+        in_thread=False,
+        project_name="demo",
+        use_llm=False,
+    )
+    assert non_plan.command == "task"
+
+
+def test_heuristic_plan_manual_advance_flag():
+    intent = route_mention_intent(
+        "plan out checkout redesign without auto-advance",
+        in_thread=False,
+        project_name="demo",
+        use_llm=False,
+    )
+    assert intent.command == "plan"
+    assert intent.options["auto_advance"] is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "drop stage 2",
+        "drop stage 3 and add CSV export",
+        "abandon task voting-a1b2",
+        "skip voting and add CSV export",
+        "revise the plan to include OAuth",
+        "change the plan: drop billing",
+        "add a follow-up task for dark mode",
+    ],
+)
+def test_heuristic_thread_plan_revise_routing(text: str):
+    assert is_plan_revision_intent(text) is True
+    intent = route_mention_intent(
+        text,
+        in_thread=True,
+        task_id="stage1-a1b2",
+        project_name="demo",
+        use_llm=False,
+    )
+    assert intent.command == "plan_revise"
+    assert intent.method == "heuristic"
+    assert intent.confidence >= 0.9
+    assert intent.options["task_id"] == "stage1-a1b2"
+    assert intent.options["feedback"] == text
+
+
+def test_thread_non_plan_precedence_preserved():
+    # Existing steer / approve / kill / preview behavior in threads must remain intact
+    assert route_mention_intent("looks good, merge it", in_thread=True, task_id="t-1234", use_llm=False).command == "approve"
+    assert route_mention_intent("abandon spike", in_thread=True, task_id="t-1234", use_llm=False).command == "kill"
+    assert route_mention_intent("drop this because it failed", in_thread=True, task_id="t-1234", use_llm=False).command == "kill"
+    assert route_mention_intent("stop preview", in_thread=True, task_id="t-1234", use_llm=False).command == "preview"
+    assert route_mention_intent("make the header sticky", in_thread=True, task_id="t-1234", use_llm=False).command == "steer"
+

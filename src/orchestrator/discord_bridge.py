@@ -32,8 +32,19 @@ from orchestrator.ic1 import (
     infer_task_name,
     open_artifact_nofollow,
 )
-from orchestrator.mention_router import RoutedIntent, route_mention_intent, strip_bot_mention
+from orchestrator.mention_router import (
+    RoutedIntent,
+    is_plan_revision_intent,
+    route_mention_intent,
+    strip_bot_mention,
+)
 from orchestrator.ops_healer import OpsHealer
+from orchestrator.planner import (
+    TASK_PLANS_REDIS_KEY,
+    THREAD_PLANS_REDIS_KEY,
+    PlanManager,
+    format_plan_card_markdown,
+)
 from orchestrator.preview import PREVIEWS_REDIS_KEY, PreviewManager, ensure_preview_config
 from orchestrator.projects import ProjectConfig, ProjectRegistry
 
@@ -84,6 +95,30 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
             {
                 "name": "clarify",
                 "description": "Ask clarifying questions before building (auto on empty repos)",
+                "type": 5,
+                "required": False,
+            },
+        ],
+    },
+    {
+        "name": "plan",
+        "description": "Decompose an initiative goal into a Living Task Graph and execute stage-by-stage",
+        "options": [
+            {
+                "name": "goal",
+                "description": "Initiative goal to decompose into a Living Task Graph",
+                "type": 3,
+                "required": True,
+            },
+            {
+                "name": "project",
+                "description": "Project name (defaults to channel project)",
+                "type": 3,
+                "required": False,
+            },
+            {
+                "name": "auto_advance",
+                "description": "Automatically start the next unblocked task after each stage merges",
                 "type": 5,
                 "required": False,
             },
@@ -692,6 +727,7 @@ class DiscordGatewayClient:
             "- `/project-add name:<name> [repo:<path>]` — Create `#proj-<name>` channel & bind/init repo\n"
             "- `/projects` — List registered project channels and repo paths\n"
             "- `/explore goal:<idea> [project:<name>]` — Spin up 2 clickable throwaway prototypes (Option A vs B) on live URLs before production code\n"
+            "- `/plan goal:<text> [project:<name>] [auto_advance:true|false]` — Decompose an initiative into a Living Task Graph and run stage-by-stage\n"
             "- `/task prompt:<text> [mode: experiment] [browser_verify: true]` — Create a task thread, isolated worktree, optional 2-track A/B experiment, and live UX/browser verification\n"
             "- `/heal error:<symptom> [project:<name>]` — Record an ops incident and trigger an auto-repro + regression-test + fix PR\n"
             "- `/status [task_id]` — Check active worktree and task status\n"
@@ -1347,6 +1383,331 @@ class DiscordGatewayClient:
         proj_label = f" (project `{resolved_proj_name}`)" if resolved_proj_name else ""
         return env, f"🩹 Recorded incident `{incident_id}` and started `/heal` (`{task_id}`){proj_label}{thread_link}."
 
+    async def _get_plan(self, plan_id: str) -> dict[str, Any] | None:
+        clean_pid = (plan_id or "").strip()
+        if not clean_pid:
+            return None
+        try:
+            mgr = PlanManager(self.config.redis_url)
+            return await asyncio.to_thread(mgr.get_plan, clean_pid)
+        except Exception:
+            return None
+
+    async def _find_plan_for_task(self, task_id: str) -> dict[str, Any] | None:
+        clean_tid = (task_id or "").strip()
+        if not clean_tid:
+            return None
+        try:
+            plan_id = await self.bus.client.hget(TASK_PLANS_REDIS_KEY, clean_tid)
+            if not plan_id:
+                return None
+            return await self._get_plan(str(plan_id))
+        except Exception:
+            return None
+
+    async def _find_plan_for_thread(self, thread_id: str) -> dict[str, Any] | None:
+        clean_th = (thread_id or "").strip()
+        if not clean_th:
+            return None
+        try:
+            plan_id = await self.bus.client.hget(THREAD_PLANS_REDIS_KEY, clean_th)
+            if not plan_id:
+                return None
+            return await self._get_plan(str(plan_id))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _select_plan_active_task_id(plan: dict[str, Any] | None) -> str | None:
+        if not isinstance(plan, dict):
+            return None
+        raw_tasks = [t for t in (plan.get("tasks") or []) if isinstance(t, dict) and t.get("task_id")]
+        if not raw_tasks:
+            return None
+        tasks = sorted(raw_tasks, key=lambda t: int(t.get("order") or 0))
+        primary_stages = {"in_progress", "in_review", "waiting_for_input"}
+        primary = [t for t in tasks if str(t.get("stage") or "").strip().lower() in primary_stages]
+        if primary:
+            return str(primary[-1]["task_id"])
+        secondary_stages = {"in_testing", "re_integrating", "blocked", "pending"}
+        secondary = [t for t in tasks if str(t.get("stage") or "").strip().lower() in secondary_stages]
+        if secondary:
+            return str(secondary[-1]["task_id"])
+        return str(tasks[-1]["task_id"])
+
+    @staticmethod
+    def _plan_has_planned_tasks(plan: dict[str, Any] | None) -> bool:
+        if not isinstance(plan, dict):
+            return False
+        return any(
+            isinstance(t, dict) and str(t.get("stage") or "").strip().lower() == "planned"
+            for t in (plan.get("tasks") or [])
+        )
+
+    @staticmethod
+    def _next_planned_stage_label(plan: dict[str, Any] | None, current_task_id: str) -> str | None:
+        if not isinstance(plan, dict):
+            return None
+        tasks = sorted(
+            [t for t in (plan.get("tasks") or []) if isinstance(t, dict)],
+            key=lambda t: int(t.get("order") or 0),
+        )
+        stage_by_id = {str(t.get("task_id") or ""): str(t.get("stage") or "planned").strip().lower() for t in tasks}
+        planned = [t for t in tasks if str(t.get("stage") or "").strip().lower() == "planned"]
+        if not planned:
+            return None
+        chosen = planned[0]
+        for cand in planned:
+            deps = [str(d) for d in (cand.get("depends_on") or []) if str(d).strip()]
+            if all(
+                d == current_task_id or d not in stage_by_id or stage_by_id[d] in {"done", "abandoned"}
+                for d in deps
+            ):
+                chosen = cand
+                break
+        order = chosen.get("order")
+        title = str(chosen.get("title") or chosen.get("task_id") or "").strip()
+        if order:
+            return f"Stage {order}: {title}"
+        return title or None
+
+    async def _resolve_thread_context(self, channel_id: str) -> tuple[str | None, dict[str, Any] | None]:
+        """Resolve (active_task_id, plan) for a Discord thread, supporting 1 thread -> N tasks."""
+        plan = await self._find_plan_for_thread(channel_id)
+        tracked_tid = self.tracked_threads.get(channel_id)
+        if plan is None and tracked_tid:
+            plan = await self._find_plan_for_task(tracked_tid)
+        if plan is not None:
+            resolved_tid = self._select_plan_active_task_id(plan) or tracked_tid
+            if resolved_tid:
+                self.task_threads[resolved_tid] = channel_id
+                self.tracked_threads[channel_id] = resolved_tid
+            return resolved_tid, plan
+        return tracked_tid, None
+
+    async def _dispatch_plan(
+        self,
+        *,
+        channel_id: str,
+        user_id: str,
+        goal: str,
+        project_name: str | None = None,
+        auto_advance: bool = True,
+        raw_action: str | None = None,
+    ) -> tuple[TaskEventEnvelope | None, str]:
+        clean_goal = (goal or "").strip()
+        if not clean_goal:
+            return None, "Provide a `goal` describing the initiative to decompose into a Living Plan."
+        resolved_proj, resolved_proj_name, resolved_repo = self._resolve_project_for_command(channel_id, project_name)
+        auto_advance_val = bool(auto_advance)
+
+        task_id = generate_task_id(prompt=clean_goal)
+        _, inferred_title = infer_task_name(clean_goal)
+        self.task_titles[task_id] = inferred_title
+        await self.bus.client.hset("discord:task_titles", task_id, inferred_title)
+        if user_id != "unknown":
+            self.task_owners[task_id] = user_id
+            await self.bus.client.hset("discord:task_owners", task_id, user_id)
+        if resolved_proj_name:
+            proj_stored = resolved_proj.name if resolved_proj else resolved_proj_name
+            self.task_projects[task_id] = proj_stored
+            await self.bus.client.hset("discord:task_projects", task_id, proj_stored)
+
+        target_channel = resolved_proj.channel_id if resolved_proj else channel_id
+        is_forum = (resolved_proj.channel_type == "forum") if resolved_proj else False
+        thread = await self.rest.create_task_thread(
+            channel_id=target_channel,
+            task_id=task_id,
+            title=f"🗺️ Plan: {inferred_title}"[:100],
+            initial_message=(
+                f"🗺️ Starting Living Plan **{inferred_title}** (`{task_id}`) for <@{user_id}> "
+                f"(auto-advance: `{'on' if auto_advance_val else 'off'}`):\n> {clean_goal[:300]}"
+            ),
+            is_forum=is_forum,
+        )
+        tid_str = str(thread.get("id", ""))
+        thread_link = ""
+        if tid_str:
+            self.tracked_threads[tid_str] = task_id
+            self.task_threads[task_id] = tid_str
+            await self.bus.client.hset("discord:threads", task_id, tid_str)
+            thread_link = f" -> <#{tid_str}>"
+
+        wrapped = wrap_untrusted_input(clean_goal, user_id=user_id)
+        plan_opts: dict[str, Any] = {
+            "goal": clean_goal,
+            "auto_advance": auto_advance_val,
+        }
+        if resolved_proj_name:
+            plan_opts["project"] = resolved_proj.name if resolved_proj else resolved_proj_name
+
+        payload_kwargs: dict[str, Any] = {
+            "summary": wrapped,
+            "command": "plan",
+            "options": plan_opts,
+            "project": resolved_proj.name if resolved_proj else (resolved_proj_name or None),
+            "repo_root": str(resolved_repo),
+            "runner": "auto",
+            "mode": "auto",
+        }
+        if raw_action is not None:
+            payload_kwargs["raw_action"] = raw_action
+
+        env = TaskEventEnvelope(
+            task_id=task_id,
+            track="coordinator",
+            source="discord",
+            kind="directive",
+            actor=EventActor(type="human", id=user_id),
+            payload=EventPayload(**payload_kwargs),
+        )
+        await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
+        if self.on_inbound is not None:
+            asyncio.create_task(self.on_inbound(env))
+        proj_label = f" (project `{resolved_proj.name}`)" if resolved_proj else (f" (project `{resolved_proj_name}`)" if resolved_proj_name else "")
+        return env, f"🗺️ Started Living Plan (`{task_id}`){proj_label}{thread_link}."
+
+    async def _dispatch_plan_command(
+        self,
+        *,
+        plan_id: str,
+        command: str,
+        user_id: str,
+        channel_id: str,
+        summary_text: str,
+        feedback: str | None = None,
+        raw_action: str | None = None,
+        anchor_task_id: str | None = None,
+    ) -> TaskEventEnvelope:
+        plan = await self._get_plan(plan_id) if plan_id else None
+        target_tid = (
+            (anchor_task_id or "").strip()
+            or self._select_plan_active_task_id(plan)
+            or self.tracked_threads.get(channel_id, "")
+            or generate_task_id(prompt=plan_id or command)
+        )
+        proj, resolved_repo = self._resolve_task_project_and_repo(target_tid, channel_id)
+        proj_name = (
+            (str(plan.get("project") or "").strip() if isinstance(plan, dict) else "")
+            or (proj.name if proj else self.task_projects.get(target_tid))
+            or None
+        )
+        if isinstance(plan, dict) and plan.get("repo_root"):
+            resolved_repo = Path(str(plan["repo_root"]))
+
+        opts: dict[str, Any] = {}
+        if plan_id:
+            opts["plan_id"] = plan_id
+        if feedback is not None:
+            opts["feedback"] = feedback
+
+        payload_kwargs: dict[str, Any] = {
+            "summary": summary_text,
+            "command": command,
+            "plan_id": plan_id or None,
+            "options": opts,
+            "project": proj_name,
+            "repo_root": str(resolved_repo),
+        }
+        if raw_action is not None:
+            payload_kwargs["raw_action"] = raw_action
+
+        env = TaskEventEnvelope(
+            task_id=target_tid,
+            track="coordinator",
+            source="discord",
+            kind="directive",
+            actor=EventActor(type="human", id=user_id),
+            payload=EventPayload(**payload_kwargs),
+        )
+        await self.bus.publish(self.bus.discord_inbound_stream(target_tid), env)
+        if self.on_inbound is not None:
+            asyncio.create_task(self.on_inbound(env))
+        return env
+
+    async def _handle_plan_action_interaction(
+        self,
+        *,
+        interaction_id: str,
+        interaction_token: str,
+        channel_id: str,
+        user_id: str,
+        plan_id: str,
+        command: str,
+        summary_text: str,
+        feedback: str | None = None,
+        raw_action: str | None = None,
+        confirmation: str = "",
+    ) -> TaskEventEnvelope | None:
+        await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
+        clean_pid = (plan_id or "").strip()
+        if not clean_pid:
+            await self.rest.edit_original_interaction(
+                interaction_token,
+                f"Missing `plan_id` for `{command}`.",
+            )
+            return None
+        env = await self._dispatch_plan_command(
+            plan_id=clean_pid,
+            command=command,
+            user_id=user_id,
+            channel_id=channel_id,
+            summary_text=summary_text,
+            feedback=feedback,
+            raw_action=raw_action,
+        )
+        await self.rest.edit_original_interaction(
+            interaction_token,
+            confirmation or f"Dispatched `{command}` for `{clean_pid}` (`{env.task_id}`).",
+        )
+        return env
+
+    async def _handle_thread_reply(
+        self,
+        data: dict[str, Any],
+        channel_id: str,
+        task_id: str,
+        thread_plan: dict[str, Any] | None = None,
+    ) -> TaskEventEnvelope | None:
+        author = data.get("author", {})
+        user_id = str(author.get("id", "unknown"))
+        raw_content = str(data.get("content", ""))
+        wrapped = wrap_untrusted_input(raw_content, user_id=user_id)
+
+        if self._plan_has_planned_tasks(thread_plan) and is_plan_revision_intent(raw_content):
+            plan_id = str((thread_plan or {}).get("plan_id") or "")
+            return await self._dispatch_plan_command(
+                plan_id=plan_id,
+                command="plan_revise",
+                user_id=user_id,
+                channel_id=channel_id,
+                summary_text=wrapped,
+                feedback=raw_content.strip(),
+                raw_action="thread_reply",
+                anchor_task_id=task_id,
+            )
+
+        proj, resolved_repo = self._resolve_task_project_and_repo(task_id, channel_id)
+        plan_id_val = str(thread_plan.get("plan_id") or "") if isinstance(thread_plan, dict) else ""
+        env = TaskEventEnvelope(
+            task_id=task_id,
+            track="coordinator",
+            source="discord",
+            kind="directive",
+            actor=EventActor(type="human", id=user_id),
+            payload=EventPayload(
+                summary=wrapped,
+                raw_action="thread_reply",
+                plan_id=plan_id_val or None,
+                project=proj.name if proj else self.task_projects.get(task_id),
+                repo_root=str(resolved_repo),
+            ),
+        )
+        await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
+        if self.on_inbound is not None:
+            asyncio.create_task(self.on_inbound(env))
+        return env
+
     async def _handle_bot_mention(self, data: dict[str, Any]) -> TaskEventEnvelope | None:
         author = data.get("author", {})
         user_id = str(author.get("id", "unknown"))
@@ -1367,10 +1728,12 @@ class DiscordGatewayClient:
             )
             return None
 
-        thread_task_id = self.tracked_threads.get(channel_id)
+        thread_task_id, thread_plan = await self._resolve_thread_context(channel_id)
         project = self.projects.get_by_channel(channel_id)
         if project is None and thread_task_id:
-            pname = self.task_projects.get(thread_task_id)
+            pname = self.task_projects.get(thread_task_id) or (
+                str(thread_plan.get("project") or "") if isinstance(thread_plan, dict) else ""
+            )
             if pname:
                 for item in self.projects.list_projects():
                     if item.name == pname:
@@ -1447,6 +1810,50 @@ class DiscordGatewayClient:
             await self.rest.post_message(
                 channel_id,
                 f"🤖 Routed @mention -> `/heal` — {reply_text}" if env else reply_text,
+            )
+            return env
+        if cmd_name == "plan":
+            goal = str(options.get("goal") or options.get("prompt") or cleaned_text).strip()
+            proj_opt = str(options.get("project") or "").strip() or None
+            raw_aa = options.get("auto_advance")
+            auto_advance = True if raw_aa is None else bool(raw_aa)
+            env, reply_text = await self._dispatch_plan(
+                channel_id=channel_id,
+                user_id=user_id,
+                goal=goal,
+                project_name=proj_opt,
+                auto_advance=auto_advance,
+                raw_action="bot_mention",
+            )
+            await self.rest.post_message(
+                channel_id,
+                f"🤖 Routed @mention -> `/plan` — {reply_text}" if env else reply_text,
+            )
+            return env
+        if cmd_name == "plan_revise" or (
+            cmd_name == "steer"
+            and self._plan_has_planned_tasks(thread_plan)
+            and is_plan_revision_intent(cleaned_text)
+        ):
+            feedback_text = str(options.get("feedback") or options.get("message") or cleaned_text).strip()
+            resolved_plan = thread_plan
+            if resolved_plan is None and thread_task_id:
+                resolved_plan = await self._find_plan_for_task(thread_task_id)
+            plan_id = str((resolved_plan or {}).get("plan_id") or options.get("plan_id") or "").strip()
+            env = await self._dispatch_plan_command(
+                plan_id=plan_id,
+                command="plan_revise",
+                user_id=user_id,
+                channel_id=channel_id,
+                summary_text=wrap_untrusted_input(feedback_text, user_id=user_id),
+                feedback=feedback_text,
+                raw_action="bot_mention",
+                anchor_task_id=str(options.get("task_id") or thread_task_id or "").strip() or None,
+            )
+            plan_note = f" on `{plan_id}`" if plan_id else ""
+            await self.rest.post_message(
+                channel_id,
+                f"🤖 Routed @mention -> `plan_revise`{plan_note} (`{env.task_id}`).",
             )
             return env
 
@@ -1584,7 +1991,7 @@ class DiscordGatewayClient:
             if self._is_bot_mention(data):
                 return await self._handle_bot_mention(data)
             channel_id = str(data.get("channel_id", ""))
-            task_id = self.tracked_threads.get(channel_id)
+            task_id, thread_plan = await self._resolve_thread_context(channel_id)
             if not task_id:
                 content = str(data.get("content") or "").strip()
                 if not content:
@@ -1641,26 +2048,7 @@ class DiscordGatewayClient:
                 if self.on_inbound is not None:
                     asyncio.create_task(self.on_inbound(env))
                 return env
-            user_id = str(author.get("id", "unknown"))
-            wrapped = wrap_untrusted_input(str(data.get("content", "")), user_id=user_id)
-            proj, resolved_repo = self._resolve_task_project_and_repo(task_id, channel_id)
-            env = TaskEventEnvelope(
-                task_id=task_id,
-                track="coordinator",
-                source="discord",
-                kind="directive",
-                actor=EventActor(type="human", id=user_id),
-                payload=EventPayload(
-                    summary=wrapped,
-                    raw_action="thread_reply",
-                    project=proj.name if proj else self.task_projects.get(task_id),
-                    repo_root=str(resolved_repo),
-                ),
-            )
-            await self.bus.publish(self.bus.discord_inbound_stream(task_id), env)
-            if self.on_inbound is not None:
-                asyncio.create_task(self.on_inbound(env))
-            return env
+            return await self._handle_thread_reply(data, channel_id, task_id, thread_plan)
 
         return None
 
@@ -1851,6 +2239,43 @@ class DiscordGatewayClient:
                     message_id=str((data.get("message") or {}).get("id") or "") or None,
                 )
                 return None
+            elif cid.startswith("orch_plan_advance:"):
+                plan_id = cid.split(":", 1)[1].strip()
+                return await self._handle_plan_action_interaction(
+                    interaction_id=interaction_id,
+                    interaction_token=interaction_token,
+                    channel_id=channel_id,
+                    user_id=user_id,
+                    plan_id=plan_id,
+                    command="plan_advance",
+                    summary_text="Run next ready stage in Living Plan",
+                    raw_action="plan_advance_button",
+                    confirmation=f"▶️ Advancing Living Plan `{plan_id}` to the next ready stage...",
+                )
+            elif cid.startswith("orch_plan_revise:"):
+                plan_id = cid.split(":", 1)[1].strip()
+                await self.rest.open_modal(
+                    interaction_id,
+                    interaction_token,
+                    custom_id=f"orch_plan_revise_modal:{plan_id}",
+                    title="Revise Living Plan",
+                    label="How should we revise the remaining stages?",
+                    placeholder="Drop stage 3, add dark mode toggle or CSV export...",
+                )
+                return None
+            elif cid.startswith("orch_plan_abandon:"):
+                plan_id = cid.split(":", 1)[1].strip()
+                return await self._handle_plan_action_interaction(
+                    interaction_id=interaction_id,
+                    interaction_token=interaction_token,
+                    channel_id=channel_id,
+                    user_id=user_id,
+                    plan_id=plan_id,
+                    command="plan_abandon_remaining",
+                    summary_text="Abandon remaining planned stages via Discord button",
+                    raw_action="plan_abandon_button",
+                    confirmation=f"🛑 Abandoning remaining planned stages for `{plan_id}`...",
+                )
             elif cid.startswith("orch_preview_"):
                 prefix_action, target_val = cid.split(":", 1) if ":" in cid else (cid, "")
                 action_map = {
@@ -1877,9 +2302,25 @@ class DiscordGatewayClient:
                 task_id = cid.split(":", 1)[1]
                 cmd_name = "kill"
                 options = {"reason": modal_val or "Killed via Discord button", "task_id": task_id}
+            elif cid.startswith("orch_plan_revise_modal:"):
+                plan_id = cid.split(":", 1)[1].strip()
+                feedback = modal_val or "Revise Living Plan"
+                return await self._handle_plan_action_interaction(
+                    interaction_id=interaction_id,
+                    interaction_token=interaction_token,
+                    channel_id=channel_id,
+                    user_id=user_id,
+                    plan_id=plan_id,
+                    command="plan_revise",
+                    summary_text=wrap_untrusted_input(feedback, user_id=user_id),
+                    feedback=feedback,
+                    raw_action="plan_revise_modal",
+                    confirmation=f"🗺️ Revising Living Plan `{plan_id}` with your feedback...",
+                )
 
-        if not task_id:
-            task_id = self.tracked_threads.get(channel_id, "")
+        if not task_id and cmd_name not in {"help", "project-add", "dashboard", "preview", "explore", "heal", "plan", "projects"}:
+            resolved_tid, _ = await self._resolve_thread_context(channel_id)
+            task_id = resolved_tid or ""
 
         if cmd_name == "help":
             await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
@@ -1985,6 +2426,22 @@ class DiscordGatewayClient:
                 user_id=user_id,
                 error_text=error_text,
                 project_name=proj_opt,
+            )
+            await self.rest.edit_original_interaction(interaction_token, reply_text)
+            return env
+
+        if cmd_name == "plan":
+            await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=False)
+            goal = str(options.get("goal") or "").strip()
+            proj_opt = str(options.get("project") or "").strip() or None
+            raw_aa = options.get("auto_advance")
+            auto_advance = True if raw_aa is None else bool(raw_aa)
+            env, reply_text = await self._dispatch_plan(
+                channel_id=channel_id,
+                user_id=user_id,
+                goal=goal,
+                project_name=proj_opt,
+                auto_advance=auto_advance,
             )
             await self.rest.edit_original_interaction(interaction_token, reply_text)
             return env
@@ -2510,6 +2967,84 @@ class DiscordGatewayClient:
                     return clamp_text("\n\n".join(blocks), 3200)
         return clamp_text(cls._sanitize_discord_text(fallback_summary), 3200)
 
+    def _build_plan_embed(
+        self,
+        plan_snapshot: dict[str, Any],
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Build a Living Plan embed and interactive buttons (Run Next Stage, Revise Plan, Abandon Remaining)."""
+        plan_id = str(plan_snapshot.get("plan_id") or "").strip()
+        tasks = sorted(
+            [t for t in (plan_snapshot.get("tasks") or []) if isinstance(t, dict)],
+            key=lambda t: int(t.get("order") or 0),
+        )
+        non_abandoned = [t for t in tasks if str(t.get("stage") or "planned").strip().lower() != "abandoned"]
+        done_count = sum(1 for t in non_abandoned if str(t.get("stage") or "").strip().lower() == "done")
+        total_count = len(non_abandoned) if non_abandoned else len(tasks)
+        abandoned_count = max(0, len(tasks) - len(non_abandoned))
+        has_planned = any(str(t.get("stage") or "").strip().lower() == "planned" for t in tasks)
+        plan_status = str(plan_snapshot.get("status") or "active").strip().lower()
+        is_completed = plan_status == "completed" or (
+            total_count > 0 and done_count == total_count and not has_planned
+        )
+        color = 0x3FB950 if is_completed else 0x6366F1
+
+        markdown = format_plan_card_markdown(plan_snapshot)
+        description = clamp_text(markdown, 4096)
+
+        pname = str(plan_snapshot.get("project") or "").strip()
+        dash_base = (self.config.dashboard_url or "http://127.0.0.1:8765").rstrip("/")
+        dash_url = f"{dash_base}/projects/{pname}" if pname else dash_base
+        auto_adv = bool(plan_snapshot.get("auto_advance", True))
+
+        footer_parts = [
+            part
+            for part in (
+                plan_id,
+                f"auto-advance: {'on' if auto_adv else 'off'}",
+                f"{abandoned_count} abandoned" if abandoned_count else "",
+            )
+            if part
+        ]
+        embed: dict[str, Any] = {
+            "title": f"🗺️ Living Plan ({done_count}/{total_count} stages)",
+            "description": description,
+            "color": color,
+            "fields": [
+                {"name": "Project Dashboard", "value": f"[Mission\u00a0Control\u00a0↗]({dash_url})", "inline": True},
+                {"name": "Auto-Advance", "value": "On" if auto_adv else "Off", "inline": True},
+            ],
+            "footer": {"text": " • ".join(footer_parts) or "Living Plan"},
+        }
+
+        components: list[dict[str, Any]] = []
+        if has_planned and plan_id:
+            components = [
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 2,
+                            "style": 3,
+                            "label": "Run Next Stage",
+                            "custom_id": f"orch_plan_advance:{plan_id}",
+                        },
+                        {
+                            "type": 2,
+                            "style": 1,
+                            "label": "Revise Plan",
+                            "custom_id": f"orch_plan_revise:{plan_id}",
+                        },
+                        {
+                            "type": 2,
+                            "style": 4,
+                            "label": "Abandon Remaining",
+                            "custom_id": f"orch_plan_abandon:{plan_id}",
+                        },
+                    ],
+                }
+            ]
+        return embed, components
+
     def _build_status_embed(
         self,
         task_id: str,
@@ -2527,6 +3062,7 @@ class DiscordGatewayClient:
         applied_learnings: list[dict[str, Any]] | None = None,
         is_clarifying: bool = False,
         clarify_plan: dict[str, Any] | None = None,
+        next_plan_stage: str | None = None,
     ) -> dict[str, Any]:
         if is_clarifying or (isinstance(clarify_plan, dict) and bool(clarify_plan)):
             pname = self.task_projects.get(task_id)
@@ -2618,16 +3154,27 @@ class DiscordGatewayClient:
             rules_text = self._format_applied_learnings(applied_learnings)
             if rules_text:
                 fields.append({"name": "Applied Learned Rules", "value": rules_text, "inline": False})
+        if status_key == "in_review" and next_plan_stage:
+            fields.append(
+                {
+                    "name": "Next Queued Stage",
+                    "value": clamp_text(f"📋 {next_plan_stage}", 200),
+                    "inline": False,
+                }
+            )
         task_title = self.task_titles.get(task_id)
         display_name = task_title if task_title else f"`{task_id}`"
         desc_text = self._clean_progress_line(cleaned_summary) if "\n" not in cleaned_summary else cleaned_summary
         desc_text = re.sub(r"^Runner `[^`]+` exited `[^`]+` on `[^`]+`\.\n?", "", desc_text).strip() or cleaned_summary
+        footer_text = f"{task_id} • {track}"
+        if status_key == "in_review" and next_plan_stage:
+            footer_text = clamp_text(f"{footer_text} • Next: {next_plan_stage}", 200)
         return {
             "title": f"{badge_map.get(status_key, '🟡 In Progress')} — {display_name}",
             "description": clamp_text(desc_text, 1600),
             "color": color_map.get(status_key, 0x58A6FF),
             "fields": fields,
-            "footer": {"text": f"{task_id} • {track}"},
+            "footer": {"text": footer_text},
         }
 
     @staticmethod
@@ -2639,6 +3186,7 @@ class DiscordGatewayClient:
         mode: str | None = None,
         is_experiment: bool = False,
         is_clarifying: bool = False,
+        has_upcoming_plan_stages: bool = False,
     ) -> list[dict[str, Any]]:
         if is_clarifying:
             return [
@@ -2668,8 +3216,9 @@ class DiscordGatewayClient:
             ]
         buttons: list[dict[str, Any]] = []
         if status_key == "in_review":
+            approve_label = "Approve & Advance Plan" if has_upcoming_plan_stages else "Approve & Merge"
             buttons.append(
-                {"type": 2, "style": 3, "label": "Approve & Merge", "custom_id": f"orch_approve:{task_id}"}
+                {"type": 2, "style": 3, "label": approve_label, "custom_id": f"orch_approve:{task_id}"}
             )
         if status_key in {"in_review", "waiting_for_input", "blocked"}:
             experiment_mode = is_experiment or (str(mode or "").strip().lower() == "experiment")
@@ -2706,9 +3255,39 @@ class DiscordGatewayClient:
                 return proj.repo_path
         return self.config.repo_root
 
+    async def sync_tracked_threads_from_redis(self) -> int:
+        """Merge newly registered task_id -> thread_id entries (e.g. Stage 2..N in an Initiative thread) from Redis."""
+        mapping = await self.bus.client.hgetall("discord:threads")
+        added = 0
+        for raw_tid, raw_thread_id in mapping.items():
+            tid_str = str(raw_tid)
+            th_str = str(raw_thread_id)
+            if self.task_threads.get(tid_str) != th_str:
+                self.task_threads[tid_str] = th_str
+                added += 1
+            if th_str not in self.tracked_threads:
+                self.tracked_threads[th_str] = tid_str
+        if added > 0:
+            for redis_key, target_dict in (
+                ("discord:task_owners", self.task_owners),
+                ("discord:task_projects", self.task_projects),
+                ("discord:task_titles", self.task_titles),
+                ("discord:task_modes", self.task_modes),
+                ("discord:status_msgs", self.status_message_ids),
+            ):
+                entries = await self.bus.client.hgetall(redis_key)
+                for k, v in entries.items():
+                    k_str = str(k)
+                    if k_str not in target_dict:
+                        target_dict[k_str] = str(v)
+        return added
+
     async def pump_outbound_once(self, task_id: str) -> int:
         """Consume pending discord:outbound:<task_id> events into a live-edited Status Embed + artifacts."""
         thread_id = self.task_threads.get(task_id)
+        if not thread_id:
+            await self.sync_tracked_threads_from_redis()
+            thread_id = self.task_threads.get(task_id)
         if not thread_id:
             return 0
         stream = self.bus.discord_outbound_stream(task_id)
@@ -2717,12 +3296,6 @@ class DiscordGatewayClient:
         task_repo = self._resolve_task_repo(task_id)
         posted = 0
         for msg_id, env in entries:
-            hist = self.task_history.setdefault(task_id, [])
-            first_line = self._clean_progress_line(env.payload.summary)
-            if first_line and not first_line.lower().startswith("received directive"):
-                if not hist or hist[-1] != first_line:
-                    hist.append(first_line)
-
             extra = env.payload.model_extra or {}
             wf_status = str(extra.get("workflow_status")) if extra.get("workflow_status") else None
             pr_url = str(extra.get("pr_url")) if extra.get("pr_url") else None
@@ -2738,6 +3311,40 @@ class DiscordGatewayClient:
                 extra_plan = extra.get("clarify_plan")
                 raw_clarify_plan = extra_plan if isinstance(extra_plan, dict) else None
             clarify_plan: dict[str, Any] | None = raw_clarify_plan
+
+            raw_plan_snapshot = getattr(env.payload, "plan_snapshot", None)
+            if not isinstance(raw_plan_snapshot, dict):
+                extra_ps = extra.get("plan_snapshot")
+                raw_plan_snapshot = extra_ps if isinstance(extra_ps, dict) else None
+            plan_snapshot: dict[str, Any] | None = raw_plan_snapshot
+
+            is_pure_plan_card = (
+                isinstance(plan_snapshot, dict)
+                and bool(plan_snapshot)
+                and env.kind == "status"
+                and not env.payload.artifacts
+                and not pr_url
+                and not ux_audit
+                and not decision_brief
+                and not clarify_plan
+            )
+            if is_pure_plan_card:
+                plan_embed, plan_components = self._build_plan_embed(plan_snapshot)
+                await self.rest.post_message(
+                    thread_id,
+                    "",
+                    embeds=[plan_embed],
+                    components=plan_components or None,
+                )
+                await self.bus.ack(stream, "discord-bridge", msg_id)
+                posted += 1
+                continue
+
+            hist = self.task_history.setdefault(task_id, [])
+            first_line = self._clean_progress_line(env.payload.summary)
+            if first_line and not first_line.lower().startswith("received directive"):
+                if not hist or hist[-1] != first_line:
+                    hist.append(first_line)
 
             status_key = wf_status or (
                 "waiting_for_input" if env.kind == "question"
@@ -2758,6 +3365,20 @@ class DiscordGatewayClient:
                                 clarify_plan = parsed_plan
                         except json.JSONDecodeError:
                             pass
+
+            has_upcoming_plan_stages = False
+            next_plan_stage: str | None = None
+            if status_key == "in_review" and not is_clarifying:
+                task_plan: dict[str, Any] | None = plan_snapshot if isinstance(plan_snapshot, dict) else None
+                if task_plan is None:
+                    raw_plan_id = getattr(env.payload, "plan_id", None) or extra.get("plan_id")
+                    if raw_plan_id:
+                        task_plan = await self._get_plan(str(raw_plan_id))
+                    else:
+                        task_plan = await self._find_plan_for_task(task_id)
+                if self._plan_has_planned_tasks(task_plan):
+                    has_upcoming_plan_stages = True
+                    next_plan_stage = self._next_planned_stage_label(task_plan, task_id)
 
             if not preview_url:
                 dash_base = (self.config.dashboard_url or "http://127.0.0.1:8765").rstrip("/")
@@ -2791,6 +3412,7 @@ class DiscordGatewayClient:
                 applied_learnings=applied_learnings if isinstance(applied_learnings, list) else None,
                 is_clarifying=is_clarifying,
                 clarify_plan=clarify_plan,
+                next_plan_stage=next_plan_stage,
             )
             status_msg_id = self.status_message_ids.get(task_id)
 
@@ -2811,6 +3433,7 @@ class DiscordGatewayClient:
                 mode=self.task_modes.get(task_id),
                 is_experiment=is_experiment,
                 is_clarifying=is_clarifying,
+                has_upcoming_plan_stages=has_upcoming_plan_stages,
             )
 
             if env.kind == "status" and not env.payload.artifacts:
@@ -2931,6 +3554,15 @@ class DiscordGatewayClient:
                     components=cl_components or None,
                 )
 
+            if isinstance(plan_snapshot, dict) and plan_snapshot:
+                plan_embed, plan_components = self._build_plan_embed(plan_snapshot)
+                await self.rest.post_message(
+                    thread_id,
+                    "",
+                    embeds=[plan_embed],
+                    components=plan_components or None,
+                )
+
             if env.kind == "blocked":
                 await self.report_error(
                     f"task:{task_id}",
@@ -3026,6 +3658,10 @@ class DiscordGatewayClient:
         await self.load_tracked_threads()
         await self.ensure_errors_channel()
         while not (stop_event and stop_event.is_set()):
+            try:
+                await self.sync_tracked_threads_from_redis()
+            except Exception:
+                pass
             for task_id in list(self.task_threads):
                 try:
                     await self.pump_outbound_once(task_id)
@@ -3038,7 +3674,7 @@ class DiscordGatewayClient:
                         print(f"[outbound_pump] HTTP {status} ({cnt}/5) for {task_id}: {exc}")
                         if cnt >= 5:
                             dead_tid = self.task_threads.pop(task_id, None)
-                            if dead_tid:
+                            if dead_tid and dead_tid not in self.task_threads.values():
                                 self.tracked_threads.pop(dead_tid, None)
                             self._thread_403_counts.pop(task_id, None)
                             await self.bus.client.hdel("discord:threads", task_id)
