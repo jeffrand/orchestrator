@@ -93,10 +93,21 @@ def _is_safe_filename(filename: str) -> bool:
     )
 
 
+def _fresh_registry(registry: ProjectRegistry | None) -> ProjectRegistry:
+    if registry is None:
+        return ProjectRegistry()
+    if registry.path.is_file():
+        try:
+            registry.load()
+        except Exception:
+            pass
+    return registry
+
+
 def _find_task_screenshots(task_id: str, registry: ProjectRegistry | None = None) -> list[str]:
     if not TASK_ID_RE.match(task_id):
         return []
-    reg = registry or ProjectRegistry()
+    reg = _fresh_registry(registry)
     seen: list[str] = []
     for proj in reg.list_projects():
         wt_root = proj.repo_path / ".worktrees" / task_id
@@ -115,7 +126,7 @@ def _find_task_screenshots(task_id: str, registry: ProjectRegistry | None = None
 def _find_eval_screenshots(task_id: str, registry: ProjectRegistry | None = None) -> list[str]:
     if not TASK_ID_RE.match(task_id):
         return []
-    reg = registry or ProjectRegistry()
+    reg = _fresh_registry(registry)
     seen: list[str] = []
     for proj in reg.list_projects():
         eval_dir = proj.repo_path / ".artifacts" / "evals" / task_id
@@ -131,7 +142,7 @@ def _find_eval_screenshots(task_id: str, registry: ProjectRegistry | None = None
 def _resolve_screenshot_bytes(task_id: str, filename: str, registry: ProjectRegistry | None = None) -> tuple[bytes, str] | None:
     if not TASK_ID_RE.match(task_id) or not _is_safe_filename(filename):
         return None
-    reg = registry or ProjectRegistry()
+    reg = _fresh_registry(registry)
     for proj in reg.list_projects():
         wt_root = proj.repo_path / ".worktrees" / task_id
         if not wt_root.is_dir():
@@ -156,7 +167,7 @@ def _resolve_eval_screenshot_bytes(
 ) -> tuple[bytes, str] | None:
     if not TASK_ID_RE.match(task_id) or not _is_safe_filename(filename):
         return None
-    reg = registry or ProjectRegistry()
+    reg = _fresh_registry(registry)
     for proj in reg.list_projects():
         candidate = proj.repo_path / ".artifacts" / "evals" / task_id / filename
         if candidate.is_file():
@@ -241,7 +252,7 @@ def fetch_dashboard_state(
     registry: ProjectRegistry | None = None,
 ) -> dict[str, Any]:
     """Read projects, tasks, dependencies, eval metadata, and IC-1 events from pooled Redis."""
-    reg = registry or ProjectRegistry()
+    reg = _fresh_registry(registry)
     registered = [
         {"name": p.name, "channel_id": p.channel_id, "repo_root": p.repo_root, "channel_type": p.channel_type}
         for p in reg.list_projects()
@@ -1424,9 +1435,15 @@ def _is_mc_api_path(path: str) -> bool:
 
 
 def _is_preview_asset_path(path: str) -> bool:
-    if path.startswith("/api/") and not _is_mc_api_path(path):
-        return True
-    return any(path == prefix or path.startswith(prefix) for prefix in _PREVIEW_ASSET_PREFIXES)
+    if path in {"", "/"} or path == "/projects" or path.startswith("/projects/"):
+        return False
+    if path == "/tasks" or path.startswith("/tasks/"):
+        return False
+    if path == "/preview" or path.startswith("/preview/"):
+        return False
+    if _is_mc_api_path(path):
+        return False
+    return True
 
 
 def _extract_preview_target(headers: Any) -> str | None:

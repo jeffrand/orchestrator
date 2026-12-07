@@ -773,6 +773,18 @@ def rewrite_html_for_preview(html_bytes: bytes, prefix: str) -> bytes:
             lambda m: f"{m.group(1)}{clean_prefix}{m.group(2)}",
             rewritten,
         )
+        root_attr_re = re.compile(
+            r"""((?:src|href|action)\s*=\s*["'])(/(?!/|preview/)[^"']*)(["'])""",
+            re.IGNORECASE,
+        )
+
+        def _rewrite_root_attr(match: re.Match[str]) -> str:
+            path_val = match.group(2)
+            if path_val == clean_prefix or path_val.startswith(clean_prefix + "/"):
+                return match.group(0)
+            return f"{match.group(1)}{clean_prefix}{path_val}{match.group(3)}"
+
+        rewritten = root_attr_re.sub(_rewrite_root_attr, rewritten)
 
     return rewritten.encode("utf-8")
 

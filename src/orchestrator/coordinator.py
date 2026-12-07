@@ -202,9 +202,10 @@ class HostCoordinator:
         *,
         target_id: str | None = None,
     ) -> tuple[dict[str, Any] | None, str, list[str]]:
-        """Run multimodal UX & synthetic persona audit against a task preview when requested."""
-        if not preview_url or not should_browser_verify(prompt, explicit_flag):
+        """Run multimodal UX & synthetic persona audit against a task preview."""
+        if not preview_url or explicit_flag is False:
             return None, "", []
+        use_llm = should_browser_verify(prompt, explicit_flag)
         await self.bus.publish(
             self.bus.discord_outbound_stream(tid),
             TaskEventEnvelope(
@@ -229,6 +230,7 @@ class HostCoordinator:
                 probe_url or preview_url,
                 prompt,
                 out_dir=shots_dir,
+                use_llm=use_llm,
             )
         except Exception as exc:
             ux_res = {
@@ -1982,7 +1984,8 @@ class HostCoordinator:
             if output_text:
                 parts.append(f"Summary:\n```text\n{output_text[:900]}\n```")
             if test_proc is not None:
-                parts.append(f"Tests (`pytest -q`): exit `{test_proc.returncode}`\n```text\n{test_proc.stdout.strip()[:400]}\n```")
+                test_label = "npm test" if "npm" in str(test_proc.args) else "pytest -q"
+                parts.append(f"Tests (`{test_label}`): exit `{test_proc.returncode}`\n```text\n{test_proc.stdout.strip()[:400]}\n```")
             if ux_line:
                 parts.append(ux_line)
             if repair_history:
@@ -2383,9 +2386,12 @@ class HostCoordinator:
             if output_text:
                 summary_lines.append(f"Summary:\n```text\n{output_text[:900]}\n```")
             if test_proc is not None:
-                summary_lines.append(f"Tests (`pytest -q`): exit `{test_proc.returncode}`")
+                test_label = "npm test" if "npm" in str(test_proc.args) else "pytest -q"
+                summary_lines.append(f"Tests (`{test_label}`): exit `{test_proc.returncode}`")
             pr_info = None
             preview_url: str | None = None
+            ux_audit: dict[str, Any] | None = None
+            ux_shots: list[str] = []
             if passed and not asked_q:
                 pr_info = await self._ensure_draft_pr(
                     wt_mgr,
@@ -2400,9 +2406,24 @@ class HostCoordinator:
                     extra.get("project") or (await self.bus.client.hget("discord:task_projects", tid)) or repo_root.name
                 )
                 preview_url = await self._best_effort_start_preview(
-                    tid, handle.path, project_name=project_name, task_id=tid
+                    tid, handle.path, project_name=project_name, task_id=tid, restart=True
                 )
+                if preview_url:
+                    ux_audit, ux_line, ux_shots = await self._best_effort_ux_audit(
+                        tid,
+                        track,
+                        handle.path,
+                        preview_url,
+                        env.payload.summary,
+                        extra.get("browser_verify"),
+                    )
+                    if ux_line:
+                        summary_lines.append(ux_line)
             artifacts = await self._collect_review_artifacts(handle, tid, track)
+            for shot in reversed(ux_shots):
+                if shot not in artifacts:
+                    artifacts.insert(0, shot)
+            artifacts = artifacts[:10]
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
                 TaskEventEnvelope(
@@ -2418,6 +2439,8 @@ class HostCoordinator:
                         conversation_id=new_sid or session_id,
                         pr_url=pr_info.get("url") if pr_info else None,
                         preview_url=preview_url,
+                        browser_verification=ux_audit,
+                        ux_audit=ux_audit,
                         question_text=str(mcp_q or output_text)[:3000] if asked_q else None,
                     ),
                 ),
