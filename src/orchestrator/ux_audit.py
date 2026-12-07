@@ -3,27 +3,81 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+from orchestrator.mention_router import build_agy_command, resolve_agy_bin
 from orchestrator.preview import (
     _chrome_launch_prefix,
     _find_chrome_binary,
     verify_preview_in_browser,
 )
 
+logger = logging.getLogger(__name__)
+
+EMPIRICAL_AUDIT_NOTE = "Empirical DOM-only audit (visual layout not VLM-inspected)"
+EMPIRICAL_SCORE_CAP = 7
+
 CRITICAL_PERSONAS: tuple[str, str, str] = (
     "First-Time Mobile User",
     "Power User",
     "Accessibility & Design Critic",
 )
+
+
+@dataclass
+class UXAuditResult:
+    """Structured result of a multi-viewport + 3-persona UX audit."""
+
+    passed: bool
+    overall_score: float
+    visual_polish: int
+    layout_contrast: int
+    spec_match: int
+    personas: list[dict[str, str]] = field(default_factory=list)
+    defects: list[str] = field(default_factory=list)
+    repair_instructions: str = ""
+    desktop_screenshot: str | None = None
+    mobile_screenshot: str | None = None
+    http_status: int = 0
+    latency_ms: int = 0
+    assets_checked: int = 0
+    failed_assets: list[str] = field(default_factory=list)
+    interactive_elements: int = 0
+    mode: str = "empirical"
+    vlm_fallback_reason: str = ""
+    checked_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": bool(self.passed),
+            "overall_score": float(self.overall_score),
+            "visual_polish": int(self.visual_polish),
+            "layout_contrast": int(self.layout_contrast),
+            "spec_match": int(self.spec_match),
+            "personas": list(self.personas),
+            "defects": list(self.defects),
+            "repair_instructions": str(self.repair_instructions),
+            "desktop_screenshot": self.desktop_screenshot,
+            "mobile_screenshot": self.mobile_screenshot,
+            "http_status": int(self.http_status),
+            "latency_ms": int(self.latency_ms),
+            "assets_checked": int(self.assets_checked),
+            "failed_assets": list(self.failed_assets),
+            "interactive_elements": int(self.interactive_elements),
+            "mode": str(self.mode),
+            "vlm_fallback_reason": str(self.vlm_fallback_reason),
+            "checked_at": str(self.checked_at),
+        }
 
 _VIEWPORT_META_RE = re.compile(
     r"""<meta\b[^>]*\bname\s*=\s*["']?viewport["']?[^>]*>""",
@@ -47,6 +101,24 @@ _TABLE_WIDTH_RE = re.compile(r"""<table\b[^>]*\bwidth\s*=\s*["']?(\d+)(?:px)?["'
 _MEDIA_BLOCK_RE = re.compile(r"@media[^{]*\{(?:[^{}]|\{[^{}]*\})*\}", re.IGNORECASE | re.DOTALL)
 _FIXED_WIDTH_PROP_RE = re.compile(r"(?:^|[;\s{])(min-width|width)\s*:\s*(\d+)px", re.IGNORECASE)
 _OVERFLOW_SCROLL_RE = re.compile(r"overflow-x\s*:\s*scroll", re.IGNORECASE)
+_VIEWPORT_FIXED_WIDTH_RE = re.compile(r"\bwidth\s*=\s*(\d+)\b", re.IGNORECASE)
+_ASIDE_OR_NAV_STYLE_RE = re.compile(
+    r"""<(aside|nav)\b[^>]*\bstyle\s*=\s*(["'])(.*?)\2""",
+    re.IGNORECASE | re.DOTALL,
+)
+_SIDEBAR_ATTR_STYLE_RE = re.compile(
+    r"""<[a-z0-9-]+\b[^>]*\b(?:class|id)\s*=\s*["'][^"']*sidebar[^"']*["'][^>]*\bstyle\s*=\s*(["'])(.*?)\1""",
+    re.IGNORECASE | re.DOTALL,
+)
+_SIDEBAR_CSS_RULE_RE = re.compile(
+    r"""(?:^|[},])\s*([^{}]*(?:\baside\b|[.#]sidebar\b|\bnav\b)[^{}]*)\{([^}]*)\}""",
+    re.IGNORECASE | re.DOTALL,
+)
+_GRID_COLS_RE = re.compile(r"grid-template-columns\s*:\s*([^;}{]+)", re.IGNORECASE)
+_EXTERNAL_CSS_RE = re.compile(
+    r"""<link\b[^>]*\brel\s*=\s*["']?stylesheet["']?[^>]*>""",
+    re.IGNORECASE,
+)
 _TAG_STRIP_RE = re.compile(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>|<[^>]+>", re.IGNORECASE | re.DOTALL)
 
 _ERROR_SIGNATURES: tuple[tuple[str, str], ...] = (
@@ -86,6 +158,18 @@ def _detect_mobile_overflow(html_text: str) -> list[str]:
     """Heuristically detect fixed-width CSS/HTML declarations that overflow a 390px mobile viewport."""
     issues: list[str] = []
 
+    def _add(msg: str) -> None:
+        if msg not in issues:
+            issues.append(msg)
+
+    # 1. Fixed wide pixel viewport meta (e.g. width=1024)
+    for meta_tag in _VIEWPORT_META_RE.findall(html_text):
+        for raw_px in _VIEWPORT_FIXED_WIDTH_RE.findall(meta_tag):
+            px = int(raw_px)
+            if px > 420:
+                _add(f"Viewport meta pins fixed width={px}px (> 390px mobile viewport)")
+
+    # 2. Inline fixed widths / overflow-x: scroll
     for _quote, style_val in _INLINE_STYLE_RE.findall(html_text):
         lowered = style_val.lower()
         if "max-width" in lowered:
@@ -93,34 +177,59 @@ def _detect_mobile_overflow(html_text: str) -> list[str]:
         for prop, raw_px in _FIXED_WIDTH_PROP_RE.findall(style_val):
             px = int(raw_px)
             if px > 420:
-                msg = f"Inline {prop}: {px}px exceeds 390px mobile viewport without max-width"
-                if msg not in issues:
-                    issues.append(msg)
+                _add(f"Inline {prop}: {px}px exceeds 390px mobile viewport without max-width")
         if _OVERFLOW_SCROLL_RE.search(style_val):
-            msg = "Inline overflow-x: scroll forces horizontal scrollbar on mobile"
-            if msg not in issues:
-                issues.append(msg)
+            _add("Inline overflow-x: scroll forces horizontal scrollbar on mobile")
 
+    # 3. Inline fixed-width sidebars / <aside> / <nav> crowding 390px mobile screens
+    for tag_name, _quote, style_val in _ASIDE_OR_NAV_STYLE_RE.findall(html_text):
+        if "max-width" in style_val.lower():
+            continue
+        for prop, raw_px in _FIXED_WIDTH_PROP_RE.findall(style_val):
+            px = int(raw_px)
+            if px >= 260:
+                _add(f"Fixed <{tag_name.lower()}> {prop}: {px}px crowds 390px mobile viewport without responsive collapse")
+    for _quote, style_val in _SIDEBAR_ATTR_STYLE_RE.findall(html_text):
+        if "max-width" in style_val.lower():
+            continue
+        for prop, raw_px in _FIXED_WIDTH_PROP_RE.findall(style_val):
+            px = int(raw_px)
+            if px >= 260:
+                _add(f"Fixed sidebar {prop}: {px}px crowds 390px mobile viewport without responsive collapse")
+
+    # 4. Unconditional <style> rules outside @media blocks
     for style_block in _STYLE_BLOCK_RE.findall(html_text):
-        # Ignore responsive @media blocks (e.g. @media (min-width: 768px) { ... })
+        has_media = bool(_MEDIA_BLOCK_RE.search(style_block))
         unconditional = _MEDIA_BLOCK_RE.sub("", style_block)
         for prop, raw_px in _FIXED_WIDTH_PROP_RE.findall(unconditional):
             px = int(raw_px)
             if prop.lower() == "min-width" and px > 420:
-                msg = f"Unconditional CSS min-width: {px}px exceeds 390px mobile viewport"
-                if msg not in issues:
-                    issues.append(msg)
+                _add(f"Unconditional CSS min-width: {px}px exceeds 390px mobile viewport")
             elif prop.lower() == "width" and px > 600 and "max-width" not in unconditional.lower():
-                msg = f"Unconditional CSS width: {px}px exceeds 390px mobile viewport"
-                if msg not in issues:
-                    issues.append(msg)
+                _add(f"Unconditional CSS width: {px}px exceeds 390px mobile viewport")
+
+        if not has_media:
+            for selector, decls in _SIDEBAR_CSS_RULE_RE.findall(unconditional):
+                if "max-width" in decls.lower():
+                    continue
+                for prop, raw_px in _FIXED_WIDTH_PROP_RE.findall(decls):
+                    px = int(raw_px)
+                    if px >= 260:
+                        sel = re.sub(r"\s+", " ", selector.strip())[:40]
+                        _add(
+                            f"Unconditional sidebar/nav CSS ({sel} {prop}: {px}px) lacks @media responsive collapse for 390px mobile"
+                        )
+            for grid_val in _GRID_COLS_RE.findall(unconditional):
+                px_tracks = [int(v) for v in re.findall(r"(\d+)px", grid_val, flags=re.IGNORECASE)]
+                if sum(px_tracks) > 420:
+                    _add(
+                        f"Unconditional CSS grid-template-columns fixed tracks ({sum(px_tracks)}px total) exceed 390px mobile viewport without @media"
+                    )
 
     for raw_px in _TABLE_WIDTH_RE.findall(html_text):
         px = int(raw_px)
         if px > 420:
-            msg = f"Fixed table width={px}px exceeds 390px mobile viewport"
-            if msg not in issues:
-                issues.append(msg)
+            _add(f"Fixed table width={px}px exceeds 390px mobile viewport")
 
     return issues[:5]
 
@@ -183,6 +292,7 @@ def _inspect_dom(html_text: str) -> dict[str, Any]:
         "images_missing_alt": images_missing_alt,
         "dom_text_len": len(visible),
         "visible_text_excerpt": visible[:1200],
+        "has_external_stylesheets": bool(_EXTERNAL_CSS_RE.search(raw)),
         "overflow_issues": _detect_mobile_overflow(raw),
         "error_strings": _detect_error_strings(raw, visible),
     }
@@ -608,14 +718,18 @@ def _evaluate_empirical(capture: dict[str, Any], prompt: str) -> dict[str, Any]:
             }
 
     personas = [p1, p2, p3]
+    for persona_entry in personas:
+        finding = str(persona_entry.get("finding") or "").strip()
+        if EMPIRICAL_AUDIT_NOTE not in finding:
+            persona_entry["finding"] = f"{finding} [{EMPIRICAL_AUDIT_NOTE}]" if finding else EMPIRICAL_AUDIT_NOTE
 
-    # Deterministic 1-10 rubric scores
+    # Deterministic 1-7 capped rubric scores (visual layout is not VLM-inspected in empirical mode)
     if http_status != 200 or dom_text_len == 0:
         visual_polish = 1
         layout_contrast = 1
         spec_match = 1
     else:
-        visual_polish = 9
+        visual_polish = EMPIRICAL_SCORE_CAP
         if failed_assets:
             visual_polish -= 3
         if error_strings:
@@ -629,7 +743,7 @@ def _evaluate_empirical(capture: dict[str, Any], prompt: str) -> dict[str, Any]:
         if dom_text_len < 25:
             visual_polish -= 1
 
-        layout_contrast = 9
+        layout_contrast = EMPIRICAL_SCORE_CAP
         if not has_viewport_meta:
             layout_contrast -= 3
         if overflow_issues:
@@ -643,7 +757,7 @@ def _evaluate_empirical(capture: dict[str, Any], prompt: str) -> dict[str, Any]:
         if unlabeled_inputs > 0 or images_missing_alt > 0:
             layout_contrast -= 1
 
-        spec_match = 9
+        spec_match = EMPIRICAL_SCORE_CAP
         if interactive_elements == 0:
             spec_match -= 4
         if failed_assets:
@@ -664,9 +778,9 @@ def _evaluate_empirical(capture: dict[str, Any], prompt: str) -> dict[str, Any]:
             if not any(term in haystack for term in prompt_terms[:10]):
                 spec_match -= 1
 
-        visual_polish = _clamp_score(visual_polish)
-        layout_contrast = _clamp_score(layout_contrast)
-        spec_match = _clamp_score(spec_match)
+        visual_polish = min(EMPIRICAL_SCORE_CAP, _clamp_score(visual_polish))
+        layout_contrast = min(EMPIRICAL_SCORE_CAP, _clamp_score(layout_contrast))
+        spec_match = min(EMPIRICAL_SCORE_CAP, _clamp_score(spec_match))
 
     overall_score = round((visual_polish + layout_contrast + spec_match) / 3.0, 1)
     defects = list(dict.fromkeys(defects))
@@ -693,14 +807,28 @@ def _evaluate_empirical(capture: dict[str, Any], prompt: str) -> dict[str, Any]:
     }
 
 
+def _resolve_abs_path(raw: Any) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        return str(Path(s).expanduser().resolve())
+    except OSError:
+        return s
+
+
 def _build_vlm_audit_prompt(url: str, prompt: str, capture: dict[str, Any]) -> str:
     dom_summary = capture.get("dom_summary") or {}
     mobile = capture.get("mobile") or {}
+    desktop_abs = _resolve_abs_path(capture.get("desktop_screenshot"))
+    mobile_abs = _resolve_abs_path(capture.get("mobile_screenshot"))
     context = {
         "url": url,
         "user_prompt": (prompt or "")[:1500],
-        "desktop_screenshot": capture.get("desktop_screenshot"),
-        "mobile_screenshot": capture.get("mobile_screenshot"),
+        "desktop_screenshot": desktop_abs,
+        "mobile_screenshot": mobile_abs,
         "http_status": capture.get("http_status"),
         "latency_ms": capture.get("latency_ms"),
         "assets_checked": capture.get("assets_checked"),
@@ -726,7 +854,7 @@ def _build_vlm_audit_prompt(url: str, prompt: str, capture: dict[str, Any]) -> s
     }
     return (
         "You are a Multimodal Vision UX Critic and Synthetic User Persona Auditor.\n"
-        "Inspect the desktop (1280x800) and mobile (390x844) screenshot paths (if present) "
+        "Inspect the desktop (1280x800) and mobile (390x844) absolute screenshot paths using read_file (if present) "
         "and the rendered DOM summary against the user's requested prompt.\n"
         "Evaluate the live preview across these 3 Critical User Personas:\n"
         "1. First-Time Mobile User (mobile viewport meta, clarity, layout sanity)\n"
@@ -800,32 +928,69 @@ def _run_vlm_critique(
     empirical: dict[str, Any],
     *,
     timeout_sec: float,
-) -> dict[str, Any] | None:
-    agy_bin = shutil.which("agy")
+    out_dir: Path | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    agy_bin = resolve_agy_bin()
     if not agy_bin:
-        return None
-    if int(capture.get("http_status") or 0) != 200:
-        return None
+        reason = "VLM unavailable: agy CLI not found"
+        logger.warning("UX audit VLM fallback: %s", reason)
+        return None, reason
+    http_status = int(capture.get("http_status") or 0)
+    if http_status != 200:
+        reason = f"VLM skipped: preview returned HTTP {http_status}"
+        logger.warning("UX audit VLM fallback: %s", reason)
+        return None, reason
+
+    add_dirs: list[Path] = []
+    if out_dir is not None:
+        add_dirs.append(Path(out_dir).expanduser().resolve())
+    for shot_key in ("desktop_screenshot", "mobile_screenshot"):
+        raw_shot = capture.get(shot_key)
+        if isinstance(raw_shot, str) and raw_shot.strip():
+            add_dirs.append(Path(raw_shot).expanduser().resolve().parent)
 
     audit_prompt = _build_vlm_audit_prompt(url, prompt, capture)
+    cmd = build_agy_command(
+        agy_bin,
+        audit_prompt,
+        output_format="json",
+        add_dirs=add_dirs,
+        effort="low",
+        skip_permissions=True,
+    )
     try:
         proc = subprocess.run(
-            [agy_bin, "-p", audit_prompt, "--output-format", "json"],
+            cmd,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout_sec,
             check=False,
         )
-    except (subprocess.TimeoutExpired, OSError):
-        return None
+    except subprocess.TimeoutExpired:
+        reason = f"VLM timed out after {timeout_sec:.1f}s"
+        logger.warning("UX audit VLM fallback: %s", reason)
+        return None, reason
+    except OSError as exc:
+        reason = f"VLM launch failed: {exc}"
+        logger.warning("UX audit VLM fallback: %s", reason)
+        return None, reason
 
-    if proc.returncode != 0 or not proc.stdout:
-        return None
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:200]
+        reason = f"VLM exited with code {proc.returncode}" + (f": {detail}" if detail else "")
+        logger.warning("UX audit VLM fallback: %s", reason)
+        return None, reason
+    if not proc.stdout:
+        reason = "VLM returned empty output"
+        logger.warning("UX audit VLM fallback: %s", reason)
+        return None, reason
 
     parsed = _extract_vlm_payload(proc.stdout)
     if not parsed:
-        return None
+        reason = "VLM returned unparseable or unrecognized JSON payload"
+        logger.warning("UX audit VLM fallback: %s", reason)
+        return None, reason
 
     visual_polish = _clamp_score(parsed.get("visual_polish"), default=empirical["visual_polish"])
     layout_contrast = _clamp_score(parsed.get("layout_contrast"), default=empirical["layout_contrast"])
@@ -871,17 +1036,20 @@ def _run_vlm_critique(
     elif passed and not defects:
         repair_instructions = ""
 
-    return {
-        "passed": passed,
-        "overall_score": overall_score,
-        "visual_polish": visual_polish,
-        "layout_contrast": layout_contrast,
-        "spec_match": spec_match,
-        "personas": personas,
-        "defects": defects,
-        "repair_instructions": repair_instructions,
-        "mode": "vlm",
-    }
+    return (
+        {
+            "passed": passed,
+            "overall_score": overall_score,
+            "visual_polish": visual_polish,
+            "layout_contrast": layout_contrast,
+            "spec_match": spec_match,
+            "personas": personas,
+            "defects": defects,
+            "repair_instructions": repair_instructions,
+            "mode": "vlm",
+        },
+        "",
+    )
 
 
 def run_ux_and_persona_audit(
@@ -890,44 +1058,54 @@ def run_ux_and_persona_audit(
     *,
     out_dir: Path,
     use_llm: bool = True,
-    timeout_sec: float = 25.0,
+    timeout_sec: float = 65.0,
 ) -> dict[str, Any]:
     """Run multi-viewport capture + 3-persona UX critique (VLM with deterministic empirical fallback)."""
+    resolved_out_dir = Path(out_dir)
     capture = capture_multi_viewport(
         url,
-        Path(out_dir),
+        resolved_out_dir,
         timeout_sec=min(20.0, timeout_sec),
     )
     empirical = _evaluate_empirical(capture, prompt)
 
     evaluation = empirical
-    if use_llm and int(capture.get("http_status") or 0) == 200:
-        vlm_result = _run_vlm_critique(
-            url,
-            prompt,
-            capture,
-            empirical,
-            timeout_sec=timeout_sec,
-        )
-        if vlm_result is not None:
-            evaluation = vlm_result
+    vlm_fallback_reason = ""
+    if use_llm:
+        http_status = int(capture.get("http_status") or 0)
+        if http_status == 200:
+            vlm_result, fallback_reason = _run_vlm_critique(
+                url,
+                prompt,
+                capture,
+                empirical,
+                timeout_sec=timeout_sec,
+                out_dir=resolved_out_dir,
+            )
+            if vlm_result is not None:
+                evaluation = vlm_result
+            else:
+                vlm_fallback_reason = fallback_reason
+        else:
+            vlm_fallback_reason = f"VLM skipped: preview returned HTTP {http_status}"
+            logger.warning("UX audit VLM fallback: %s", vlm_fallback_reason)
 
-    return {
-        "passed": bool(evaluation["passed"]),
-        "overall_score": float(evaluation["overall_score"]),
-        "visual_polish": int(evaluation["visual_polish"]),
-        "layout_contrast": int(evaluation["layout_contrast"]),
-        "spec_match": int(evaluation["spec_match"]),
-        "personas": evaluation["personas"],
-        "defects": evaluation["defects"],
-        "repair_instructions": evaluation["repair_instructions"],
-        "desktop_screenshot": capture.get("desktop_screenshot"),
-        "mobile_screenshot": capture.get("mobile_screenshot"),
-        "http_status": int(capture.get("http_status") or 0),
-        "latency_ms": int(capture.get("latency_ms") or 0),
-        "assets_checked": int(capture.get("assets_checked") or 0),
-        "failed_assets": list(capture.get("failed_assets") or []),
-        "interactive_elements": int(capture.get("interactive_elements") or 0),
-        "mode": evaluation["mode"],
-        "checked_at": datetime.now(timezone.utc).isoformat(),
-    }
+    return UXAuditResult(
+        passed=bool(evaluation["passed"]),
+        overall_score=float(evaluation["overall_score"]),
+        visual_polish=int(evaluation["visual_polish"]),
+        layout_contrast=int(evaluation["layout_contrast"]),
+        spec_match=int(evaluation["spec_match"]),
+        personas=evaluation["personas"],
+        defects=evaluation["defects"],
+        repair_instructions=evaluation["repair_instructions"],
+        desktop_screenshot=capture.get("desktop_screenshot"),
+        mobile_screenshot=capture.get("mobile_screenshot"),
+        http_status=int(capture.get("http_status") or 0),
+        latency_ms=int(capture.get("latency_ms") or 0),
+        assets_checked=int(capture.get("assets_checked") or 0),
+        failed_assets=list(capture.get("failed_assets") or []),
+        interactive_elements=int(capture.get("interactive_elements") or 0),
+        mode=evaluation["mode"],
+        vlm_fallback_reason=vlm_fallback_reason,
+    ).to_dict()

@@ -174,15 +174,20 @@ def test_passing_app_multi_viewport_and_empirical_audit(tmp_path: Path) -> None:
         assert expected_keys.issubset(result.keys())
         assert result["passed"] is True
         assert result["mode"] == "empirical"
+        assert result["vlm_fallback_reason"] == ""
         assert result["http_status"] == 200
         assert result["assets_checked"] == 2
         assert result["failed_assets"] == []
         assert result["interactive_elements"] >= 3
-        assert result["overall_score"] >= 7.0
+        assert result["visual_polish"] <= ux_audit.EMPIRICAL_SCORE_CAP
+        assert result["layout_contrast"] <= ux_audit.EMPIRICAL_SCORE_CAP
+        assert result["spec_match"] <= ux_audit.EMPIRICAL_SCORE_CAP
+        assert result["overall_score"] == 7.0
         assert result["defects"] == []
         assert result["repair_instructions"] == ""
         assert [p["persona"] for p in result["personas"]] == list(ux_audit.CRITICAL_PERSONAS)
         assert all(p["status"] == "PASS" for p in result["personas"])
+        assert all(ux_audit.EMPIRICAL_AUDIT_NOTE in p["finding"] for p in result["personas"])
 
         if _find_chrome_binary():
             assert result["desktop_screenshot"] is not None
@@ -338,23 +343,34 @@ def test_mocked_vlm_json_response_passing_and_failing(
 
         monkeypatch.setattr(ux_audit.subprocess, "run", fake_run_pass)
 
+        out_dir = tmp_path / "vlm_pass"
         res_pass = ux_audit.run_ux_and_persona_audit(
             f"{base_url}/",
             "Build a Sprint Task Board",
-            out_dir=tmp_path / "vlm_pass",
+            out_dir=out_dir,
             use_llm=True,
             timeout_sec=15.0,
         )
-        assert captured_cmd[0] == "/usr/local/bin/agy"
+        if captured_cmd[:2] == ["/usr/bin/arch", "-arm64"]:
+            agy_idx = 2
+        else:
+            agy_idx = 0
+        assert captured_cmd[agy_idx] == "/usr/local/bin/agy"
         assert "-p" in captured_cmd
-        assert "--output-format" in captured_cmd
-        assert "json" in captured_cmd
+        prompt_arg = captured_cmd[captured_cmd.index("-p") + 1]
+        assert "--mode" in captured_cmd and "auto" in captured_cmd
+        assert "--dangerously-skip-permissions" in captured_cmd
+        assert "--effort" in captured_cmd and "low" in captured_cmd
+        assert "--output-format" in captured_cmd and "json" in captured_cmd
+        assert "--add-dir" in captured_cmd
+        assert str(out_dir.resolve()) in captured_cmd
         assert captured_kwargs["stdin"] == subprocess.DEVNULL
         assert captured_kwargs["timeout"] == 15.0
-        assert "Sprint Task Board" in captured_cmd[2]
-        assert "dom_summary" in captured_cmd[2]
+        assert "Sprint Task Board" in prompt_arg
+        assert "dom_summary" in prompt_arg
 
         assert res_pass["mode"] == "vlm"
+        assert res_pass["vlm_fallback_reason"] == ""
         assert res_pass["passed"] is True
         assert res_pass["visual_polish"] == 9
         assert res_pass["layout_contrast"] == 8
@@ -440,7 +456,102 @@ def test_vlm_timeout_gracefully_falls_back_to_empirical(
         )
         assert result["mode"] == "empirical"
         assert result["passed"] is True
-        assert result["overall_score"] >= 7.0
+        assert result["overall_score"] == 7.0
+        assert "timed out" in result["vlm_fallback_reason"].lower()
+        assert all(ux_audit.EMPIRICAL_AUDIT_NOTE in p["finding"] for p in result["personas"])
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ux_audit_default_timeout_result_dataclass_and_mobile_heuristics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inspect
+
+    sig = inspect.signature(ux_audit.run_ux_and_persona_audit)
+    assert sig.parameters["timeout_sec"].default == 65.0
+
+    # UXAuditResult dataclass roundtrip includes vlm_fallback_reason
+    res_obj = ux_audit.UXAuditResult(
+        passed=True,
+        overall_score=7.0,
+        visual_polish=7,
+        layout_contrast=7,
+        spec_match=7,
+        mode="empirical",
+        vlm_fallback_reason="VLM exited with code 1",
+    )
+    res_dict = res_obj.to_dict()
+    assert res_dict["vlm_fallback_reason"] == "VLM exited with code 1"
+    assert res_dict["mode"] == "empirical"
+
+    # Mobile overflow heuristics detect fixed viewport meta, uncollapsed sidebar, and rigid CSS grid
+    fixed_vp_issues = ux_audit._detect_mobile_overflow(
+        '<html><head><meta name="viewport" content="width=1024"></head><body>Hi</body></html>'
+    )
+    assert any("viewport" in i.lower() and "1024" in i for i in fixed_vp_issues)
+
+    sidebar_issues = ux_audit._detect_mobile_overflow(
+        '<html><head><style>.sidebar { width: 320px; }</style></head><body><aside class="sidebar">Nav</aside></body></html>'
+    )
+    assert any("sidebar" in i.lower() and "320px" in i for i in sidebar_issues)
+
+    rigid_grid_issues = ux_audit._detect_mobile_overflow(
+        '<html><head><style>.layout { display: grid; grid-template-columns: 240px 1fr 260px; }</style></head><body></body></html>'
+    )
+    assert any("grid-template-columns" in i.lower() for i in rigid_grid_issues)
+
+    # Responsive @media grid does NOT false-positive
+    responsive_grid_issues = ux_audit._detect_mobile_overflow(
+        '<html><head><style>.layout { display: grid; grid-template-columns: 240px 1fr 260px; } '
+        '@media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }</style></head><body></body></html>'
+    )
+    assert responsive_grid_issues == []
+
+    # VLM prompt resolves relative screenshot paths into absolute paths
+    rel_shot = tmp_path / "shots" / "desktop_preview.png"
+    rel_shot.parent.mkdir(parents=True, exist_ok=True)
+    rel_shot.write_bytes(b"png")
+    vlm_prompt = ux_audit._build_vlm_audit_prompt(
+        "http://127.0.0.1:8000/",
+        "Test prompt",
+        {
+            "http_status": 200,
+            "desktop_screenshot": str(rel_shot),
+            "mobile_screenshot": None,
+            "dom_summary": {},
+            "mobile": {},
+        },
+    )
+    assert str(rel_shot.resolve()) in vlm_prompt
+
+    # VLM non-zero exit records fallback reason cleanly
+    monkeypatch.setattr(ux_audit, "_find_chrome_binary", lambda: None)
+    monkeypatch.setattr("orchestrator.preview._find_chrome_binary", lambda: None)
+    monkeypatch.setattr(ux_audit.shutil, "which", lambda name: "/usr/local/bin/agy" if name == "agy" else None)
+    monkeypatch.setattr(
+        ux_audit.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 2, stdout="", stderr="permission denied"),
+    )
+    server, base_url = _start_test_server(
+        {
+            "/": (200, "text/html; charset=utf-8", _GOOD_HTML),
+            "/app.css": (200, "text/css; charset=utf-8", "body { margin: 0; }"),
+            "/app.js": (200, "application/javascript; charset=utf-8", "console.log(1);"),
+        }
+    )
+    try:
+        err_result = ux_audit.run_ux_and_persona_audit(
+            f"{base_url}/",
+            "Build a Sprint Task Board",
+            out_dir=tmp_path / "vlm_err",
+            use_llm=True,
+        )
+        assert err_result["mode"] == "empirical"
+        assert "code 2" in err_result["vlm_fallback_reason"]
+        assert "permission denied" in err_result["vlm_fallback_reason"]
     finally:
         server.shutdown()
         server.server_close()

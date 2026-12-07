@@ -169,8 +169,8 @@ def test_status_embed_includes_review_pr_field(tmp_path: Path) -> None:
         pr_url="https://github.com/jeffrand/orchestrator/pull/42",
     )
     field_map = {f["name"]: f["value"] for f in embed["fields"]}
-    assert field_map["Review PR"] == "[Open PR ↗](https://github.com/jeffrand/orchestrator/pull/42)"
-    assert field_map["Full Steps / Responses"] == "[Transcript ↗](https://dash.example.test/tasks/task_20261206_aa11bb)"
+    assert field_map["Review PR"].replace("\u00a0", " ") == "[Open PR ↗](https://github.com/jeffrand/orchestrator/pull/42)"
+    assert field_map["Full Steps / Responses"].replace("\u00a0", " ") == "[Transcript ↗](https://dash.example.test/tasks/task_20261206_aa11bb)"
 
 
 def test_format_step_update_falls_back_to_thinking_when_text_empty() -> None:
@@ -299,7 +299,9 @@ def test_mission_control_html_and_discord_action_components() -> None:
     btns = DiscordGatewayClient._build_action_components("demo-1234", "in_review")
     assert len(btns) == 1
     labels = [c["label"] for c in btns[0]["components"]]
-    assert labels == ["Approve & Merge", "Steer / Revise", "Kill Hypothesis"]
+    assert labels == ["Approve & Merge", "Steer / Revise", "Discard"]
+    exp_btns = DiscordGatewayClient._build_action_components("demo-1234", "in_review", is_experiment=True)
+    assert [c["label"] for c in exp_btns[0]["components"]] == ["Approve & Merge", "Steer / Revise", "Kill Hypothesis"]
     assert DiscordGatewayClient._build_action_components("demo-1234", "done") == []
 
 
@@ -868,3 +870,311 @@ async def test_dashboard_enriched_tasks_and_ui_proof_contracts(redis_url: str, t
     # Verify setFilter in TASK_TRANSCRIPT_HTML only toggles .filter-btn (never clearing #preview-link)
     assert "querySelectorAll('.filter-btn')" in TASK_TRANSCRIPT_HTML
     assert "querySelectorAll('.btn')" not in TASK_TRANSCRIPT_HTML
+
+
+def _raw_http_request(port: int, raw: bytes) -> tuple[int, str]:
+    import socket
+
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(raw)
+        chunks: list[bytes] = []
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+            if b"\r\n\r\n" in b"".join(chunks):
+                break
+    text = b"".join(chunks).decode("latin1", errors="replace")
+    status_line = text.splitlines()[0] if text else ""
+    parts = status_line.split()
+    code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+    return code, text
+
+
+def test_dashboard_security_content_length_redirect_cooldown_and_header_stripping(
+    redis_url: str, tmp_path: Path
+) -> None:
+    import json
+    import threading
+    import httpx
+    import redis as sync_redis
+    from orchestrator.ops_healer import COOLDOWN_KEY_PREFIX, OpsHealer
+    from orchestrator.preview import PreviewManager
+    from orchestrator.projects import ProjectConfig, ProjectRegistry
+    from orchestrator.web_dashboard import _QuietThreadingHTTPServer, make_handler
+
+    r = sync_redis.from_url(redis_url, decode_responses=True)
+    r.flushdb()
+
+    app_dir = tmp_path / "header-demo"
+    app_dir.mkdir()
+    (app_dir / "app.py").write_text(
+        '''import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        hdrs = {k.lower(): v for k, v in self.headers.items()}
+        body = json.dumps({"headers": hdrs}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        self.do_GET()
+
+    def log_message(self, format, *args):
+        return
+
+port = int(os.environ.get("PORT", "0"))
+ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+''',
+        encoding="utf-8",
+    )
+
+    reg = ProjectRegistry(tmp_path / "projects.json")
+    reg.register(ProjectConfig(name="header-demo", channel_id="chan-hdr", repo_root=str(app_dir)))
+    mgr = PreviewManager(redis_url)
+    server = _QuietThreadingHTTPServer(("127.0.0.1", 0), make_handler(redis_url, registry=reg, preview_manager=mgr))
+    dash_port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{dash_port}"
+
+    try:
+        # 1. Invalid / negative / oversized Content-Length on /api/ops/report-error
+        code_bad, _ = _raw_http_request(
+            dash_port,
+            b"POST /api/ops/report-error HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: notanint\r\nConnection: close\r\n\r\n",
+        )
+        assert code_bad == 400
+
+        code_neg, _ = _raw_http_request(
+            dash_port,
+            b"POST /api/ops/report-error HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -5\r\nConnection: close\r\n\r\n",
+        )
+        assert code_neg == 400
+
+        oversize = 5 * 1024 * 1024 + 1
+        code_big, _ = _raw_http_request(
+            dash_port,
+            f"POST /api/ops/report-error HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {oversize}\r\nConnection: close\r\n\r\n".encode(),
+        )
+        assert code_big == 413
+
+        # Oversized & invalid Content-Length on preview proxy endpoint
+        code_proxy_bad, _ = _raw_http_request(
+            dash_port,
+            b"POST /preview/header-demo/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: xyz\r\nConnection: close\r\n\r\n",
+        )
+        assert code_proxy_bad == 400
+
+        code_proxy_big, _ = _raw_http_request(
+            dash_port,
+            f"POST /preview/header-demo/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {oversize}\r\nConnection: close\r\n\r\n".encode(),
+        )
+        assert code_proxy_big == 413
+
+        with httpx.Client(follow_redirects=False, timeout=10.0) as client:
+            # 2. Safe redirect target validation (reject CRLF, open-redirect, traversal)
+            for bad_target in (
+                "foo%0d%0aSet-Cookie:%20pwn=1",
+                "%2F%2Fevil.com",
+                "%2e%2e",
+                "bad%20space",
+                "evil@host",
+            ):
+                resp = client.get(f"{base}/preview/{bad_target}")
+                assert resp.status_code == 400, f"Expected 400 for {bad_target}, got {resp.status_code}"
+
+            # 3. cooldown_sec clamping (>= 30, <= 86400) on /api/ops/report-error
+            err_msg = "ZeroDivisionError: division by zero in billing/calc.py"
+            r1 = client.post(
+                f"{base}/api/ops/report-error",
+                json={"project": "header-demo", "error": err_msg, "cooldown_sec": 0},
+            )
+            assert r1.status_code == 200
+            assert r1.json()["should_trigger_heal"] is True
+
+            # Second immediate call with cooldown_sec=0 must still deduplicate because cooldown was clamped >= 30
+            r2 = client.post(
+                f"{base}/api/ops/report-error",
+                json={"project": "header-demo", "error": err_msg, "cooldown_sec": 0},
+            )
+            assert r2.status_code == 200
+            assert r2.json()["should_trigger_heal"] is False
+            assert r2.json()["incident"]["occurrences"] == 2
+
+            sig = OpsHealer.compute_signature("header-demo", err_msg)
+            ttl = r.ttl(f"{COOLDOWN_KEY_PREFIX}{sig}")
+            assert 1 <= ttl <= 30
+
+            # Upper bound clamping (<= 86400) and boolean rejection
+            r_hi = client.post(
+                f"{base}/api/ops/report-error",
+                json={"project": "header-demo", "error": "KeyError: upper-bound-test", "cooldown_sec": 999999},
+            )
+            assert r_hi.status_code == 200
+            sig_hi = OpsHealer.compute_signature("header-demo", "KeyError: upper-bound-test")
+            assert 86000 <= r.ttl(f"{COOLDOWN_KEY_PREFIX}{sig_hi}") <= 86400
+
+            r_bool = client.post(
+                f"{base}/api/ops/report-error",
+                json={"project": "header-demo", "error": "ValueError: bool test", "cooldown_sec": False},
+            )
+            assert r_bool.status_code == 400
+
+            # 4. Strip Cookie, Authorization, Proxy-Authorization headers when proxying to previews
+            hdr_resp = client.get(
+                f"{base}/preview/header-demo/headers",
+                headers={
+                    "Cookie": "mc_session=supersecret; orchestrator_preview_target=header-demo",
+                    "Authorization": "Bearer secret-token",
+                    "Proxy-Authorization": "Basic dXNlcjpwYXNz",
+                    "X-Custom-Forward": "preserve-me",
+                },
+            )
+            assert hdr_resp.status_code == 200
+            forwarded = hdr_resp.json()["headers"]
+            assert forwarded.get("x-custom-forward") == "preserve-me"
+            assert "cookie" not in forwarded
+            assert "authorization" not in forwarded
+            assert "proxy-authorization" not in forwarded
+    finally:
+        mgr.stop_preview("header-demo")
+        server.shutdown()
+        server.server_close()
+
+
+def test_dashboard_screenshot_deduplication(tmp_path: Path) -> None:
+    import struct
+    from orchestrator.projects import ProjectConfig, ProjectRegistry
+    from orchestrator.web_dashboard import _find_task_screenshots
+
+    repo = tmp_path / "shot-proj"
+    tid_same = "task_20261207_aa1100"
+    sdir_same = repo / ".worktrees" / tid_same / "track-main" / ".artifacts" / "screenshots"
+    sdir_same.mkdir(parents=True)
+    shared_png = b"\x89PNG\r\n\x1a\nidentical-desktop-capture"
+    (sdir_same / "app_preview.png").write_bytes(shared_png)
+    (sdir_same / "desktop_preview.png").write_bytes(shared_png)
+    (sdir_same / "mobile_preview.png").write_bytes(b"\x89PNG\r\n\x1a\nmobile-capture")
+    (sdir_same / "track-a_preview.png").write_bytes(b"\x89PNG\r\n\x1a\ntrack-a-capture")
+
+    tid_diff = "task_20261207_bb2200"
+    sdir_diff = repo / ".worktrees" / tid_diff / "track-main" / ".artifacts" / "screenshots"
+    sdir_diff.mkdir(parents=True)
+    (sdir_diff / "app_preview.png").write_bytes(b"\x89PNG\r\n\x1a\ndistinct-app-view")
+    (sdir_diff / "desktop_preview.png").write_bytes(b"\x89PNG\r\n\x1a\ndistinct-desktop-view")
+
+    tid_1280 = "task_20261207_cc3300"
+    sdir_1280 = repo / ".worktrees" / tid_1280 / "track-main" / ".artifacts" / "screenshots"
+    sdir_1280.mkdir(parents=True)
+    ihdr_1280 = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 1280, 800) + b"\x08\x02\x00\x00\x00"
+    (sdir_1280 / "app_preview.png").write_bytes(ihdr_1280 + b"A" * 2000)
+    (sdir_1280 / "desktop_preview.png").write_bytes(ihdr_1280 + b"B" * 2005)
+
+    reg = ProjectRegistry(tmp_path / "projects.json")
+    reg.register(ProjectConfig(name="shot-proj", channel_id="chan-shot", repo_root=str(repo)))
+
+    # Identical SHA-256 omits app_preview.png while keeping desktop, mobile, and track shots
+    shots_same = _find_task_screenshots(tid_same, registry=reg)
+    assert "app_preview.png" not in shots_same
+    assert shots_same == ["desktop_preview.png", "mobile_preview.png", "track-a_preview.png"]
+
+    # Distinct captures keep both
+    shots_diff = _find_task_screenshots(tid_diff, registry=reg)
+    assert shots_diff == ["app_preview.png", "desktop_preview.png"]
+
+    # Near-identical 1280x800 desktop captures also omit duplicate app_preview.png
+    shots_1280 = _find_task_screenshots(tid_1280, registry=reg)
+    assert shots_1280 == ["desktop_preview.png"]
+
+
+def test_dashboard_ops_polish_judge_mode_dag_badges_and_header_contracts() -> None:
+    import re
+    import shutil
+    from orchestrator.web_dashboard import DASHBOARD_HTML, TASK_TRANSCRIPT_HTML
+
+    # Static HTML/CSS/JS contracts
+    assert "Promoted &amp; Completed Explores" in DASHBOARD_HTML
+    assert "LLM Blind Judge" in DASHBOARD_HTML
+    assert "Empirical Fallback" in DASHBOARD_HTML
+    assert "LLM Blind Judge" in TASK_TRANSCRIPT_HTML
+    assert "Empirical Fallback" in TASK_TRANSCRIPT_HTML
+    assert "formatDagBadge" in DASHBOARD_HTML
+    assert "incidentStatusMeta" in DASHBOARD_HTML
+    assert "truncateText" in DASHBOARD_HTML
+    assert "renderTimestamp" in DASHBOARD_HTML
+    assert ".header-top" in DASHBOARD_HTML
+    assert "overflow-x:auto" in DASHBOARD_HTML
+
+    # Execute embedded JS renderers in Node when available to verify actual DOM HTML output
+    if shutil.which("node"):
+        script = re.search(r"<script>(.*?)</script>", DASHBOARD_HTML, re.S)
+        assert script is not None
+        fns = script.group(1).split("async function refresh()")[0]
+        probe = (
+            'const window = { location: { pathname: "/" } };\n'
+            + fns
+            + """
+const longErr = "Traceback failure in checkout flow " + "token ".repeat(60) + "regression testing tail";
+const trunc = truncateText(longErr, 260);
+if (!trunc.endsWith("…") || trunc.length > 261) throw new Error("Bad ellipsis truncation: " + trunc);
+if (/\\bregre…$/.test(trunc)) throw new Error("Mid-word truncation: " + trunc);
+
+const iso = "2026-12-07T01:00:25.654212+00:00";
+const tsOut = renderTimestamp(iso);
+if (!tsOut.includes('title="' + iso + '"') || tsOut.includes(">2026-12-07T")) {
+  throw new Error("Raw ISO shown instead of human-readable timestamp: " + tsOut);
+}
+
+latestExplores = [
+  { explore_id: "exp-active", project: "demo", goal: "Active UX", status: "active", options: { a: { preview_path: "/preview/exp-active-a/" } } },
+  { explore_id: "exp-done", project: "demo", goal: "Promoted UX", status: "promoted", promoted_option: "a", options: { a: { preview_path: "/preview/exp-done-a/" } } },
+];
+latestIncidents = [
+  { incident_id: "inc-res", project: "demo", status: "resolved", pr_url: "https://github.com/org/repo/pull/77", heal_task_id: "heal-1", error_text: longErr, updated_at: iso, occurrences: 2, source: "preview_probe" },
+  { incident_id: "inc-pr", project: "demo", status: "pr_ready", error_text: "Ready", updated_at: iso },
+  { incident_id: "inc-heal", project: "demo", status: "healing", error_text: "Healing", updated_at: iso },
+  { incident_id: "inc-ab", project: "demo", status: "aborted", error_text: "Aborted", updated_at: iso },
+  { incident_id: "inc-cl", project: "demo", status: "closed", error_text: "Closed", updated_at: iso },
+];
+const opsHtml = renderOpsView();
+if (!opsHtml.includes("Active /explore Prototypes (1)")) throw new Error("Missing active explores count");
+if (!opsHtml.includes("Promoted &amp; Completed Explores (1)")) throw new Error("Missing promoted explores subsection");
+if (!opsHtml.includes('tag-ship">RESOLVED')) throw new Error("Missing RESOLVED green badge");
+if (!opsHtml.includes('tag-cyan">PR READY')) throw new Error("Missing PR READY badge");
+if (!opsHtml.includes('tag-orange">HEALING')) throw new Error("Missing HEALING badge");
+if (!opsHtml.includes('tag-muted">ABORTED')) throw new Error("Missing ABORTED muted badge");
+if (!opsHtml.includes('tag-muted">CLOSED')) throw new Error("Missing CLOSED muted badge");
+if (!opsHtml.includes('href="https://github.com/org/repo/pull/77"') || !opsHtml.includes(">PR ↗</a>")) {
+  throw new Error("Missing PR link chip on incident");
+}
+
+const llmBrief = renderEvalBrief({ task_id: "t-llm", stage: "in_review", decision_brief: { decision: "SHIP track-a", judge_mode: "llm" } });
+if (!llmBrief.includes("LLM Blind Judge")) throw new Error("Missing LLM Blind Judge pill");
+const empBrief = renderEvalBrief({ task_id: "t-emp", stage: "in_review", decision_brief: { decision: "SHIP track-a", judge_mode: "empirical", judge_fallback_reason: "judge timeout" } });
+if (!empBrief.includes("Empirical Fallback") || !empBrief.includes("judge timeout")) throw new Error("Missing Empirical Fallback pill/tooltip");
+
+if (formatDagBadge({ task_id: "heal-500-abcd", title: "Heal: 500 error", stage: "done", eval: { decision: "SHIP" }, tracks: ["track-main"] }) !== "Healed") {
+  throw new Error("Expected Healed badge");
+}
+if (formatDagBadge({ task_id: "feat-1234", title: "Add button", stage: "done", pr_url: "https://github.com/a/b/pull/1", eval: { decision: "SHIP" }, tracks: ["track-main"] }) !== "Merged") {
+  throw new Error("Expected Merged badge");
+}
+if (formatDagBadge({ task_id: "feat-5678", title: "Cleanup", stage: "done", eval: { decision: "SHIP" }, tracks: ["track-main"] }) !== "Done") {
+  throw new Error("Expected Done badge");
+}
+if (formatDagBadge({ task_id: "exp-1234", title: "A/B Test", stage: "done", decision_brief: { decision: "SHIP track-b", rubric: [{}, {}] }, tracks: ["track-a", "track-b"] }) !== "SHIP track-b") {
+  throw new Error("Expected SHIP track-b badge");
+}
+"""
+        )
+        res = subprocess.run(["node", "-e", probe], capture_output=True, text=True)
+        assert res.returncode == 0, f"Node UI check failed: {res.stderr}"
+

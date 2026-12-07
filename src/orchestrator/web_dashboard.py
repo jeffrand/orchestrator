@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import re
+import struct
 import time
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -104,22 +106,53 @@ def _fresh_registry(registry: ProjectRegistry | None) -> ProjectRegistry:
     return registry
 
 
+def _png_dimensions(data: bytes) -> tuple[int, int] | None:
+    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", data[16:24])
+        return (w, h)
+    return None
+
+
+def _is_duplicate_app_preview(app_bytes: bytes, desktop_bytes: bytes) -> bool:
+    if hashlib.sha256(app_bytes).digest() == hashlib.sha256(desktop_bytes).digest():
+        return True
+    app_dims = _png_dimensions(app_bytes)
+    desktop_dims = _png_dimensions(desktop_bytes)
+    if app_dims == (1280, 800) and desktop_dims == (1280, 800):
+        larger = max(len(app_bytes), len(desktop_bytes))
+        if larger >= 1024 and abs(len(app_bytes) - len(desktop_bytes)) / larger <= 0.02:
+            return True
+    return False
+
+
 def _find_task_screenshots(task_id: str, registry: ProjectRegistry | None = None) -> list[str]:
     if not TASK_ID_RE.match(task_id):
         return []
     reg = _fresh_registry(registry)
     seen: list[str] = []
+    file_locs: dict[str, tuple[Path, Path]] = {}
     for proj in reg.list_projects():
         wt_root = proj.repo_path / ".worktrees" / task_id
         if not wt_root.is_dir():
             continue
-        for track_dir in wt_root.iterdir():
+        for track_dir in sorted(wt_root.iterdir()):
             sdir = track_dir / ".artifacts" / "screenshots"
             if sdir.is_dir():
                 for img in sorted(sdir.iterdir()):
                     if img.is_file() and img.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
                         if img.name not in seen:
                             seen.append(img.name)
+                            file_locs[img.name] = (proj.repo_path, img)
+    if "app_preview.png" in file_locs and "desktop_preview.png" in file_locs:
+        try:
+            app_repo, app_path = file_locs["app_preview.png"]
+            desk_repo, desk_path = file_locs["desktop_preview.png"]
+            app_bytes = open_artifact_nofollow(app_repo, app_path.relative_to(app_repo).as_posix())
+            desk_bytes = open_artifact_nofollow(desk_repo, desk_path.relative_to(desk_repo).as_posix())
+            if _is_duplicate_app_preview(app_bytes, desk_bytes):
+                seen = [name for name in seen if name != "app_preview.png"]
+        except (OSError, ValueError):
+            pass
     return seen
 
 
@@ -495,28 +528,31 @@ DASHBOARD_HTML = """<!doctype html>
     --green:#3fb950; --red:#f85149; --yellow:#d29922; --purple:#a371f7; --cyan:#39c5cf; --orange:#f0883e;
   }
   * { box-sizing:border-box; }
-  body { margin:0; font-family:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); -webkit-font-smoothing:antialiased; overflow-x:hidden; }
+  html { overflow-x:hidden; max-width:100%; }
+  body { margin:0; font-family:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); -webkit-font-smoothing:antialiased; overflow-x:hidden; max-width:100%; }
   header {
     position:sticky; top:0; z-index:20; backdrop-filter:blur(12px);
     background:rgba(7,11,18,0.88); border-bottom:1px solid var(--border);
-    padding:10px 20px; display:flex; flex-wrap:wrap; gap:10px 12px; justify-content:space-between; align-items:center; max-width:100%;
+    padding:10px 20px; display:flex; flex-direction:column; gap:8px; width:100%; max-width:100%;
   }
-  .brand { display:flex; align-items:center; gap:9px; flex-shrink:0; }
+  .header-top { display:flex; flex-wrap:wrap; gap:8px 12px; justify-content:space-between; align-items:center; width:100%; min-width:0; }
+  .brand { display:flex; align-items:center; gap:9px; flex-shrink:0; min-width:0; }
   .live-dot { width:9px; height:9px; border-radius:50%; background:var(--green); box-shadow:0 0 8px var(--green); animation:pulse 2s infinite; }
   @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.45} }
   h1 { font-size:15px; font-weight:600; margin:0; letter-spacing:-0.01em; }
-  .nav { display:flex; gap:6px; align-items:center; flex-wrap:wrap; max-width:100%; }
+  .nav { display:flex; gap:6px; align-items:center; flex-wrap:wrap; width:100%; max-width:100%; min-width:0; overflow-x:auto; }
   .pill { background:var(--surface); color:var(--muted); border:1px solid var(--border); padding:4px 10px; border-radius:999px; font-size:12px; font-weight:500; text-decoration:none; display:inline-flex; align-items:center; gap:5px; white-space:nowrap; }
   .pill:hover { color:var(--text); border-color:#3a4e70; }
   .pill.active { background:#1f6feb22; border-color:var(--accent); color:var(--accent); }
-  .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; max-width:100%; }
+  .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; max-width:100%; min-width:0; }
   .search { background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:7px; padding:5px 10px; font-size:12px; width:175px; outline:none; }
   .search:focus { border-color:var(--accent); }
-  .tabs { display:flex; background:var(--surface); border:1px solid var(--border); border-radius:7px; padding:2px; gap:2px; }
+  .tabs { display:flex; background:var(--surface); border:1px solid var(--border); border-radius:7px; padding:2px; gap:2px; flex-wrap:wrap; max-width:100%; }
   .tab { background:transparent; color:var(--muted); border:none; padding:5px 11px; border-radius:5px; font-size:12px; font-weight:500; cursor:pointer; display:inline-flex; align-items:center; gap:5px; }
   .tab.active { background:var(--card); color:var(--text); }
   .badge-count { background:#d2992233; color:var(--yellow); border:1px solid #d2992266; border-radius:999px; padding:0 6px; font-size:10px; font-weight:700; line-height:1.5; }
-  .mc-layout { display:grid; grid-template-columns:320px minmax(0,1fr); height:calc(100vh - 53px); }
+  #root { width:100%; max-width:100%; overflow-x:hidden; }
+  .mc-layout { display:grid; grid-template-columns:320px minmax(0,1fr); height:calc(100vh - 88px); min-height:480px; }
   @media (max-width:900px) { .mc-layout { grid-template-columns:1fr; height:auto; } }
   .rail { border-right:1px solid var(--border); background:var(--surface); overflow-y:auto; padding:12px; }
   .group-hdr { font-size:10px; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); margin:12px 4px 6px; font-weight:600; }
@@ -532,13 +568,17 @@ DASHBOARD_HTML = """<!doctype html>
   .tag-kill { background:#f8514922; color:var(--red); font-family:inherit; font-weight:600; }
   .tag-warn { background:#d2992222; color:var(--yellow); font-family:inherit; font-weight:600; }
   .tag-cyan { background:#39c5cf22; color:var(--cyan); font-family:inherit; font-weight:600; }
-  .canvas { display:flex; flex-direction:column; overflow-y:auto; padding:16px 20px; gap:14px; }
-  .panel { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }
+  .tag-orange { background:#f0883e22; color:var(--orange); font-family:inherit; font-weight:600; }
+  .tag-muted { background:#6e768122; color:var(--muted); font-family:inherit; font-weight:600; }
+  .tag-indigo { background:#6366f122; color:#a5b4fc; font-family:inherit; font-weight:600; }
+  .canvas { display:flex; flex-direction:column; overflow-y:auto; padding:16px 20px; gap:14px; min-width:0; }
+  .panel { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:14px 16px; min-width:0; max-width:100%; }
   .panel-hdr { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px; }
   .inspector-tabs { display:flex; gap:6px; border-bottom:1px solid var(--border); padding-bottom:8px; margin-bottom:12px; flex-wrap:wrap; }
   .itab { background:transparent; border:1px solid transparent; color:var(--muted); padding:5px 11px; border-radius:6px; font-size:12px; cursor:pointer; display:inline-flex; align-items:center; gap:5px; }
   .itab.active { background:var(--card); border-color:var(--border); color:var(--text); font-weight:600; }
-  .dag-wrap { overflow-x:auto; }
+  .dag-wrap { overflow-x:auto; max-width:100%; }
+  .ops-subhdr { font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.05em; color:var(--muted); margin:16px 0 8px; padding-top:12px; border-top:1px solid var(--border); }
   .phase-group { border:1px solid var(--border); border-radius:7px; padding:7px 10px; margin-bottom:8px; background:var(--card); font-size:12px; color:var(--muted); }
   .step-card { border-left:3px solid var(--green); background:var(--card); border-radius:7px; padding:10px 12px; margin-bottom:10px; font-size:12.5px; line-height:1.5; }
   .step-card.is-tool { border-left-color:var(--accent); font-family:ui-monospace,monospace; font-size:11.5px; }
@@ -582,21 +622,23 @@ DASHBOARD_HTML = """<!doctype html>
 </head>
 <body>
 <header>
-  <div class="brand">
-    <span class="live-dot" title="SSE + live updates"></span>
-    <h1 id="page-title">Orchestrator — Mission Control</h1>
-  </div>
-  <div class="nav" id="proj-nav"></div>
-  <div class="controls">
-    <input id="search" class="search" type="search" placeholder="Filter tasks..." oninput="render()" />
-    <div id="proj-preview-slot"></div>
-    <div class="tabs">
-      <button class="tab active" data-view="mission" onclick="setView('mission', this)">Mission Control</button>
-      <button class="tab" data-view="dag" onclick="setView('dag', this)">Dependency DAG</button>
-      <button class="tab" data-view="ops" onclick="setView('ops', this)">Explores / Ops <span id="ops-badge" class="badge-count" style="display:none"></span></button>
-      <button class="tab" data-view="timeline" onclick="setView('timeline', this)">Timeline</button>
+  <div class="header-top">
+    <div class="brand">
+      <span class="live-dot" title="SSE + live updates"></span>
+      <h1 id="page-title">Orchestrator — Mission Control</h1>
+    </div>
+    <div class="controls">
+      <input id="search" class="search" type="search" placeholder="Filter tasks..." oninput="render()" />
+      <div id="proj-preview-slot"></div>
+      <div class="tabs">
+        <button class="tab active" data-view="mission" onclick="setView('mission', this)">Mission Control</button>
+        <button class="tab" data-view="dag" onclick="setView('dag', this)">Dependency DAG</button>
+        <button class="tab" data-view="ops" onclick="setView('ops', this)">Explores / Ops <span id="ops-badge" class="badge-count" style="display:none"></span></button>
+        <button class="tab" data-view="timeline" onclick="setView('timeline', this)">Timeline</button>
+      </div>
     </div>
   </div>
+  <div class="nav" id="proj-nav"></div>
 </header>
 <div id="root">Loading...</div>
 <script>
@@ -615,8 +657,77 @@ const STATUS_COLORS = {
   done:'#3fb950', blocked:'#f85149', killed:'#6e7681'
 };
 
+const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+
 function esc(s) {
   return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
+function truncateText(text, maxLen = 260) {
+  const s = String(text || '').trim();
+  if (s.length <= maxLen) return s;
+  const slice = s.slice(0, maxLen);
+  const lastSpace = slice.lastIndexOf(' ');
+  const cut = lastSpace > Math.floor(maxLen * 0.6) ? slice.slice(0, lastSpace) : slice;
+  return cut.replace(/[\\s,.;:!?-]+$/, '') + '…';
+}
+
+function formatTimestamp(iso) {
+  const raw = String(iso || '').trim();
+  if (!raw) return '';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  const diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
+  if (diffSec >= 0 && diffSec < 60) return 'just now';
+  if (diffSec >= 60 && diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec >= 3600 && diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  const mon = MONTHS[d.getUTCMonth()];
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${mon} ${day}, ${hh}:${mm} UTC`;
+}
+
+function renderTimestamp(iso) {
+  const raw = String(iso || '').trim();
+  if (!raw) return '';
+  return `<span title="${esc(raw)}">${esc(formatTimestamp(raw))}</span>`;
+}
+
+function formatDagBadge(t) {
+  const stage = String(t.stage || 'pending');
+  const brief = t.decision_brief || t.eval || {};
+  const dec = String(brief.decision || '').trim();
+  const tracks = Array.isArray(t.tracks) ? t.tracks : [];
+  const isExperiment = tracks.length > 1
+    || (Array.isArray(brief.rubric) && brief.rubric.length > 1)
+    || (Array.isArray(brief.scorecard) && brief.scorecard.length > 1);
+  const isHeal = /^heal[-_\\s:]/i.test(String(t.task_id || '')) || /^heal\\s*:/i.test(String(t.title || ''));
+  if (stage === 'done') {
+    if (isHeal) return 'Healed';
+    if (isExperiment && dec) return dec;
+    if (t.pr_url) return 'Merged';
+    if (dec && /^SHIP\\b/i.test(dec)) return dec.toUpperCase() === 'SHIP' ? 'Done' : dec;
+    return 'Done';
+  }
+  if (stage === 'killed') {
+    return dec && /KILL/i.test(dec) ? dec : 'Killed';
+  }
+  const label = stage.replace(/_/g, ' ');
+  return dec ? `${label} • ${dec}` : label;
+}
+
+function incidentStatusMeta(rawStatus) {
+  const st = String(rawStatus || 'open').toLowerCase();
+  if (st === 'resolved') return { label: 'RESOLVED', cls: 'tag-ship' };
+  if (st === 'pr_ready') return { label: 'PR READY', cls: 'tag-cyan' };
+  if (st === 'healing') return { label: 'HEALING', cls: 'tag-orange' };
+  if (st === 'open') return { label: 'OPEN', cls: 'tag-kill' };
+  if (st === 'failed') return { label: 'FAILED', cls: 'tag-kill' };
+  if (st === 'closed') return { label: 'CLOSED', cls: 'tag-muted' };
+  if (st === 'aborted') return { label: 'ABORTED', cls: 'tag-muted' };
+  if (st === 'deduplicated') return { label: 'DEDUPED', cls: 'tag-muted' };
+  return { label: st.toUpperCase(), cls: 'tag-muted' };
 }
 
 function renderMarkdownSafe(md) {
@@ -691,8 +802,8 @@ function updateOpsBadge() {
   if (!badge) return;
   const scopedExplores = activeProject ? latestExplores.filter(e => e.project === activeProject) : latestExplores;
   const scopedIncidents = activeProject ? latestIncidents.filter(i => i.project === activeProject) : latestIncidents;
-  const activeCount = scopedExplores.filter(e => e.status === 'active' || e.status === 'open').length
-    + scopedIncidents.filter(i => i.status === 'open').length;
+  const activeCount = scopedExplores.filter(e => ['active', 'open'].includes(String(e.status || 'active').toLowerCase())).length
+    + scopedIncidents.filter(i => ['open', 'healing'].includes(String(i.status || 'open').toLowerCase())).length;
   if (activeCount > 0) {
     badge.textContent = String(activeCount);
     badge.style.display = 'inline-block';
@@ -763,15 +874,14 @@ function renderDag(tasks) {
       }
     });
     const title = (t.title || t.task_id).slice(0, 26);
-    const brief = t.decision_brief || t.eval || {};
-    const ev = brief.decision ? brief.decision : '';
+    const dagBadge = formatDagBadge(t);
     nodes += `
       <g style="cursor:pointer" onclick="selectTask('${esc(t.task_id)}')">
         <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="9" fill="#141c2b" stroke="${t.task_id===selectedId?'#f0f4fa':col}" stroke-width="${t.task_id===selectedId?2.5:1.8}"/>
         <circle cx="${p.x+14}" cy="${p.y+21}" r="4.5" fill="${col}"/>
         <text x="${p.x+25}" y="${p.y+25}" fill="#f0f4fa" font-size="12" font-weight="600">${esc(title)}</text>
         <text x="${p.x+14}" y="${p.y+42}" fill="#8698b3" font-size="10">${esc(t.runner || 'agy')} • ${esc(t.project)}</text>
-        <text x="${p.x+14}" y="${p.y+57}" fill="${col}" font-size="10" font-weight="600">${esc(t.stage.replace(/_/g,' '))}${ev ? ' • ' + esc(ev) : ''}</text>
+        <text x="${p.x+14}" y="${p.y+57}" fill="${col}" font-size="10" font-weight="600">${esc(dagBadge)}</text>
       </g>`;
   });
   return `<div class="dag-wrap"><svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${edges}${nodes}</svg></div>`;
@@ -898,10 +1008,20 @@ function renderEvalBrief(task) {
     ? `<div class="rule-item" style="margin-top:12px"><strong>Rule Learned:</strong> ${esc(brief.rule_learned)}</div>`
     : '';
 
+  const judgeMode = String(brief.judge_mode || (task.eval || {}).judge_mode || '').toLowerCase();
+  const judgeReason = String(brief.judge_fallback_reason || (task.eval || {}).judge_fallback_reason || '').trim();
+  let judgeBadge = '';
+  if (judgeMode === 'llm') {
+    judgeBadge = `<span class="tag tag-indigo" title="Evaluated by blind LLM judge">LLM Blind Judge</span>`;
+  } else if (judgeMode === 'empirical') {
+    const tip = judgeReason || 'Evaluated via empirical rubric fallback';
+    judgeBadge = `<span class="tag tag-warn" title="${esc(tip)}">Empirical Fallback</span>`;
+  }
+
   return `
     <div class="step-card" style="border-left-color:${dec.includes('KILL')?'var(--red)':dec==='PENDING'?'var(--muted)':'var(--green)'}">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
-        <div><strong>Recommendation:</strong> <span class="tag ${dec.includes('KILL')?'tag-kill':dec==='PENDING'?'':'tag-ship'}">${esc(dec)}</span></div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong>Recommendation:</strong> <span class="tag ${dec.includes('KILL')?'tag-kill':dec==='PENDING'?'':'tag-ship'}">${esc(dec)}</span>${judgeBadge}</div>
         ${task.cost_usd ? `<span style="font-size:11px;color:var(--muted)">Cost: $${esc(task.cost_usd)} • Duration: ${esc(task.duration_ms || '')}ms</span>` : ''}
       </div>
       ${rationale ? `<div style="margin-top:8px;font-size:13px"><strong>Verdict Rationale:</strong> ${esc(rationale)}</div>` : ''}
@@ -1089,60 +1209,80 @@ function renderInspector(task) {
     </div>`;
 }
 
+function renderExploreCard(ex) {
+  const opts = ex.options || {};
+  const optA = opts.a || {};
+  const optB = opts.b || {};
+  const hrefA = optA.preview_path || (optA.preview_target_id ? `/preview/${encodeURIComponent(optA.preview_target_id)}/` : (optA.public_url || ''));
+  const hrefB = optB.preview_path || (optB.preview_target_id ? `/preview/${encodeURIComponent(optB.preview_target_id)}/` : (optB.public_url || ''));
+  const st = String(ex.status || 'active').toLowerCase();
+  const stCls = st === 'promoted' ? 'tag-ship' : st === 'killed' ? 'tag-kill' : (st === 'closed' || st === 'aborted') ? 'tag-muted' : 'tag-cyan';
+  const qs = Array.isArray(ex.tradeoff_questions) ? ex.tradeoff_questions : [];
+  const tsHtml = (ex.updated_at || ex.created_at) ? ` • ${renderTimestamp(ex.updated_at || ex.created_at)}` : '';
+  return `<div class="ops-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <strong>${esc(ex.goal || ex.explore_id)}</strong>
+      <span style="display:flex;gap:5px"><span class="tag tag-proj">${esc(ex.project || '')}</span><span class="tag ${stCls}">${esc(st.toUpperCase())}</span></span>
+    </div>
+    <div style="font-size:11px;color:var(--muted);margin-top:4px">${esc(ex.explore_id)}${ex.promoted_option ? ` • Promoted Option ${esc(String(ex.promoted_option).toUpperCase())}` : ''}${tsHtml}</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:9px">
+      ${hrefA ? `<a class="pill ${ex.promoted_option==='a'||st==='active'?'active':''}" href="${esc(hrefA)}" target="_blank" rel="noopener">Option A ↗</a>` : ''}
+      ${hrefB ? `<a class="pill ${ex.promoted_option==='b'||st==='active'?'active':''}" href="${esc(hrefB)}" target="_blank" rel="noopener">Option B ↗</a>` : ''}
+    </div>
+    ${qs.length ? `<details class="phase-group" style="margin-top:9px;margin-bottom:0"><summary>Tradeoff Questions (${qs.length})</summary><ol style="margin:6px 0 0 18px;padding:0">${qs.map(q => `<li style="margin-bottom:3px">${esc(q)}</li>`).join('')}</ol></details>` : ''}
+  </div>`;
+}
+
 function renderOpsView() {
   const explores = activeProject ? latestExplores.filter(e => e.project === activeProject) : latestExplores;
   const incidents = activeProject ? latestIncidents.filter(i => i.project === activeProject) : latestIncidents;
 
-  const exploreCards = explores.length ? explores.map(ex => {
-    const opts = ex.options || {};
-    const optA = opts.a || {};
-    const optB = opts.b || {};
-    const hrefA = optA.preview_path || (optA.preview_target_id ? `/preview/${encodeURIComponent(optA.preview_target_id)}/` : (optA.public_url || ''));
-    const hrefB = optB.preview_path || (optB.preview_target_id ? `/preview/${encodeURIComponent(optB.preview_target_id)}/` : (optB.public_url || ''));
-    const st = String(ex.status || 'active');
-    const stCls = st === 'promoted' ? 'tag-ship' : st === 'killed' ? 'tag-kill' : 'tag-cyan';
-    const qs = Array.isArray(ex.tradeoff_questions) ? ex.tradeoff_questions : [];
-    return `<div class="ops-card">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-        <strong>${esc(ex.goal || ex.explore_id)}</strong>
-        <span style="display:flex;gap:5px"><span class="tag tag-proj">${esc(ex.project || '')}</span><span class="tag ${stCls}">${esc(st)}</span></span>
-      </div>
-      <div style="font-size:11px;color:var(--muted);margin-top:4px">${esc(ex.explore_id)}${ex.promoted_option ? ` • Promoted Option ${esc(String(ex.promoted_option).toUpperCase())}` : ''}</div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:9px">
-        ${hrefA ? `<a class="pill ${ex.promoted_option==='a'||st==='active'?'active':''}" href="${esc(hrefA)}" target="_blank" rel="noopener">Option A ↗</a>` : ''}
-        ${hrefB ? `<a class="pill ${ex.promoted_option==='b'||st==='active'?'active':''}" href="${esc(hrefB)}" target="_blank" rel="noopener">Option B ↗</a>` : ''}
-      </div>
-      ${qs.length ? `<details class="phase-group" style="margin-top:9px;margin-bottom:0"><summary>Tradeoff Questions (${qs.length})</summary><ol style="margin:6px 0 0 18px;padding:0">${qs.map(q => `<li style="margin-bottom:3px">${esc(q)}</li>`).join('')}</ol></details>` : ''}
-    </div>`;
-  }).join('') : '<p style="color:var(--muted);font-size:12px">No /explore prototype sessions yet.</p>';
+  const activeExplores = explores.filter(e => ['active', 'open'].includes(String(e.status || 'active').toLowerCase()));
+  const completedExplores = explores.filter(e => !['active', 'open'].includes(String(e.status || 'active').toLowerCase()));
+
+  const activeExploreCards = activeExplores.length
+    ? activeExplores.map(renderExploreCard).join('')
+    : '<p style="color:var(--muted);font-size:12px">No active /explore prototype sessions.</p>';
+  const completedExploreSection = completedExplores.length
+    ? `<div class="ops-subhdr">Promoted &amp; Completed Explores (${completedExplores.length})</div>${completedExplores.map(renderExploreCard).join('')}`
+    : '';
 
   const incidentCards = incidents.length ? incidents.map(inc => {
-    const st = String(inc.status || 'open');
-    const stCls = st === 'pr_ready' ? 'tag-ship' : st === 'failed' ? 'tag-kill' : st === 'open' ? 'tag-warn' : '';
+    const meta = incidentStatusMeta(inc.status);
+    const fullErr = String(inc.error_text || '').trim();
+    const shortErr = truncateText(fullErr, 260);
+    const prLink = inc.pr_url
+      ? `<a class="pill active" href="${esc(inc.pr_url)}" target="_blank" rel="noopener">PR ↗</a>`
+      : '';
     const healLink = inc.heal_task_id
       ? `<a class="pill active" href="/tasks/${encodeURIComponent(inc.heal_task_id)}">Heal Task ↗</a>`
       : '';
+    const tsHtml = renderTimestamp(inc.updated_at || inc.created_at || '');
+    const metaLeft = inc.url
+      ? `${esc(inc.url)}${tsHtml ? ` • ${tsHtml}` : ''}`
+      : tsHtml;
     return `<div class="ops-card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
         <div><strong>${esc(inc.incident_id)}</strong> <span class="tag tag-proj">${esc(inc.project || '')}</span></div>
-        <div style="display:flex;gap:5px;align-items:center">
-          <span class="tag ${stCls}">${esc(st)}</span>
+        <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">
+          <span class="tag ${meta.cls}">${esc(meta.label)}</span>
           <span class="tag">×${esc(inc.occurrences || 1)}</span>
           <span class="tag">${esc(inc.source || 'runtime_error')}</span>
         </div>
       </div>
-      <div style="margin-top:6px;font-family:ui-monospace,monospace;font-size:11.5px;color:#d6e0f0;word-break:break-word">${esc(String(inc.error_text || '').slice(0, 260))}</div>
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;font-size:11px;color:var(--muted)">
-        <span>${inc.url ? esc(inc.url) : esc(inc.updated_at || '')}</span>
-        ${healLink}
+      <div style="margin-top:6px;font-family:ui-monospace,monospace;font-size:11.5px;color:#d6e0f0;word-break:break-word"${fullErr.length > 260 ? ` title="${esc(fullErr)}"` : ''}>${esc(shortErr)}</div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;font-size:11px;color:var(--muted)">
+        <span>${metaLeft}</span>
+        <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">${prLink}${healLink}</span>
       </div>
     </div>`;
   }).join('') : '<p style="color:var(--muted);font-size:12px">No Ops Healer incidents recorded.</p>';
 
   return `<div class="ops-grid">
     <div class="panel">
-      <div class="panel-hdr"><strong style="font-size:14px">🧪 Active /explore Prototypes (${explores.length})</strong></div>
-      ${exploreCards}
+      <div class="panel-hdr"><strong style="font-size:14px">🧪 Active /explore Prototypes (${activeExplores.length})</strong></div>
+      ${activeExploreCards}
+      ${completedExploreSection}
     </div>
     <div class="panel">
       <div class="panel-hdr"><strong style="font-size:14px">🩺 Ops Healer Incidents (${incidents.length})</strong></div>
@@ -1196,9 +1336,9 @@ function render() {
       <div class="timeline-item">
         <div style="display:flex;justify-content:space-between;gap:8px">
           <div><a href="/tasks/${encodeURIComponent(e.task_id)}" style="text-decoration:none"><span class="tag">${esc(e.task_id)}</span></a> <strong>${esc(e.kind)}</strong></div>
-          <span style="color:var(--muted);font-size:11px">${esc(e.timestamp_utc)}</span>
+          <span style="color:var(--muted);font-size:11px">${renderTimestamp(e.timestamp_utc)}</span>
         </div>
-        <pre>${esc(((e.payload||{}).summary||'').slice(0,300))}</pre>
+        <pre>${esc(truncateText((e.payload||{}).summary||'', 300))}</pre>
       </div>`).join('') || '<p style="color:var(--muted)">No timeline events yet.</p>') + '</div>';
   }
 }
@@ -1255,6 +1395,7 @@ TASK_TRANSCRIPT_HTML = """<!doctype html>
   .tag-pass { background:#3fb95022; color:var(--green); font-family:inherit; font-weight:600; }
   .tag-fail { background:#f8514922; color:var(--red); font-family:inherit; font-weight:600; }
   .tag-warn { background:#d2992222; color:var(--yellow); font-family:inherit; font-weight:600; }
+  .tag-indigo { background:#6366f122; color:#a5b4fc; font-family:inherit; font-weight:600; }
   .shots { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:10px; margin-top:12px; }
   .shots img { width:100%; border-radius:8px; border:1px solid var(--border); }
   .step { background:var(--surface); border:1px solid var(--border); border-radius:9px; padding:12px 15px; margin-bottom:10px; }
@@ -1292,7 +1433,23 @@ const previewLinkEl = document.getElementById('preview-link');
 previewLinkEl.href = `/preview/${encodeURIComponent(tid)}/`;
 let stepFilter = 'all';
 let latest = null;
+const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 function esc(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function formatTs(iso) {
+  const raw = String(iso || '').trim();
+  if (!raw) return '';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  const diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
+  if (diffSec >= 0 && diffSec < 60) return 'just now';
+  if (diffSec >= 60 && diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec >= 3600 && diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  const mon = MONTHS[d.getUTCMonth()];
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${mon} ${day}, ${hh}:${mm} UTC`;
+}
 function renderMd(md) {
   let out = esc(md||'');
   out = out.replace(/```[\\w-]*\\n([\\s\\S]*?)```/g, (_, c) => `<pre class="cmd">${c}</pre>`);
@@ -1319,8 +1476,13 @@ function renderTranscript(data) {
 
   const ux = data.ux_audit;
   const uxHtml = ux ? `<div class="meta-card"><strong>UX &amp; Persona Audit:</strong> <span class="tag ${ux.passed?'tag-pass':'tag-fail'}">${ux.passed?'PASS':'FAIL'}</span> Visual ${esc(ux.visual_polish)}/10 · Layout ${esc(ux.layout_contrast)}/10 · Spec ${esc(ux.spec_match)}/10</div>` : '';
-  const briefHtml = (ev.verdict_rationale || (ev.risks_for_human && ev.risks_for_human.length))
-    ? `<div class="meta-card"><strong>Decision Brief (${esc(ev.decision||'PENDING')}):</strong> ${esc(ev.verdict_rationale || ev.evidence || '')}${(ev.risks_for_human||[]).length ? `<div style="margin-top:4px;color:var(--yellow)">⚠️ Risks: ${esc(ev.risks_for_human.join(' • '))}</div>` : ''}</div>`
+  const jMode = String(ev.judge_mode || '').toLowerCase();
+  const jTip = String(ev.judge_fallback_reason || '').trim() || 'Evaluated via empirical rubric fallback';
+  const jBadge = jMode === 'llm'
+    ? ' <span class="tag tag-indigo" title="Evaluated by blind LLM judge">LLM Blind Judge</span>'
+    : (jMode === 'empirical' ? ` <span class="tag tag-warn" title="${esc(jTip)}">Empirical Fallback</span>` : '');
+  const briefHtml = (ev.verdict_rationale || (ev.risks_for_human && ev.risks_for_human.length) || jBadge)
+    ? `<div class="meta-card"><strong>Decision Brief (${esc(ev.decision||'PENDING')}):</strong>${jBadge} ${esc(ev.verdict_rationale || ev.evidence || '')}${(ev.risks_for_human||[]).length ? `<div style="margin-top:4px;color:var(--yellow)">⚠️ Risks: ${esc(ev.risks_for_human.join(' • '))}</div>` : ''}</div>`
     : '';
   const healHtml = (data.repair_history && data.repair_history.length)
     ? `<div class="meta-card"><strong>🩹 Self-Heal Timeline:</strong> ${data.repair_history.map(r => `Attempt ${esc(r.attempt)} (${esc(r.trigger)}: ${esc(r.outcome)})`).join(' → ')}</div>`
@@ -1343,7 +1505,7 @@ function renderTranscript(data) {
   if (stepFilter === 'tool') steps = steps.filter(s => !!s.tool_name);
   if (!steps.length) {
     document.getElementById('content').innerHTML = (data.events || []).map(e =>
-      `<div class="step"><div class="step-hdr"><span>[${esc(e.kind)}] ${esc(e.source)}</span><span>${esc(e.timestamp_utc)}</span></div>${renderMd((e.payload||{}).summary||'')}</div>`
+      `<div class="step"><div class="step-hdr"><span>[${esc(e.kind)}] ${esc(e.source)}</span><span title="${esc(e.timestamp_utc)}">${esc(formatTs(e.timestamp_utc))}</span></div>${renderMd((e.payload||{}).summary||'')}</div>`
     ).join('') || '<p style="color:var(--muted)">No steps recorded yet.</p>';
     return;
   }
@@ -1374,12 +1536,17 @@ setInterval(load, 8000);
 """
 
 
+_MAX_REQUEST_BODY_BYTES = 5 * 1024 * 1024  # 5 MiB
+_PREVIEW_TARGET_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
 _REQ_STRIP_HEADERS = frozenset(
     {
         "connection",
         "keep-alive",
         "proxy-authenticate",
         "proxy-authorization",
+        "authorization",
+        "cookie",
         "te",
         "trailers",
         "transfer-encoding",
@@ -1446,11 +1613,31 @@ def _is_preview_asset_path(path: str) -> bool:
     return True
 
 
+def _is_safe_preview_target(target_id: str) -> bool:
+    return bool(target_id) and target_id not in {".", ".."} and bool(_PREVIEW_TARGET_ID_RE.fullmatch(target_id))
+
+
+def _parse_content_length(raw_header: str | None) -> tuple[int | None, HTTPStatus | None, str | None]:
+    if raw_header is None or raw_header.strip() == "":
+        return 0, None, None
+    try:
+        length = int(raw_header.strip())
+    except ValueError:
+        return None, HTTPStatus.BAD_REQUEST, "Invalid Content-Length header"
+    if length < 0:
+        return None, HTTPStatus.BAD_REQUEST, "Negative Content-Length header"
+    if length > _MAX_REQUEST_BODY_BYTES:
+        return None, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body exceeds 5 MiB limit"
+    return length, None, None
+
+
 def _extract_preview_target(headers: Any) -> str | None:
     referer = headers.get("Referer", "") if headers else ""
     ref_match = _PREVIEW_REFERER_RE.search(referer)
     if ref_match:
-        return unquote(ref_match.group(1))
+        candidate = unquote(ref_match.group(1))
+        if _is_safe_preview_target(candidate):
+            return candidate
     raw_cookie = headers.get("Cookie", "") if headers else ""
     if raw_cookie:
         jar = SimpleCookie()
@@ -1461,7 +1648,7 @@ def _extract_preview_target(headers: Any) -> str | None:
         morsel = jar.get(_PREVIEW_COOKIE_NAME)
         if morsel and morsel.value:
             candidate = unquote(morsel.value).strip()
-            if candidate and "/" not in candidate:
+            if _is_safe_preview_target(candidate):
                 return candidate
     return None
 
@@ -1523,7 +1710,14 @@ def make_handler(
                 return
 
             if method == "POST" and path == "/api/ops/report-error":
-                content_len = int(self.headers.get("Content-Length") or "0")
+                content_len, err_status, err_msg = _parse_content_length(self.headers.get("Content-Length"))
+                if err_status is not None or content_len is None:
+                    self.close_connection = True
+                    self._send_json(
+                        {"ok": False, "error": err_msg or "Invalid Content-Length"},
+                        status=err_status or HTTPStatus.BAD_REQUEST,
+                    )
+                    return
                 raw_body = self.rfile.read(content_len) if content_len > 0 else b""
                 try:
                     body = json.loads(raw_body.decode("utf-8") or "{}")
@@ -1546,11 +1740,16 @@ def make_handler(
                 url = str(raw_url).strip() if isinstance(raw_url, str) and raw_url.strip() else None
                 kwargs: dict[str, Any] = {"source": source, "url": url}
                 if "cooldown_sec" in body and body["cooldown_sec"] is not None:
+                    raw_cooldown = body["cooldown_sec"]
+                    if isinstance(raw_cooldown, bool):
+                        self._send_json({"ok": False, "error": "Invalid cooldown_sec"}, status=HTTPStatus.BAD_REQUEST)
+                        return
                     try:
-                        kwargs["cooldown_sec"] = int(body["cooldown_sec"])
+                        parsed_cooldown = int(raw_cooldown)
                     except (TypeError, ValueError):
                         self._send_json({"ok": False, "error": "Invalid cooldown_sec"}, status=HTTPStatus.BAD_REQUEST)
                         return
+                    kwargs["cooldown_sec"] = max(30, min(86400, parsed_cooldown))
                 incident, should_trigger = OpsHealer(redis_url).record_incident(project, error_text, **kwargs)
                 self._send_json(
                     {
@@ -1563,7 +1762,7 @@ def make_handler(
 
             if method == "POST" and path.startswith("/api/previews/") and path.endswith("/start"):
                 target_id = unquote(path[len("/api/previews/") : -len("/start")].strip("/"))
-                if not target_id or "/" in target_id:
+                if not _is_safe_preview_target(target_id):
                     self._send_json({"ok": False, "error": "Invalid target_id"}, status=HTTPStatus.BAD_REQUEST)
                     return
                 app_dir, proj_name, tid = mgr.resolve_target_dir(target_id, reg)
@@ -1583,6 +1782,9 @@ def make_handler(
 
             if method == "POST" and path.startswith("/api/previews/") and path.endswith("/stop"):
                 target_id = unquote(path[len("/api/previews/") : -len("/stop")].strip("/"))
+                if not _is_safe_preview_target(target_id):
+                    self._send_json({"ok": False, "error": "Invalid target_id"}, status=HTTPStatus.BAD_REQUEST)
+                    return
                 stopped = mgr.stop_preview(target_id)
                 self._send_json({"ok": True, "stopped": stopped})
                 return
@@ -1592,6 +1794,12 @@ def make_handler(
                 if rest:
                     if "/" not in rest:
                         target_id = unquote(rest)
+                        if not _is_safe_preview_target(target_id):
+                            self.send_error(HTTPStatus.BAD_REQUEST, "Invalid preview target_id")
+                            return
+                        if "\r" in raw_query or "\n" in raw_query:
+                            self.send_error(HTTPStatus.BAD_REQUEST, "Invalid query string")
+                            return
                         loc = f"/preview/{target_id}/" + (f"?{raw_query}" if raw_query else "")
                         self.send_response(HTTPStatus.TEMPORARY_REDIRECT)
                         self.send_header("Location", loc)
@@ -1600,6 +1808,9 @@ def make_handler(
                         return
                     raw_tid, subpath = rest.split("/", 1)
                     target_id = unquote(raw_tid)
+                    if not _is_safe_preview_target(target_id):
+                        self.send_error(HTTPStatus.BAD_REQUEST, "Invalid preview target_id")
+                        return
                     self._proxy_preview_request(method, target_id, "/" + subpath, raw_query, set_cookie=True)
                     return
 
@@ -1682,7 +1893,11 @@ def make_handler(
             *,
             set_cookie: bool = False,
         ) -> None:
-            content_len = int(self.headers.get("Content-Length") or "0")
+            content_len, err_status, err_msg = _parse_content_length(self.headers.get("Content-Length"))
+            if err_status is not None or content_len is None:
+                self.close_connection = True
+                self.send_error(err_status or HTTPStatus.BAD_REQUEST, err_msg or "Invalid Content-Length")
+                return
             req_body = self.rfile.read(content_len) if content_len > 0 else None
 
             meta = mgr.get_preview(target_id)

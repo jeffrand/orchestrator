@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import random
 import re
@@ -15,7 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from orchestrator.container import ContainerRunner
+from orchestrator.mention_router import build_agy_command, resolve_agy_bin
 from orchestrator.worktree import WorktreeHandle, WorktreeManager
+
+logger = logging.getLogger(__name__)
 
 _IMAGE_SUFFIXES = (".png", ".webp", ".jpg", ".jpeg")
 
@@ -547,6 +551,21 @@ def _resolve_screenshot(out: TrackOutcome) -> str | None:
     return None
 
 
+def _resolve_screenshot_for_prompt(
+    out: TrackOutcome,
+    repo_root: Path | None = None,
+) -> str | None:
+    shot = _resolve_screenshot(out)
+    if not shot:
+        return None
+    shot_path = Path(shot).expanduser()
+    if shot_path.is_absolute():
+        return str(shot_path)
+    if repo_root is not None:
+        return str((Path(repo_root).expanduser().resolve() / shot_path).resolve())
+    return str(shot_path.resolve())
+
+
 def _extract_ux_metrics(out: TrackOutcome) -> tuple[float | None, bool | None, list[str]]:
     """Extract normalized (ux_score_0_to_10, ux_passed, defects) from out.ux_audit."""
     audit = out.ux_audit
@@ -606,18 +625,10 @@ def _compute_empirical_scores(out: TrackOutcome) -> tuple[float, float, float]:
     # Simplicity (0-10)
     if out.diff_lines <= 0:
         simplicity = 0.0
-    elif out.diff_lines <= 40:
-        simplicity = 9.0
-    elif out.diff_lines <= 120:
-        simplicity = 8.0
-    elif out.diff_lines <= 250:
-        simplicity = 7.0
-    elif out.diff_lines <= 500:
-        simplicity = 5.5
     else:
-        simplicity = max(2.0, 5.5 - (out.diff_lines - 500) / 300.0)
-    if out.duration_sec > 180:
-        simplicity -= 0.5
+        simplicity = max(4.0, round(9.5 - min(5.5, out.diff_lines / 450.0), 1))
+        if out.duration_sec > 900:
+            simplicity = max(4.0, simplicity - 0.3)
     simplicity = _clamp_score(simplicity)
 
     return correctness, ux_polish, simplicity
@@ -716,6 +727,7 @@ def _build_blind_judge_prompt(
     tid: str,
     prompt: str,
     candidates: list[TrackOutcome],
+    repo_root: Path | None = None,
 ) -> str:
     task_spec = (prompt or "").strip()[:1200] or "(no task prompt supplied)"
     header = (
@@ -735,7 +747,7 @@ def _build_blind_judge_prompt(
     )
     sections: list[str] = []
     for idx, o in enumerate(candidates, start=1):
-        shot = _resolve_screenshot(o) or "none"
+        shot = _resolve_screenshot_for_prompt(o, repo_root=repo_root) or "none"
         diff_body = (o.unified_diff or o.diff_stat or "(empty diff)")[:3000]
         test_body = (o.test_output or "(no test output captured)")[:800]
         ux_body = _format_ux_audit_for_prompt(o.ux_audit)
@@ -817,6 +829,7 @@ def judge_competing_tracks(
     *,
     agy_bin: str | None = None,
     prompt: str = "",
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Blindly score competing tracks into a structured Code + Visual Decision Brief."""
     if not outcomes:
@@ -833,6 +846,8 @@ def judge_competing_tracks(
             "presentation_order": [],
             "screenshots": {},
             "rule_learned": f"Experiment `{tid}` produced no track outcomes.",
+            "judge_mode": "empirical",
+            "judge_fallback_reason": "No competing tracks were provided",
         }
 
     ranked = sorted(outcomes, key=_score_outcome, reverse=True)
@@ -854,36 +869,75 @@ def judge_competing_tracks(
     llm_risks: list[str] = []
     llm_rubric_by_track: dict[str, tuple[float, float, float]] = {}
 
+    resolved_repo_root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+
     judge_bins: list[tuple[str, str]] = []
-    if agy_bin and Path(agy_bin).is_file():
-        judge_bins.append(("agy", agy_bin))
+    if agy_bin:
+        resolved_agy = agy_bin if Path(agy_bin).is_file() else resolve_agy_bin()
+        if resolved_agy:
+            judge_bins.append(("agy", resolved_agy))
     if claude_bin and Path(claude_bin).is_file():
         judge_bins.append(("claude", claude_bin))
 
-    if judge_bins and passing_count >= 2:
-        blind_prompt = _build_blind_judge_prompt(tid, prompt, candidates)
+    judge_mode = "empirical"
+    judge_fallback_reason = ""
+    if passing_count < 2:
+        judge_fallback_reason = "Fewer than 2 passing tracks for blind LLM comparison"
+    elif not judge_bins:
+        judge_fallback_reason = "No LLM judge CLI configured"
+    else:
+        blind_prompt = _build_blind_judge_prompt(tid, prompt, candidates, repo_root=resolved_repo_root)
+        add_dirs: list[Path] = []
+        if resolved_repo_root is not None:
+            add_dirs.append(resolved_repo_root)
+        for cand in candidates:
+            resolved_shot = _resolve_screenshot_for_prompt(cand, repo_root=resolved_repo_root)
+            if resolved_shot:
+                shot_parent = Path(resolved_shot).parent
+                if shot_parent.exists():
+                    add_dirs.append(shot_parent)
+
+        attempt_errors: list[str] = []
         for judge_kind, bin_path in judge_bins:
             cmd = (
-                [bin_path, "-p", blind_prompt, "--output-format", "json"]
+                build_agy_command(
+                    bin_path,
+                    blind_prompt,
+                    output_format="json",
+                    add_dirs=add_dirs,
+                    effort="low",
+                    skip_permissions=True,
+                )
                 if judge_kind == "agy"
                 else [bin_path, "-p", blind_prompt, "--output-format", "json", "--tools", ""]
             )
+            run_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "capture_output": True,
+                "text": True,
+                "timeout": 90,
+                "check": False,
+            }
+            if resolved_repo_root is not None:
+                run_kwargs["cwd"] = str(resolved_repo_root)
             try:
-                proc = subprocess.run(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=45,
-                    check=False,
-                )
-                if proc.returncode != 0 or not proc.stdout.strip():
+                proc = subprocess.run(cmd, **run_kwargs)
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "").strip()[:160]
+                    attempt_errors.append(
+                        f"{judge_kind} exited with code {proc.returncode}" + (f": {detail}" if detail else "")
+                    )
+                    continue
+                if not proc.stdout.strip():
+                    attempt_errors.append(f"{judge_kind} returned empty output")
                     continue
                 inner = _extract_judge_json(proc.stdout)
                 if not inner:
+                    attempt_errors.append(f"{judge_kind} returned unparseable JSON")
                     continue
                 idx_pick = _parse_candidate_index(inner.get("winner"))
                 if idx_pick is None or not (0 <= idx_pick < len(candidates) and candidates[idx_pick].tests_passed):
+                    attempt_errors.append(f"{judge_kind} returned invalid winner index")
                     continue
 
                 winner = candidates[idx_pick]
@@ -911,9 +965,19 @@ def judge_competing_tracks(
                             u_score if u_score is not None else emp_u,
                             s_score if s_score is not None else emp_s,
                         )
+                judge_mode = "llm"
+                judge_fallback_reason = ""
                 break
-            except Exception:
+            except subprocess.TimeoutExpired:
+                attempt_errors.append(f"{judge_kind} timed out after 90s")
                 continue
+            except Exception as exc:
+                attempt_errors.append(f"{judge_kind} failed: {exc}")
+                continue
+
+        if judge_mode != "llm":
+            judge_fallback_reason = "; ".join(attempt_errors) or "Blind LLM judge failed"
+            logger.warning("Blind judge falling back to empirical mode for %s: %s", tid, judge_fallback_reason)
 
     loser_tracks = [l.track for l in losers]
     decision = f"SHIP {winner.track}" if any_passed else "KILL ALL"
@@ -1008,4 +1072,6 @@ def judge_competing_tracks(
         "presentation_order": presentation_order,
         "screenshots": screenshots,
         "rule_learned": rule_learned,
+        "judge_mode": judge_mode,
+        "judge_fallback_reason": judge_fallback_reason,
     }

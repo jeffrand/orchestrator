@@ -286,8 +286,11 @@ def test_llm_classifier_direct_json_and_flag_preservation(monkeypatch: pytest.Mo
 
     assert len(calls) == 1
     cmd, kwargs = calls[0]
-    assert cmd[0] == "/usr/local/bin/agy"
+    agy_idx = 2 if cmd[:2] == ["/usr/bin/arch", "-arm64"] else 0
+    assert cmd[agy_idx] == "/usr/local/bin/agy"
     assert "-p" in cmd
+    assert "--mode" in cmd and "auto" in cmd
+    assert "--effort" in cmd and "low" in cmd
     assert "--output-format" in cmd and "json" in cmd
     assert "--dangerously-skip-permissions" not in cmd
     assert kwargs["stdin"] == subprocess.DEVNULL
@@ -340,7 +343,31 @@ def test_llm_classifier_invalid_output_or_timeout_falls_back(monkeypatch: pytest
     assert intent2.method == "fallback"
 
     # 3. Missing agy binary -> falls back cleanly without calling subprocess
-    monkeypatch.setattr("orchestrator.mention_router.shutil.which", lambda _: None)
+    monkeypatch.setattr("orchestrator.mention_router.resolve_agy_bin", lambda explicit_bin=None: None)
     intent3 = route_mention_intent("add search bar", in_thread=False, project_name="chirp", use_llm=True)
     assert intent3.command == "task"
     assert intent3.method == "fallback"
+
+
+def test_resolve_agy_bin_local_fallback_and_arm64_prefix(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    from orchestrator import mention_router
+
+    fake_home = tmp_path / "home"
+    local_agy = fake_home / ".local" / "bin" / "agy"
+    local_agy.parent.mkdir(parents=True)
+    local_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    monkeypatch.setattr(mention_router.shutil, "which", lambda _: None)
+    monkeypatch.setattr(mention_router.Path, "home", classmethod(lambda cls: fake_home))
+    assert mention_router.resolve_agy_bin() == str(local_agy)
+
+    monkeypatch.setattr(mention_router, "_needs_arm64_arch_prefix", lambda: True)
+    cmd_rosetta = mention_router.build_agy_command(str(local_agy), "hello", skip_permissions=False)
+    assert cmd_rosetta[:3] == ["/usr/bin/arch", "-arm64", str(local_agy)]
+    assert "--dangerously-skip-permissions" not in cmd_rosetta
+
+    cmd_exec = mention_router.build_agy_command(str(local_agy), "hello", skip_permissions=True)
+    assert cmd_exec[:3] == ["/usr/bin/arch", "-arm64", str(local_agy)]
+    assert "--dangerously-skip-permissions" in cmd_exec
+    assert "--mode" in cmd_exec and "auto" in cmd_exec
+    assert "--effort" in cmd_exec and "low" in cmd_exec

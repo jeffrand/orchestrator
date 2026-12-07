@@ -341,3 +341,66 @@ def test_commit_and_push_skips_empty_commit_when_only_artifacts_modified(temp_gi
     # Should NOT raise `git commit failed (1)` when only excluded .artifacts/ files are dirty
     sha, _pushed = wt_mgr.commit_and_push("art-only-1234", "track-main", "feat: approve")
     assert sha is not None and len(sha) >= 7
+
+
+@pytest.mark.asyncio
+async def test_approve_resolves_ops_incident_and_stops_task_preview(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.ops_healer import OpsHealer
+
+    tid = "heal-approve-6666"
+    healer = OpsHealer(redis_url)
+    inc, _ = healer.record_incident("demo", "ValueError: invalid payload at /api/items", cooldown_sec=0)
+    incident_id = inc["incident_id"]
+
+    wt_mgr = WorktreeManager(temp_git_repo)
+    handle = wt_mgr.create_worktree(tid, "track-main")
+    (handle.path / "fix.py").write_text("FIXED = True\n", encoding="utf-8")
+
+    def fake_subprocess_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert kwargs.get("timeout") in {15, 60, 90}
+        if cmd[1:3] == ["pr", "view"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"url": "https://github.com/org/repo/pull/88", "isDraft": True, "state": "OPEN"}),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(WorktreeManager, "commit_and_push", lambda self, _t, _tr, _m: ("fedcba9", True))
+    monkeypatch.setattr("orchestrator.coordinator.shutil.which", lambda name: "/usr/bin/gh" if name == "gh" else None)
+    monkeypatch.setattr("orchestrator.coordinator.subprocess.run", fake_subprocess_run)
+
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    stopped_targets: list[str] = []
+    monkeypatch.setattr(
+        coord._preview_manager,
+        "stop_preview",
+        lambda target_id: stopped_targets.append(target_id) or True,
+    )
+
+    try:
+        await bus.client.hset(f"discord:task_meta:{tid}", "incident_id", incident_id)
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(summary="approve", command="approve", repo_root=str(temp_git_repo)),
+            )
+        )
+        assert tid in stopped_targets
+        updated = healer.get_incident(incident_id)
+        assert updated is not None
+        assert updated["status"] == "resolved"
+        assert updated["pr_url"] == "https://github.com/org/repo/pull/88"
+    finally:
+        await bus.close()

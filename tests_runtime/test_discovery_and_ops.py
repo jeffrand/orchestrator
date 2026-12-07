@@ -100,7 +100,7 @@ def test_discovery_full_lifecycle_live_previews_promote_and_kill(redis_url: str,
         client = sync_redis.Redis.from_url(redis_url, decode_responses=True)
         assert client.hexists(EXPLORES_REDIS_KEY, explore_id)
 
-        # Promote Option A -> writes SPEC.md, stops Option B preview, keeps Option A running
+        # Promote Option A -> writes SPEC.md and stops BOTH throwaway previews (no orphaned winner preview)
         promoted = mgr.promote_option(explore_id, "a")
         assert promoted["explore_id"] == explore_id
         assert promoted["choice"] == "a"
@@ -114,13 +114,17 @@ def test_discovery_full_lifecycle_live_previews_promote_and_kill(redis_url: str,
         assert "SPEC.md" in promoted["prompt"]
 
         assert preview_mgr.get_preview(f"{explore_id}-b") is None
-        running_a = preview_mgr.get_preview(f"{explore_id}-a")
-        assert running_a is not None and running_a["status"] == "running"
+        assert preview_mgr.get_preview(f"{explore_id}-a") is None
 
         updated = mgr.get_explore(explore_id)
         assert updated is not None
         assert updated["promoted_option"] == "a"
         assert updated["status"] == "promoted"
+
+        # Re-promoting an already-promoted explore raises ValueError and preserves SPEC.md
+        with pytest.raises(ValueError, match="promoted"):
+            mgr.promote_option(explore_id, "b")
+        assert spec_path.read_text(encoding="utf-8") == spec_text
 
         # Invalid choice / unknown explore_id
         with pytest.raises(ValueError):
@@ -128,12 +132,14 @@ def test_discovery_full_lifecycle_live_previews_promote_and_kill(redis_url: str,
         with pytest.raises(KeyError):
             mgr.promote_option("exp-missing-0000", "a")
 
-        # Kill stops remaining previews and marks session killed
+        # Kill marks session killed and prevents subsequent promotion
         assert mgr.kill_explore(explore_id) is True
         assert preview_mgr.get_preview(f"{explore_id}-a") is None
         assert preview_mgr.get_preview(f"{explore_id}-b") is None
         killed = mgr.get_explore(explore_id)
         assert killed is not None and killed["status"] == "killed"
+        with pytest.raises(ValueError, match="killed"):
+            mgr.promote_option(explore_id, "a")
         assert mgr.kill_explore("exp-nonexistent-0000") is False
     finally:
         if explore_id:
@@ -152,9 +158,11 @@ def test_discovery_llm_customization_and_timeout_fallback(
 
     custom_html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>Custom LLM A</title></head><body><h1>Custom Power Proto</h1><button onclick='alert(1)'>Go</button><script>window.__demo=1;</script></body></html>"
     call_count = {"n": 0}
+    seen_cmds: list[list[str]] = []
 
     def fake_run(cmd, **kwargs):
         call_count["n"] += 1
+        seen_cmds.append(cmd)
         if call_count["n"] == 1:
             return MagicMock(returncode=0, stdout=json.dumps({"result": custom_html}), stderr="")
         raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 12.0))
@@ -173,6 +181,11 @@ def test_discovery_llm_customization_and_timeout_fallback(
         )
         explore_id = session["explore_id"]
         assert call_count["n"] == 2
+        for cmd in seen_cmds:
+            assert "/usr/local/bin/agy" in cmd
+            assert "--mode" in cmd and "auto" in cmd
+            assert "--dangerously-skip-permissions" in cmd
+            assert "--effort" in cmd and "low" in cmd
         html_a = Path(session["options"]["a"]["index_path"]).read_text(encoding="utf-8")
         html_b = Path(session["options"]["b"]["index_path"]).read_text(encoding="utf-8")
         assert "Custom Power Proto" in html_a
@@ -181,6 +194,37 @@ def test_discovery_llm_customization_and_timeout_fallback(
     finally:
         if explore_id:
             mgr.kill_explore(explore_id)
+
+
+def test_discovery_prototype_html_escapes_xss_and_avoids_innerhtml() -> None:
+    from orchestrator.discovery import _render_option_a_html, _render_option_b_html
+
+    xss_goal = '</script><img src=x onerror="alert(1)"> & live <script>evil()</script>'
+    xss_questions = ['How should </script><svg onload=alert(2)> render?']
+
+    html_a = _render_option_a_html(
+        explore_id="exp-xss-1234",
+        goal=xss_goal,
+        project="proj<script>",
+        questions=xss_questions,
+    )
+    html_b = _render_option_b_html(
+        explore_id="exp-xss-1234",
+        goal=xss_goal,
+        project="proj<script>",
+        questions=xss_questions,
+    )
+
+    for rendered in (html_a, html_b):
+        # Raw script breakout or HTML tag injection must never appear unescaped
+        assert "<img src=x" not in rendered
+        assert "<script>evil()" not in rendered
+        assert "<svg onload=" not in rendered
+        # JSON embedded inside <script> escapes '<' as \u003c
+        assert "\\u003c/script\\u003e" in rendered
+        # Client JS must use textContent/DOM nodes, never innerHTML
+        assert "innerHTML" not in rendered
+        assert "textContent" in rendered
 
 
 def test_ops_healer_signature_dedup_cooldown_and_updates(redis_url: str):

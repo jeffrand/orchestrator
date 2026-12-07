@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import ctypes
+import functools
 import json
+import platform
 import re
 import shutil
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 SUPPORTED_COMMANDS: frozenset[str] = frozenset(
@@ -624,6 +628,83 @@ def _normalize_llm_intent(
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _needs_arm64_arch_prefix() -> bool:
+    """Return True when running under Rosetta (x86_64) on Apple Silicon macOS with /usr/bin/arch available."""
+    if platform.system() != "Darwin" or not Path("/usr/bin/arch").exists():
+        return False
+    if platform.machine() != "x86_64":
+        return False
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        translated = ctypes.c_int(0)
+        size = ctypes.c_size_t(ctypes.sizeof(translated))
+        rc = libc.sysctlbyname(
+            b"sysctl.proc_translated",
+            ctypes.byref(translated),
+            ctypes.byref(size),
+            None,
+            0,
+        )
+        return rc == 0 and translated.value == 1
+    except OSError:
+        return False
+
+
+def _arm64_launch_prefix() -> list[str]:
+    """Return `['/usr/bin/arch', '-arm64']` when running under Rosetta on Apple Silicon."""
+    if _needs_arm64_arch_prefix():
+        return ["/usr/bin/arch", "-arm64"]
+    return []
+
+
+def resolve_agy_bin(explicit_bin: str | None = None) -> str | None:
+    """Resolve the `agy` CLI path via PATH or `~/.local/bin/agy` fallback."""
+    if explicit_bin:
+        if Path(explicit_bin).is_file():
+            return explicit_bin
+        if explicit_bin != "agy":
+            return None
+    found = shutil.which("agy")
+    if found:
+        return found
+    local_agy = Path.home() / ".local" / "bin" / "agy"
+    if local_agy.exists():
+        return str(local_agy)
+    return None
+
+
+def build_agy_command(
+    agy_bin: str,
+    prompt: str,
+    *,
+    output_format: str = "json",
+    add_dirs: Sequence[str | Path] | None = None,
+    effort: str = "low",
+    skip_permissions: bool = True,
+) -> list[str]:
+    """Build a non-interactive, arm64-safe `agy -p` command."""
+    cmd: list[str] = [
+        *_arm64_launch_prefix(),
+        agy_bin,
+        "-p",
+        prompt,
+        "--mode",
+        "auto",
+    ]
+    if skip_permissions:
+        cmd.append("--dangerously-skip-permissions")
+    cmd.extend(["--effort", effort, "--output-format", output_format])
+    if add_dirs:
+        seen: set[str] = set()
+        for d in add_dirs:
+            d_str = str(Path(d).expanduser().resolve())
+            if d_str and d_str not in seen:
+                seen.add(d_str)
+                cmd.extend(["--add-dir", d_str])
+    return cmd
+
+
 def _llm_route(
     cleaned: str,
     *,
@@ -632,7 +713,7 @@ def _llm_route(
     project_name: str | None,
     llm_timeout: float,
 ) -> RoutedIntent | None:
-    agy_bin = shutil.which("agy")
+    agy_bin = resolve_agy_bin()
     if not agy_bin:
         return None
 
@@ -642,9 +723,16 @@ def _llm_route(
         task_id=effective_task_id,
         project_name=project_name,
     )
+    cmd = build_agy_command(
+        agy_bin,
+        prompt,
+        output_format="json",
+        effort="low",
+        skip_permissions=False,
+    )
     try:
         proc = subprocess.run(
-            [agy_bin, "-p", prompt, "--output-format", "json"],
+            cmd,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,

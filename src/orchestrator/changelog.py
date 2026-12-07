@@ -23,14 +23,25 @@ _DIFF_STAT_RE = re.compile(
 
 
 _UNTRUSTED_TAG_RE = re.compile(
-    r"</?(?:discord_user_input|github_review_input)\b[^>]*>",
+    r"</?(?:discord_user_input|github_review_input)\b[^>]*(?:>|$)",
+    flags=re.IGNORECASE,
+)
+_ESCAPED_UNTRUSTED_TAG_RE = re.compile(
+    r"&lt;/?(?:discord_user_input|github_review_input)\b[^&]*?(?:&gt;|$)",
     flags=re.IGNORECASE,
 )
 
 
+def _strip_untrusted_tags(text: str) -> str:
+    """Remove complete, truncated, or HTML-escaped untrusted input wrapper tags."""
+    cleaned = _UNTRUSTED_TAG_RE.sub("", text or "")
+    cleaned = _ESCAPED_UNTRUSTED_TAG_RE.sub("", cleaned)
+    return cleaned
+
+
 def _clean_plain_text(text: str) -> str:
     """Strip untrusted XML wrappers, markdown clutter, and local file URLs into clean plain English."""
-    cleaned = _UNTRUSTED_TAG_RE.sub("", text or "")
+    cleaned = _strip_untrusted_tags(text or "")
     cleaned = _CODE_FENCE_RE.sub(" ", cleaned)
     cleaned = _FILE_LINK_RE.sub(r"\1", cleaned)
     cleaned = _RAW_FILE_URL_RE.sub("", cleaned)
@@ -39,6 +50,12 @@ def _clean_plain_text(text: str) -> str:
     cleaned = re.sub(r"\*([^*]+)\*", r"\1", cleaned)
     cleaned = re.sub(r"^\s*#+\s*", "", cleaned, flags=re.MULTILINE)
     return cleaned.strip()
+
+
+def _clean_title_text(title: str) -> str:
+    """Sanitize a changelog title into a single clean line free of untrusted XML wrappers."""
+    cleaned = _clean_plain_text(title)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _trim_sentence(text: str, max_len: int = 180) -> str:
@@ -85,12 +102,20 @@ def _summarize_diff_stat(diff_stat: str) -> str:
         files = int(match.group(1))
         ins = int(match.group(2) or 0)
         dels = int(match.group(3) or 0)
+        total_lines = ins + dels
         file_word = "file" if files == 1 else "files"
-        return f"Updated {files} {file_word} (+{ins} / -{dels} lines) with focused, reviewable changes."
+        if total_lines == 0:
+            return f"Updated {files} {file_word} (+0 / -0 lines)."
+        if total_lines <= 250:
+            return f"Updated {files} {file_word} (+{ins} / -{dels} lines) in a focused, tightly-scoped diff."
+        if total_lines <= 800:
+            return f"Updated {files} {file_word} (+{ins} / -{dels} lines) in a moderate, reviewable feature diff."
+        scope_phrase = "substantial multi-file change" if files > 1 else "substantial change"
+        return f"Updated {files} {file_word} (+{ins} / -{dels} lines) in a {scope_phrase}."
     if (diff_stat or "").strip():
-        first_line = diff_stat.strip().splitlines()[-1].strip()
-        return _trim_sentence(f"Scoped code changes: {first_line}")
-    return "Delivered scoped implementation changes ready for team review."
+        first_line = _strip_untrusted_tags(diff_stat.strip().splitlines()[-1].strip())
+        return _trim_sentence(f"Code diff summary: {first_line}")
+    return "Implementation changes packaged for team review."
 
 
 def _build_headline_and_bullets(
@@ -103,13 +128,14 @@ def _build_headline_and_bullets(
     diff_stat: str,
     applied_learnings_count: int,
 ) -> tuple[str, list[str]]:
+    safe_title = _clean_title_text(title) or "Task update"
     points = _extract_candidate_points(summary)
-    title_norm = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+    title_norm = re.sub(r"[^a-z0-9]+", " ", safe_title.lower()).strip()
 
     if points and re.sub(r"[^a-z0-9]+", " ", points[0].lower()).strip() != title_norm:
         headline = _trim_sentence(points[0], max_len=140)
     else:
-        headline = _trim_sentence(f"{title} delivered and packaged for review", max_len=140)
+        headline = _trim_sentence(f"{safe_title} delivered and packaged for review", max_len=140)
 
     bullets: list[str] = []
     seen_norms: set[str] = set()
@@ -160,14 +186,16 @@ def _build_headline_and_bullets(
 
 def _render_markdown_section(entry: dict[str, Any]) -> str:
     created_date = str(entry.get("created_at") or "")[:10] or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    safe_title = _clean_title_text(str(entry.get("title") or "")) or f"Task {entry['task_id']}"
+    safe_headline = _strip_untrusted_tags(str(entry.get("headline") or "")).strip()
     lines = [
-        f"## {entry['title']} (`{entry['task_id']}`) — {created_date}",
+        f"## {safe_title} (`{entry['task_id']}`) — {created_date}",
         "",
-        f"*{entry['headline']}*",
+        f"*{safe_headline}*",
         "",
     ]
     for bullet in entry["bullets"]:
-        lines.append(f"- {bullet}")
+        lines.append(f"- {_strip_untrusted_tags(str(bullet)).strip()}")
 
     meta_parts: list[str] = []
     if entry.get("pr_url"):
@@ -186,7 +214,7 @@ def _render_markdown_section(entry: dict[str, Any]) -> str:
 
     if entry.get("screenshot_rel"):
         lines.append("")
-        lines.append(f"![{entry['title']} preview]({entry['screenshot_rel']})")
+        lines.append(f"![{safe_title} preview]({entry['screenshot_rel']})")
 
     lines.append("")
     return "\n".join(lines) + "\n"
@@ -209,7 +237,7 @@ def generate_visual_changelog(
     Appends a formatted Markdown section to `<repo_root>/.orchestrator/CHANGELOG.md`
     and writes/updates `<repo_root>/.orchestrator/changelog.jsonl`.
     """
-    clean_title = _clean_plain_text(title) or f"Task {task_id}"
+    clean_title = _clean_title_text(title) or f"Task {task_id}"
     clean_diff = (diff_stat or "").strip()
     learnings_count = len(applied_learnings or [])
     created_at = datetime.now(timezone.utc).isoformat()

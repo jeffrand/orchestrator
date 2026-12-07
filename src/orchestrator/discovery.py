@@ -21,6 +21,7 @@ from typing import Any
 import redis as sync_redis
 
 from orchestrator.config import OrchestratorConfig
+from orchestrator.mention_router import build_agy_command, resolve_agy_bin
 from orchestrator.preview import PreviewManager
 
 EXPLORES_REDIS_KEY = "discord:explores"
@@ -170,6 +171,18 @@ def _build_demo_items(goal: str, project: str) -> list[dict[str, Any]]:
     ]
 
 
+def _safe_json_for_script(value: Any) -> str:
+    """Serialize JSON safely for inline <script> blocks, preventing </script> breakout and HTML injection."""
+    return (
+        json.dumps(value, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def _render_option_a_html(
     *,
     explore_id: str,
@@ -181,8 +194,8 @@ def _render_option_a_html(
     safe_goal = html_lib.escape(goal)
     safe_project = html_lib.escape(project)
     safe_id = html_lib.escape(explore_id)
-    items_json = json.dumps(_build_demo_items(goal, project), ensure_ascii=False)
-    questions_json = json.dumps(questions, ensure_ascii=False)
+    items_json = _safe_json_for_script(_build_demo_items(goal, project))
+    questions_json = _safe_json_for_script(questions)
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -482,19 +495,24 @@ def _render_option_a_html(
 
       function render() {{
         const filtersEl = document.getElementById("statusFilters");
-        filtersEl.innerHTML = "";
+        filtersEl.replaceChildren();
         statuses.forEach(st => {{
           const count = st === "All" ? state.items.length : state.items.filter(i => i.status === st).length;
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "nav-btn" + (state.statusFilter === st ? " active" : "");
-          btn.innerHTML = "<span>" + st + "</span><span>" + count + "</span>";
+          const labelSpan = document.createElement("span");
+          labelSpan.textContent = st;
+          const countSpan = document.createElement("span");
+          countSpan.textContent = String(count);
+          btn.appendChild(labelSpan);
+          btn.appendChild(countSpan);
           btn.onclick = () => {{ state.statusFilter = st; record("Filtered view -> " + st); render(); }};
           filtersEl.appendChild(btn);
         }});
 
         const tradeoffEl = document.getElementById("tradeoffList");
-        tradeoffEl.innerHTML = "";
+        tradeoffEl.replaceChildren();
         state.questions.forEach((q, idx) => {{
           const div = document.createElement("div");
           div.className = "card";
@@ -512,47 +530,109 @@ def _render_option_a_html(
         document.getElementById("toggleDensityBtn").textContent = state.compact ? "Compact" : "Spacious";
 
         const tbody = document.getElementById("itemsBody");
-        tbody.innerHTML = "";
+        tbody.replaceChildren();
         list.forEach(item => {{
           const tr = document.createElement("tr");
           tr.className = "item-row" + (item.id === state.selectedId ? " selected" : "");
           tr.style.lineHeight = state.compact ? "1.2" : "1.8";
-          tr.innerHTML =
-            "<td style='font-family:var(--mono);color:var(--muted)'>" + item.id + "</td>" +
-            "<td><strong>" + item.title + "</strong></td>" +
-            "<td style='font-family:var(--mono)'>" + item.priority + "</td>" +
-            "<td><span class='pill " + item.status + "'>" + item.status + "</span></td>";
+
+          const idTd = document.createElement("td");
+          idTd.style.fontFamily = "var(--mono)";
+          idTd.style.color = "var(--muted)";
+          idTd.textContent = item.id;
+
+          const titleTd = document.createElement("td");
+          const titleStrong = document.createElement("strong");
+          titleStrong.textContent = item.title;
+          titleTd.appendChild(titleStrong);
+
+          const prioTd = document.createElement("td");
+          prioTd.style.fontFamily = "var(--mono)";
+          prioTd.textContent = item.priority;
+
+          const statusTd = document.createElement("td");
+          const statusPill = document.createElement("span");
+          statusPill.className = "pill " + item.status;
+          statusPill.textContent = item.status;
+          statusTd.appendChild(statusPill);
+
+          tr.appendChild(idTd);
+          tr.appendChild(titleTd);
+          tr.appendChild(prioTd);
+          tr.appendChild(statusTd);
           tr.onclick = () => {{ state.selectedId = item.id; record("Inspected " + item.id); render(); }};
           tbody.appendChild(tr);
         }});
 
         const selected = state.items.find(i => i.id === state.selectedId) || list[0] || state.items[0];
         const insp = document.getElementById("inspectorDetail");
+        insp.replaceChildren();
         if (selected) {{
-          insp.innerHTML =
-            "<div style='font-family:var(--mono);font-size:11px;color:var(--accent)'>" + selected.id + " · " + selected.category + "</div>" +
-            "<h3 style='margin:6px 0 8px;font-size:15px;'>" + selected.title + "</h3>" +
-            "<p style='font-size:12px;color:var(--muted);margin:0 0 10px;'>" + selected.summary + "</p>" +
-            "<div style='font-size:12px;margin-bottom:10px;'>Metric: <strong>" + selected.metric + "</strong> · Owner: " + selected.owner + "</div>" +
-            "<div style='display:flex;gap:8px;flex-wrap:wrap;'>" +
-            "<button type='button' class='primary' id='advanceStatusBtn'>Advance Status</button>" +
-            "<button type='button' id='bumpPriorityBtn'>Toggle Priority</button>" +
-            "</div>";
-          document.getElementById("advanceStatusBtn").onclick = () => {{
+          const metaDiv = document.createElement("div");
+          metaDiv.style.fontFamily = "var(--mono)";
+          metaDiv.style.fontSize = "11px";
+          metaDiv.style.color = "var(--accent)";
+          metaDiv.textContent = selected.id + " · " + selected.category;
+
+          const heading = document.createElement("h3");
+          heading.style.margin = "6px 0 8px";
+          heading.style.fontSize = "15px";
+          heading.textContent = selected.title;
+
+          const summaryP = document.createElement("p");
+          summaryP.style.fontSize = "12px";
+          summaryP.style.color = "var(--muted)";
+          summaryP.style.margin = "0 0 10px";
+          summaryP.textContent = selected.summary;
+
+          const metricDiv = document.createElement("div");
+          metricDiv.style.fontSize = "12px";
+          metricDiv.style.marginBottom = "10px";
+          metricDiv.appendChild(document.createTextNode("Metric: "));
+          const metricStrong = document.createElement("strong");
+          metricStrong.textContent = selected.metric;
+          metricDiv.appendChild(metricStrong);
+          metricDiv.appendChild(document.createTextNode(" · Owner: " + selected.owner));
+
+          const actionsDiv = document.createElement("div");
+          actionsDiv.style.display = "flex";
+          actionsDiv.style.gap = "8px";
+          actionsDiv.style.flexWrap = "wrap";
+
+          const advanceBtn = document.createElement("button");
+          advanceBtn.type = "button";
+          advanceBtn.className = "primary";
+          advanceBtn.id = "advanceStatusBtn";
+          advanceBtn.textContent = "Advance Status";
+          advanceBtn.onclick = () => {{
             const next = cycleOrder[(cycleOrder.indexOf(selected.status) + 1) % cycleOrder.length];
             selected.status = next;
             record(selected.id + " status -> " + next);
             render();
           }};
-          document.getElementById("bumpPriorityBtn").onclick = () => {{
+
+          const bumpBtn = document.createElement("button");
+          bumpBtn.type = "button";
+          bumpBtn.id = "bumpPriorityBtn";
+          bumpBtn.textContent = "Toggle Priority";
+          bumpBtn.onclick = () => {{
             selected.priority = selected.priority === "P0" ? "P1" : (selected.priority === "P1" ? "P2" : "P0");
             record(selected.id + " priority -> " + selected.priority);
             render();
           }};
+
+          actionsDiv.appendChild(advanceBtn);
+          actionsDiv.appendChild(bumpBtn);
+
+          insp.appendChild(metaDiv);
+          insp.appendChild(heading);
+          insp.appendChild(summaryP);
+          insp.appendChild(metricDiv);
+          insp.appendChild(actionsDiv);
         }}
 
         const logEl = document.getElementById("activityLog");
-        logEl.innerHTML = "";
+        logEl.replaceChildren();
         state.log.forEach(entry => {{
           const li = document.createElement("li");
           li.textContent = entry;
@@ -622,8 +702,8 @@ def _render_option_b_html(
     safe_goal = html_lib.escape(goal)
     safe_project = html_lib.escape(project)
     safe_id = html_lib.escape(explore_id)
-    items_json = json.dumps(_build_demo_items(goal, project), ensure_ascii=False)
-    questions_json = json.dumps(questions, ensure_ascii=False)
+    items_json = _safe_json_for_script(_build_demo_items(goal, project))
+    questions_json = _safe_json_for_script(questions)
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -852,7 +932,7 @@ def _render_option_b_html(
           btn.classList.toggle("active", Number(btn.dataset.step) === state.step);
         }});
         const panel = document.getElementById("stepPanel");
-        panel.innerHTML = "";
+        panel.replaceChildren();
 
         if (state.step === 0) {{
           const h = document.createElement("h2");
@@ -861,14 +941,35 @@ def _render_option_b_html(
           state.items.forEach(item => {{
             const card = document.createElement("div");
             card.className = "story-card" + (item.chosen ? " selected" : "");
-            card.innerHTML =
-              "<div class='story-head'><strong>" + item.title + "</strong><span class='tag'>" + item.category + " · " + item.metric + "</span></div>" +
-              "<p style='margin:0 0 10px;font-size:13px;color:var(--muted)'>" + item.summary + "</p>" +
-              "<button type='button' class='" + (item.chosen ? "action" : "ghost") + "'>" + (item.chosen ? "Included in V1" : "Include in V1") + "</button>";
-            card.querySelector("button").onclick = () => {{
+
+            const head = document.createElement("div");
+            head.className = "story-head";
+            const titleEl = document.createElement("strong");
+            titleEl.textContent = item.title;
+            const tagEl = document.createElement("span");
+            tagEl.className = "tag";
+            tagEl.textContent = item.category + " · " + item.metric;
+            head.appendChild(titleEl);
+            head.appendChild(tagEl);
+
+            const summaryEl = document.createElement("p");
+            summaryEl.style.margin = "0 0 10px";
+            summaryEl.style.fontSize = "13px";
+            summaryEl.style.color = "var(--muted)";
+            summaryEl.textContent = item.summary;
+
+            const toggleBtn = document.createElement("button");
+            toggleBtn.type = "button";
+            toggleBtn.className = item.chosen ? "action" : "ghost";
+            toggleBtn.textContent = item.chosen ? "Included in V1" : "Include in V1";
+            toggleBtn.onclick = () => {{
               item.chosen = !item.chosen;
               renderAll();
             }};
+
+            card.appendChild(head);
+            card.appendChild(summaryEl);
+            card.appendChild(toggleBtn);
             panel.appendChild(card);
           }});
           const nextBtn = document.createElement("button");
@@ -941,13 +1042,48 @@ def _render_option_b_html(
         const chosen = state.items.filter(i => i.chosen);
         const answered = state.answers.filter(a => a && a.trim()).length;
         const brief = document.getElementById("briefSummary");
-        brief.innerHTML =
-          "<p><strong>Selected scope (" + chosen.length + "):</strong></p>" +
-          "<ul style='padding-left:18px;margin:6px 0 12px;'>" +
-          (chosen.length ? chosen.map(i => "<li>" + i.title + "</li>").join("") : "<li>No capabilities selected yet.</li>") +
-          "</ul>" +
-          "<p style='color:var(--muted);font-size:13px;'>Tradeoffs answered: <strong>" + answered + " / " + state.questions.length + "</strong></p>" +
-          (state.customNote.trim() ? "<p style='background:var(--soft);padding:10px;border-radius:10px;font-size:13px;'>" + state.customNote.replace(/</g, "&lt;") + "</p>" : "");
+        brief.replaceChildren();
+
+        const scopeP = document.createElement("p");
+        const scopeStrong = document.createElement("strong");
+        scopeStrong.textContent = "Selected scope (" + chosen.length + "):";
+        scopeP.appendChild(scopeStrong);
+        brief.appendChild(scopeP);
+
+        const scopeList = document.createElement("ul");
+        scopeList.style.paddingLeft = "18px";
+        scopeList.style.margin = "6px 0 12px";
+        if (chosen.length) {{
+          chosen.forEach(item => {{
+            const li = document.createElement("li");
+            li.textContent = item.title;
+            scopeList.appendChild(li);
+          }});
+        }} else {{
+          const li = document.createElement("li");
+          li.textContent = "No capabilities selected yet.";
+          scopeList.appendChild(li);
+        }}
+        brief.appendChild(scopeList);
+
+        const tradeoffsP = document.createElement("p");
+        tradeoffsP.style.color = "var(--muted)";
+        tradeoffsP.style.fontSize = "13px";
+        tradeoffsP.appendChild(document.createTextNode("Tradeoffs answered: "));
+        const tradeoffsStrong = document.createElement("strong");
+        tradeoffsStrong.textContent = answered + " / " + state.questions.length;
+        tradeoffsP.appendChild(tradeoffsStrong);
+        brief.appendChild(tradeoffsP);
+
+        if (state.customNote.trim()) {{
+          const noteP = document.createElement("p");
+          noteP.style.background = "var(--soft)";
+          noteP.style.padding = "10px";
+          noteP.style.borderRadius = "10px";
+          noteP.style.fontSize = "13px";
+          noteP.textContent = state.customNote;
+          brief.appendChild(noteP);
+        }}
       }}
 
       function renderAll() {{
@@ -981,7 +1117,7 @@ def _maybe_customize_html_with_llm(
     fallback_html: str,
     timeout_sec: float = 12.0,
 ) -> str:
-    agy_bin = shutil.which("agy")
+    agy_bin = resolve_agy_bin()
     if not agy_bin:
         return fallback_html
     prompt = (
@@ -993,9 +1129,16 @@ def _maybe_customize_html_with_llm(
         "- Include working interactive JavaScript state.\n"
         "- Output ONLY valid HTML starting with <!DOCTYPE html> and ending with </html>."
     )
+    cmd = build_agy_command(
+        agy_bin,
+        prompt,
+        output_format="json",
+        effort="low",
+        skip_permissions=True,
+    )
     try:
         proc = subprocess.run(
-            [agy_bin, "-p", prompt, "--output-format", "json"],
+            cmd,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -1198,7 +1341,7 @@ class DiscoveryManager:
         return items
 
     def promote_option(self, explore_id: str, choice: str) -> dict[str, Any]:
-        """Promote Option 'a' or 'b' into SPEC.md, stop the losing preview, and return a /task dispatch payload."""
+        """Promote Option 'a' or 'b' into SPEC.md, stop both throwaway previews, and return a /task dispatch payload."""
         norm = (choice or "").strip().lower()
         if norm in {"option-a", "option_a", "option a"}:
             norm = "a"
@@ -1211,11 +1354,21 @@ class DiscoveryManager:
         if session is None:
             raise KeyError(f"Unknown explore_id: {explore_id}")
 
+        status = str(session.get("status") or "").strip().lower()
+        if status not in {"active", "open"}:
+            raise ValueError(
+                f"Cannot promote explore {explore_id!r}: session status is {status or 'unknown'!r} "
+                f"(expected 'active' or 'open')."
+            )
+
         loser = "b" if norm == "a" else "a"
         winner_meta = session["options"][norm]
         loser_meta = session["options"][loser]
 
-        self.preview_manager.stop_preview(str(loser_meta.get("preview_target_id") or f"{explore_id}-{loser}"))
+        for opt_key in ("a", "b"):
+            opt_meta = (session.get("options") or {}).get(opt_key) or {}
+            target_id = str(opt_meta.get("preview_target_id") or f"{explore_id}-{opt_key}")
+            self.preview_manager.stop_preview(target_id)
 
         repo_root = Path(session["repo_root"]).expanduser().resolve()
         spec_dir = repo_root / ".orchestrator" / "explores" / explore_id
@@ -1229,10 +1382,10 @@ class DiscoveryManager:
             f"# Discovery Specification — {session['goal']}\n\n"
             f"- **Explore ID:** `{explore_id}`\n"
             f"- **Project:** `{session['project']}`\n"
-            f"- **Selected Direction:** Option {norm.upper()} — *{winner_meta['name']}*\n"
+            f"- **Selected Direction:** Option {norm.upper()} — *{winner_meta['name']}* (throwaway preview stopped)\n"
             f"- **Reference Prototype:** `{winner_meta['index_path']}`\n"
-            f"- **Live Prototype URL:** {winner_meta['public_url']}\n"
-            f"- **Discarded Direction:** Option {loser.upper()} — *{loser_meta['name']}* (preview stopped)\n\n"
+            f"- **Throwaway Prototype URL (stopped):** {winner_meta['public_url']}\n"
+            f"- **Discarded Direction:** Option {loser.upper()} — *{loser_meta['name']}* (throwaway preview stopped)\n\n"
             f"## Product Goal\n\n{session['goal']}\n\n"
             f"## Chosen UX Direction (Option {norm.upper()})\n\n"
             f"{winner_meta['summary']}\n\n"

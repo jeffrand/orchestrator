@@ -608,6 +608,7 @@ class DiscordGatewayClient:
         self.task_repos: dict[str, Path] = {}  # task_id -> project repo_root
         self.task_projects: dict[str, str] = {}  # task_id -> project name
         self.task_titles: dict[str, str] = {}  # task_id -> human-readable inferred title
+        self.task_modes: dict[str, str] = {}  # task_id -> task mode (single/standard/experiment/heal/auto)
         self.task_owners: dict[str, str] = {}  # task_id -> Discord user_id
         self.errors_channel_id: str | None = os.getenv("DISCORD_ERRORS_CHANNEL_ID") or None
         self._thread_403_counts: dict[str, int] = {}
@@ -1152,6 +1153,8 @@ class DiscordGatewayClient:
         inferred_title = f"Heal: {inferred_slug_title}"[:60]
         self.task_titles[task_id] = inferred_title
         await self.bus.client.hset("discord:task_titles", task_id, inferred_title)
+        self.task_modes[task_id] = "heal"
+        await self.bus.client.hset("discord:task_modes", task_id, "heal")
         if user_id != "unknown":
             self.task_owners[task_id] = user_id
             await self.bus.client.hset("discord:task_owners", task_id, user_id)
@@ -1339,6 +1342,10 @@ class DiscordGatewayClient:
         if resolved_proj:
             self.task_projects[task_id] = resolved_proj.name
             await self.bus.client.hset("discord:task_projects", task_id, resolved_proj.name)
+        if cmd_name == "task":
+            mode_val = str(options.get("mode") or "auto").strip().lower()
+            self.task_modes[task_id] = mode_val
+            await self.bus.client.hset("discord:task_modes", task_id, mode_val)
 
         deps_raw = options.get("depends_on")
         if isinstance(deps_raw, list):
@@ -1632,13 +1639,18 @@ class DiscordGatewayClient:
                 return None
             elif cid.startswith("orch_kill:"):
                 target_tid = cid.split(":", 1)[1]
+                is_exp = (self.task_modes.get(target_tid) or "").strip().lower() == "experiment"
                 await self.rest.open_modal(
                     interaction_id,
                     interaction_token,
                     custom_id=f"orch_modal_kill:{target_tid}",
-                    title=f"Kill Hypothesis {target_tid[:24]}",
-                    label="Reason / Lesson Learned",
-                    placeholder="Why is this approach unviable?",
+                    title=(f"Kill Hypothesis {target_tid[:24]}" if is_exp else f"Discard Task {target_tid[:27]}"),
+                    label=("Reason / Lesson Learned" if is_exp else "Reason for discarding"),
+                    placeholder=(
+                        "Why is this approach unviable?"
+                        if is_exp
+                        else "Optional note on why this change was discarded..."
+                    ),
                 )
                 return None
             elif cid.startswith("orch_promote:"):
@@ -1920,6 +1932,10 @@ class DiscordGatewayClient:
         if project:
             self.task_projects[task_id] = project.name
             await self.bus.client.hset("discord:task_projects", task_id, project.name)
+        if cmd_name == "task":
+            mode_val = str(options.get("mode") or "auto").strip().lower()
+            self.task_modes[task_id] = mode_val
+            await self.bus.client.hset("discord:task_modes", task_id, mode_val)
 
         deps_raw = str(options.get("depends_on") or "").strip()
         depends_on = [d.strip() for d in deps_raw.split(",") if d.strip()] if deps_raw else []
@@ -1964,11 +1980,30 @@ class DiscordGatewayClient:
         cleaned = re.sub(r"file://\S+/([^/\s)]+)", r"`\1`", cleaned)
         return cleaned.strip()
 
+    @staticmethod
+    def _truncate_words(text: str, max_len: int) -> str:
+        """Truncate text cleanly at a word boundary, appending '…' when shortened."""
+        cleaned = re.sub(r"\s+", " ", text).strip()
+        if max_len <= 0:
+            return ""
+        if len(cleaned) <= max_len:
+            return cleaned
+        if max_len == 1:
+            return "…"
+        cutoff = max_len - 1
+        head = cleaned[:cutoff]
+        if cutoff < len(cleaned) and not cleaned[cutoff].isspace():
+            last_space = head.rfind(" ")
+            if last_space > 0:
+                head = head[:last_space]
+        head = head.rstrip(" ,;:-•·")
+        return f"{head}…"
+
     @classmethod
     def _clean_progress_line(cls, text: str) -> str:
         stripped = cls._sanitize_discord_text(text)
         first = stripped.splitlines()[0] if stripped else ""
-        return first[:120]
+        return cls._truncate_words(first, 120)
 
     @staticmethod
     def _format_browser_verification(bv: dict[str, Any] | None) -> str:
@@ -2166,16 +2201,45 @@ class DiscordGatewayClient:
 
         return clamp_text("\n".join(lines), 1000)
 
-    @staticmethod
-    def _format_applied_learnings(applied_learnings: list[Any]) -> str:
+    @classmethod
+    def _clean_learned_rule(cls, text: str) -> str:
+        """Strip internal eval telemetry parentheticals and timestamps so only the crisp rule remains."""
+        cleaned = cls._sanitize_discord_text(text)
+        # Strip leading/inline ISO timestamps (e.g. [2026-12-06T20:10:00Z] or 2026-12-06 20:10:00+00:00)
+        cleaned = re.sub(
+            r"\[?\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?\s*",
+            "",
+            cleaned,
+        )
+        # Iteratively strip parentheticals containing internal telemetry (rubric, diff=..., duration, scores)
+        telemetry_paren = re.compile(
+            r"\s*\([^()]*?(?:\brubric\b|\bdiff=\d+L\b|\btests_passed=|\bduration_ms=|\bcost_usd=|\bexit_code=|\bUX=\d+(?:\.\d+)?/10\b|\b\d+(?:\.\d+)?/30\b|\b\d+(?:\.\d+)?s\b)[^()]*?\)",
+            re.IGNORECASE,
+        )
+        for _ in range(3):
+            updated = telemetry_paren.sub("", cleaned)
+            if updated == cleaned:
+                break
+            cleaned = updated
+        cleaned = re.sub(r"\(\s*\)", "", cleaned)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned)
+        cleaned = re.sub(r"\s+([.,;:])", r"\1", cleaned)
+        return cls._truncate_words(cleaned.strip(" -•·"), 180)
+
+    @classmethod
+    def _format_applied_learnings(cls, applied_learnings: list[Any]) -> str:
         bullets: list[str] = []
         for item in applied_learnings[:5]:
+            raw_rule = ""
             if isinstance(item, dict):
-                rule = str(item.get("rule") or item.get("rule_learned") or "").strip()
-                if rule:
-                    bullets.append(f"• {rule}")
-            elif isinstance(item, str) and item.strip():
-                bullets.append(f"• {item.strip()}")
+                raw_rule = str(item.get("rule") or item.get("rule_learned") or "").strip()
+            elif isinstance(item, str):
+                raw_rule = item.strip()
+            if not raw_rule:
+                continue
+            rule = cls._clean_learned_rule(raw_rule)
+            if rule:
+                bullets.append(f"• {rule}")
         return clamp_text("\n".join(bullets), 1000)
 
     @staticmethod
@@ -2202,9 +2266,9 @@ class DiscordGatewayClient:
 
         fields: list[dict[str, Any]] = []
         if pr_url:
-            fields.append({"name": "Review PR", "value": f"[Open PR ↗]({pr_url})", "inline": True})
+            fields.append({"name": "Review PR", "value": f"[Open\u00a0PR\u00a0↗]({pr_url})", "inline": True})
         if preview_url:
-            fields.append({"name": "Live Preview", "value": f"[Open Live App ↗]({preview_url})", "inline": True})
+            fields.append({"name": "Live Preview", "value": f"[Live\u00a0Preview\u00a0↗]({preview_url})", "inline": True})
         if diff_stat:
             compact_stat = diff_stat.splitlines()[-1].strip()
             fields.append({"name": "Scope", "value": f"`{compact_stat[:120]}`", "inline": True})
@@ -2272,21 +2336,24 @@ class DiscordGatewayClient:
             "blocked": "🔴 Blocked",
             "killed": "🛑 Killed",
         }
-        recent = "\n".join(f"• {line}" for line in history[-6:]) or "• Initializing..."
+        recent_lines = [f"• {self._truncate_words(self._sanitize_discord_text(line), 120)}" for line in history[-6:] if line and line.strip()]
+        recent = "\n".join(recent_lines) or "• Initializing..."
+        if len(recent) > 1000:
+            recent = self._truncate_words(recent, 1000)
         pname = self.task_projects.get(task_id)
         dash_base = self.config.dashboard_url.rstrip("/")
         dash_url = f"{dash_base}/projects/{pname}" if pname else self.config.dashboard_url
         transcript_url = f"{dash_base}/tasks/{task_id}"
         cleaned_summary = self._sanitize_discord_text(current_summary)
         fields = [
-            {"name": "Recent Progress", "value": clamp_text(recent, 1000), "inline": False},
-            {"name": "Project Dashboard", "value": f"[Mission Control ↗]({dash_url})", "inline": True},
-            {"name": "Full Steps / Responses", "value": f"[Transcript ↗]({transcript_url})", "inline": True},
+            {"name": "Recent Progress", "value": recent, "inline": False},
+            {"name": "Project Dashboard", "value": f"[Mission\u00a0Control\u00a0↗]({dash_url})", "inline": True},
+            {"name": "Full Steps / Responses", "value": f"[Transcript\u00a0↗]({transcript_url})", "inline": True},
         ]
         if pr_url:
-            fields.append({"name": "Review PR", "value": f"[Open PR ↗]({pr_url})", "inline": True})
+            fields.append({"name": "Review PR", "value": f"[Open\u00a0PR\u00a0↗]({pr_url})", "inline": True})
         if preview_url:
-            fields.append({"name": "Live Preview", "value": f"[Open Live App ↗]({preview_url})", "inline": True})
+            fields.append({"name": "Live Preview", "value": f"[Live\u00a0Preview\u00a0↗]({preview_url})", "inline": True})
         if isinstance(browser_verification, dict):
             fields.append(
                 {
@@ -2332,6 +2399,9 @@ class DiscordGatewayClient:
         task_id: str,
         status_key: str,
         preview_url: str | None = None,
+        *,
+        mode: str | None = None,
+        is_experiment: bool = False,
     ) -> list[dict[str, Any]]:
         buttons: list[dict[str, Any]] = []
         if status_key == "in_review":
@@ -2339,10 +2409,12 @@ class DiscordGatewayClient:
                 {"type": 2, "style": 3, "label": "Approve & Merge", "custom_id": f"orch_approve:{task_id}"}
             )
         if status_key in {"in_review", "waiting_for_input", "blocked"}:
+            experiment_mode = is_experiment or (str(mode or "").strip().lower() == "experiment")
+            discard_label = "Kill Hypothesis" if experiment_mode else "Discard"
             buttons.extend(
                 [
                     {"type": 2, "style": 1, "label": "Steer / Revise", "custom_id": f"orch_steer:{task_id}"},
-                    {"type": 2, "style": 4, "label": "Kill Hypothesis", "custom_id": f"orch_kill:{task_id}"},
+                    {"type": 2, "style": 4, "label": discard_label, "custom_id": f"orch_kill:{task_id}"},
                 ]
             )
         if preview_url:
@@ -2437,7 +2509,23 @@ class DiscordGatewayClient:
                 else "blocked" if env.kind == "blocked"
                 else "in_progress"
             )
-            action_rows = self._build_action_components(task_id, status_key, preview_url=preview_url)
+            recorded_mode = (self.task_modes.get(task_id) or "").strip().lower()
+            is_experiment = (
+                recorded_mode == "experiment"
+                or (isinstance(decision_brief, dict) and bool(decision_brief))
+                or env.track in {"track-a", "track-b"}
+                or "experiment mode:" in env.payload.summary.lower()
+            )
+            if is_experiment and recorded_mode != "experiment":
+                self.task_modes[task_id] = "experiment"
+                await self.bus.client.hset("discord:task_modes", task_id, "experiment")
+            action_rows = self._build_action_components(
+                task_id,
+                status_key,
+                preview_url=preview_url,
+                mode=self.task_modes.get(task_id),
+                is_experiment=is_experiment,
+            )
 
             if env.kind == "status" and not env.payload.artifacts:
                 if status_msg_id:
@@ -2577,6 +2665,9 @@ class DiscordGatewayClient:
         titles = await self.bus.client.hgetall("discord:task_titles")
         for task_id, ttitle in titles.items():
             self.task_titles[str(task_id)] = str(ttitle)
+        modes = await self.bus.client.hgetall("discord:task_modes")
+        for task_id, tmode in modes.items():
+            self.task_modes[str(task_id)] = str(tmode)
         status_msgs = await self.bus.client.hgetall("discord:status_msgs")
         for task_id, mid in status_msgs.items():
             self.status_message_ids[str(task_id)] = str(mid)

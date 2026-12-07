@@ -1151,19 +1151,29 @@ def test_action_components_hide_approve_button_when_blocked_or_waiting() -> None
         "task-1234", "in_review", preview_url="https://example.com/preview/task-1234/"
     )
     review_labels = [b["label"] for b in review_rows[0]["components"]]
-    assert review_labels == ["Approve & Merge", "Steer / Revise", "Kill Hypothesis", "Open Live App ↗"]
+    assert review_labels == ["Approve & Merge", "Steer / Revise", "Discard", "Open Live App ↗"]
 
     blocked_rows = DiscordGatewayClient._build_action_components(
         "task-1234", "blocked", preview_url="https://example.com/preview/task-1234/"
     )
     blocked_labels = [b["label"] for b in blocked_rows[0]["components"]]
     assert "Approve & Merge" not in blocked_labels
-    assert blocked_labels == ["Steer / Revise", "Kill Hypothesis", "Open Live App ↗"]
+    assert blocked_labels == ["Steer / Revise", "Discard", "Open Live App ↗"]
 
     waiting_rows = DiscordGatewayClient._build_action_components("task-1234", "waiting_for_input")
     waiting_labels = [b["label"] for b in waiting_rows[0]["components"]]
     assert "Approve & Merge" not in waiting_labels
-    assert waiting_labels == ["Steer / Revise", "Kill Hypothesis"]
+    assert waiting_labels == ["Steer / Revise", "Discard"]
+
+    exp_rows = DiscordGatewayClient._build_action_components(
+        "task-exp-1", "in_review", mode="experiment", preview_url="https://example.com/preview/task-exp-1/"
+    )
+    exp_labels = [b["label"] for b in exp_rows[0]["components"]]
+    assert exp_labels == ["Approve & Merge", "Steer / Revise", "Kill Hypothesis", "Open Live App ↗"]
+
+    heal_rows = DiscordGatewayClient._build_action_components("heal-1", "in_review", mode="heal")
+    heal_labels = [b["label"] for b in heal_rows[0]["components"]]
+    assert heal_labels == ["Approve & Merge", "Steer / Revise", "Discard"]
 
 
 @pytest.mark.asyncio
@@ -1232,10 +1242,10 @@ async def test_rich_status_embed_fields_and_visual_changelog_on_done(redis_url: 
             ],
         )
         fields_by_name = {f["name"]: f["value"] for f in embed["fields"]}
-        assert fields_by_name["Project Dashboard"] == "[Mission Control ↗](https://demo.trycloudflare.com/projects/chirp)"
-        assert fields_by_name["Full Steps / Responses"] == f"[Transcript ↗](https://demo.trycloudflare.com/tasks/{tid})"
-        assert fields_by_name["Review PR"] == "[Open PR ↗](https://github.com/org/repo/pull/99)"
-        assert fields_by_name["Live Preview"] == "[Open Live App ↗](https://demo.trycloudflare.com/preview/rich-embed-1234/)"
+        assert fields_by_name["Project Dashboard"] == "[Mission\u00a0Control\u00a0↗](https://demo.trycloudflare.com/projects/chirp)"
+        assert fields_by_name["Full Steps / Responses"] == f"[Transcript\u00a0↗](https://demo.trycloudflare.com/tasks/{tid})"
+        assert fields_by_name["Review PR"] == "[Open\u00a0PR\u00a0↗](https://github.com/org/repo/pull/99)"
+        assert fields_by_name["Live Preview"] == "[Live\u00a0Preview\u00a0↗](https://demo.trycloudflare.com/preview/rich-embed-1234/)"
         assert "Auto-repaired on Attempt 2" in fields_by_name["Self-Heal"]
         assert "Visual 9/10 · Layout 9/10 · Spec 9/10 (3 Personas)" in fields_by_name["UX & Persona Audit"]
         assert "track-a" in fields_by_name["Decision Brief"]
@@ -1314,6 +1324,114 @@ async def test_rich_status_embed_fields_and_visual_changelog_on_done(redis_url: 
                 "url": "https://demo.trycloudflare.com/preview/rich-embed-1234/",
             }
         ]
+    finally:
+        await rest.close()
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_discord_review_card_word_truncation_clean_rules_and_mode_buttons(
+    redis_url: str, tmp_path: Path
+) -> None:
+    posted_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            posted_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"id": f"msg_{len(posted_bodies) + 1}"},
+            headers={"X-RateLimit-Remaining": "5", "X-RateLimit-Reset-After": "0.1"},
+        )
+
+    cfg = OrchestratorConfig(
+        repo_root=tmp_path,
+        redis_url=redis_url,
+        discord_bot_token="fake",
+        discord_application_id="app_1",
+        dashboard_url="https://demo.trycloudflare.com",
+    )
+    bus = RedisEventBus(redis_url)
+    rest = DiscordRestClient("fake", "app_1", tmp_path, transport=httpx.MockTransport(handler))
+    gw = DiscordGatewayClient(config=cfg, bus=bus, rest=rest)
+
+    # 1. Word-boundary truncation never cuts mid-word
+    long_line = (
+        "Step 4 • Running automated headless browser verification across desktop and mobile "
+        "viewports to ensure zero layout shift or contrast regressions"
+    )
+    truncated = DiscordGatewayClient._truncate_words(long_line, 34)
+    assert truncated.endswith("…")
+    assert len(truncated) <= 34
+    assert "headle" not in truncated
+    assert truncated == "Step 4 • Running automated…"
+
+    clean_line = DiscordGatewayClient._clean_progress_line(long_line)
+    assert clean_line.endswith("…")
+    assert len(clean_line) <= 120
+    # Must end at a full word boundary before '…'
+    last_word = clean_line[:-1].split()[-1]
+    assert last_word in long_line.split()
+
+    # 2. Applied Learned Rules strips internal eval telemetry and timestamps
+    formatted_rules = DiscordGatewayClient._format_applied_learnings(
+        [
+            {
+                "rule": "[2026-12-06T20:10:00Z] Isolate preview ports per worktree (rubric 20.2/30, diff=1329L, 809.2s)."
+            },
+            {
+                "rule": "Use semantic buttons for dialogs (rubric 27.0/30, tests_passed=True, UX=9.0/10, diff=45L, 12.1s)."
+            },
+        ]
+    )
+    assert "Isolate preview ports per worktree." in formatted_rules
+    assert "Use semantic buttons for dialogs." in formatted_rules
+    assert "rubric" not in formatted_rules
+    assert "1329L" not in formatted_rules
+    assert "809.2s" not in formatted_rules
+    assert "2026-12-06T20:10:00Z" not in formatted_rules
+
+    # 3. pump_outbound_once renders "Discard" for single-track/heal vs "Kill Hypothesis" for experiment
+    try:
+        gw.task_threads["std-task-1111"] = "thread_std"
+        gw.task_modes["std-task-1111"] = "standard"
+        await bus.publish(
+            bus.discord_outbound_stream("std-task-1111"),
+            TaskEventEnvelope(
+                task_id="std-task-1111",
+                track="track-main",
+                source="antigravity",
+                kind="verdict",
+                actor=EventActor(type="agent", id="coordinator:agy"),
+                payload=EventPayload(summary="Implemented cleanly.", workflow_status="in_review"),
+            ),
+        )
+        await gw.pump_outbound_once("std-task-1111")
+        std_buttons = [b["label"] for b in posted_bodies[-1]["components"][0]["components"]]  # type: ignore[index]
+        assert "Discard" in std_buttons
+        assert "Kill Hypothesis" not in std_buttons
+
+        posted_bodies.clear()
+        gw.task_threads["exp-task-2222"] = "thread_exp"
+        await bus.publish(
+            bus.discord_outbound_stream("exp-task-2222"),
+            TaskEventEnvelope(
+                task_id="exp-task-2222",
+                track="track-b",
+                source="swarm",
+                kind="verdict",
+                actor=EventActor(type="agent", id="coordinator:blind-verifier"),
+                payload=EventPayload(
+                    summary="Selected track-b.",
+                    workflow_status="in_review",
+                    decision_brief={"winner_track": "track-b", "verdict_rationale": "Cleaner layout."},
+                ),
+            ),
+        )
+        await gw.pump_outbound_once("exp-task-2222")
+        exp_buttons = [b["label"] for b in posted_bodies[-1]["components"][0]["components"]]  # type: ignore[index]
+        assert "Kill Hypothesis" in exp_buttons
+        assert "Discard" not in exp_buttons
     finally:
         await rest.close()
         await bus.close()

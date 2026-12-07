@@ -339,3 +339,44 @@ def test_visual_changelog_generation_upsert_and_reader(tmp_path: Path) -> None:
     assert "[Pull Request](https://github.com/org/repo/pull/101)" in md_content
     assert "[Live Preview](https://dash.example.test/preview/task-visual-1/)" in md_content
     assert "![Checkout Flow Redesign preview](.artifacts/reports/task-visual-1_desktop.png)" in md_content
+
+
+def test_changelog_diff_size_copy_and_bulletproof_tag_stripping(tmp_path: Path) -> None:
+    from orchestrator.changelog import _summarize_diff_stat
+
+    # Diff-size copy adapts accurately instead of unconditionally claiming "focused, reviewable changes"
+    small = _summarize_diff_stat("2 files changed, 80 insertions(+), 20 deletions(-)")
+    assert "focused, tightly-scoped diff" in small
+
+    medium = _summarize_diff_stat("5 files changed, 420 insertions(+), 130 deletions(-)")
+    assert "moderate, reviewable feature diff" in medium
+    assert "tightly-scoped" not in medium
+
+    large = _summarize_diff_stat("14 files changed, 1020 insertions(+), 80 deletions(-)")
+    assert "substantial multi-file change" in large
+    assert "focused" not in large
+
+    zero = _summarize_diff_stat("1 file changed, 0 insertions(+), 0 deletions(-)")
+    assert "(+0 / -0 lines)." in zero
+    assert "focused" not in zero
+    assert "reviewable" not in zero
+
+    # Untrusted XML wrappers (complete, multiline, truncated, and HTML-escaped) are stripped everywhere
+    entry = generate_visual_changelog(
+        tmp_path,
+        "task-sanitize-1",
+        title='<discord_user_input\n  author="alice">Fast Cmd+K Palette</discord_user_input>',
+        summary=(
+            '<discord_user_input author="alice">Added Cmd+K command palette with instant search.</discord_user_input>\n'
+            '&lt;discord_user_input author="bob"&gt;Verified keyboard navigation.&lt;/discord_user_input&gt;\n'
+            'Trailing note <discord_user_input author="clipped"'
+        ),
+        diff_stat="12 files changed, 950 insertions(+), 120 deletions(-)",
+    )
+    assert entry["title"] == "Fast Cmd+K Palette"
+    assert "discord_user_input" not in entry["title"]
+    assert "discord_user_input" not in entry["headline"]
+    assert all("discord_user_input" not in b for b in entry["bullets"])
+    md_text = (tmp_path / ".orchestrator" / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "discord_user_input" not in md_text
+    assert "## Fast Cmd+K Palette (`task-sanitize-1`)" in md_text

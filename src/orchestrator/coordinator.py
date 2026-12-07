@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import html
+import inspect
 import json
 import os
 import re
@@ -73,7 +75,75 @@ class HostCoordinator:
         self.bus = bus or RedisEventBus(config.redis_url)
         self.worktrees = WorktreeManager(config.repo_root, config.worktree_dir_name)
         self.containers = ContainerRunner(config)
+        self._preview_manager = PreviewManager(config.redis_url, config)
         self._task_locks: dict[str, asyncio.Lock] = {}
+
+    @staticmethod
+    def _strip_untrusted_tags(text: str) -> str:
+        """Strip `<discord_user_input ...>` / `</discord_user_input ...>` wrappers and unescape XML entities."""
+        if not text:
+            return ""
+        cleaned = re.sub(
+            r"<discord_user_input[^>]*>\s*|\s*</discord_user_input[^>]*>",
+            "",
+            str(text),
+        )
+        return html.unescape(cleaned).strip()
+
+    @staticmethod
+    def _run_subprocess_timeout(
+        cmd: list[str],
+        *,
+        cwd: str | Path,
+        timeout: int = 60,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run a synchronous git/gh subprocess with an explicit timeout, returning exit 124 on timeout."""
+        try:
+            return subprocess.run(
+                cmd,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(
+                cmd,
+                124,
+                stdout="",
+                stderr=f"Command timed out after {timeout}s: {' '.join(cmd[:3])}",
+            )
+
+    async def _best_effort_stop_preview(self, target_id: str) -> None:
+        """Stop a preview server cleanly without ever blocking or raising."""
+        if not target_id:
+            return
+        try:
+            await asyncio.to_thread(self._preview_manager.stop_preview, target_id)
+        except Exception:
+            pass
+
+    async def _update_task_incident_status(
+        self,
+        tid: str,
+        status: str,
+        *,
+        pr_url: str | None = None,
+    ) -> None:
+        """Best-effort update of an OpsHealer incident linked to `tid` in Redis task metadata."""
+        try:
+            raw_inc = await self.bus.client.hget(f"discord:task_meta:{tid}", "incident_id")
+            incident_id = str(raw_inc or "").strip()
+            if not incident_id:
+                return
+            healer = OpsHealer(self.config.redis_url, self.config)
+            updates: dict[str, Any] = {"status": status}
+            if pr_url:
+                updates["pr_url"] = pr_url
+            await asyncio.to_thread(healer.update_incident, incident_id, **updates)
+        except Exception:
+            pass
 
     def _get_task_lock(self, task_id: str) -> asyncio.Lock:
         lock = self._task_locks.get(task_id)
@@ -98,7 +168,7 @@ class HostCoordinator:
             plan = detect_preview_plan(app_dir, 0)
             if plan is None or plan.is_placeholder:
                 return None
-            mgr = PreviewManager(self.config.redis_url, self.config)
+            mgr = self._preview_manager
             if restart:
                 await asyncio.to_thread(mgr.stop_preview, target_id)
             meta = await asyncio.to_thread(
@@ -144,8 +214,7 @@ class HostCoordinator:
         shot_rel = f".worktrees/{tid}/{track}/.artifacts/screenshots/browser_verify.png"
         shot_abs = worktree_path / ".artifacts" / "screenshots" / "browser_verify.png"
         try:
-            mgr = PreviewManager(self.config.redis_url, self.config)
-            res = await asyncio.to_thread(mgr.verify_preview, tid, screenshot_path=shot_abs)
+            res = await asyncio.to_thread(self._preview_manager.verify_preview, tid, screenshot_path=shot_abs)
         except Exception as exc:
             res = {"passed": False, "url": preview_url, "http_status": 0, "errors": [str(exc)]}
 
@@ -164,8 +233,7 @@ class HostCoordinator:
     def _resolve_preview_probe_url(self, target_id: str, fallback_url: str | None) -> str | None:
         """Resolve direct local preview URL from PreviewManager when available, else fallback_url."""
         try:
-            mgr = PreviewManager(self.config.redis_url, self.config)
-            info = mgr.get_preview(target_id)
+            info = self._preview_manager.get_preview(target_id)
             if info and info.get("status") == "running":
                 local_url = str(info.get("local_url") or "").strip()
                 public_url = str(info.get("public_url") or "").strip()
@@ -393,12 +461,22 @@ class HostCoordinator:
         return cleaned.endswith("?")
 
     def run_antigravity_headless(self, prompt: str, worktree: WorktreeHandle) -> subprocess.CompletedProcess[str]:
-        """Invoke unmodified `agy -p --mode auto --output-format stream-json` inside the track worktree (IC-3)."""
+        """Invoke unmodified `agy -p --mode auto --dangerously-skip-permissions --output-format stream-json` inside the track worktree (IC-3)."""
         agy_bin = self.antigravity_available()
         if not agy_bin:
             raise FileNotFoundError("`agy` CLI not found")
         return subprocess.run(
-            [agy_bin, "-p", prompt, "--mode", "auto", "--output-format", "stream-json"],
+            [
+                *self._native_arch_prefix(),
+                agy_bin,
+                "-p",
+                prompt,
+                "--mode",
+                "auto",
+                "--dangerously-skip-permissions",
+                "--output-format",
+                "stream-json",
+            ],
             cwd=str(worktree.path),
             capture_output=True,
             text=True,
@@ -481,31 +559,25 @@ class HostCoordinator:
         artifacts = list(self.containers.collect_screenshots(handle))
 
         full_diff = await asyncio.to_thread(
-            subprocess.run,
+            self._run_subprocess_timeout,
             ["git", "diff"],
-            cwd=str(handle.path),
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=handle.path,
+            timeout=60,
         )
         if not full_diff.stdout.strip():
             base_branch = self.config.github_base_branch
             has_origin = await asyncio.to_thread(
-                subprocess.run,
+                self._run_subprocess_timeout,
                 ["git", "rev-parse", "--verify", f"origin/{base_branch}"],
-                cwd=str(handle.path),
-                capture_output=True,
-                text=True,
-                check=False,
+                cwd=handle.path,
+                timeout=60,
             )
             if has_origin.returncode == 0:
                 full_diff = await asyncio.to_thread(
-                    subprocess.run,
+                    self._run_subprocess_timeout,
                     ["git", "diff", f"origin/{base_branch}...HEAD"],
-                    cwd=str(handle.path),
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                    cwd=handle.path,
+                    timeout=60,
                 )
         if full_diff.stdout.strip():
             diff_rel = f".worktrees/{tid}/{track}/.artifacts/reports/{tid}.diff"
@@ -522,12 +594,10 @@ class HostCoordinator:
 
         # Include newly created/modified reviewable files (e.g. SPEC.md) so Discord users can read them directly.
         porcelain = await asyncio.to_thread(
-            subprocess.run,
+            self._run_subprocess_timeout,
             ["git", "status", "--porcelain"],
-            cwd=str(handle.path),
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=handle.path,
+            timeout=60,
         )
         doc_exts = {".md", ".txt", ".rst", ".json", ".yaml", ".yml"}
         code_exts = {".py", ".ts", ".tsx", ".js", ".jsx", ".html", ".css", ".sh", ".sql"}
@@ -591,12 +661,10 @@ class HostCoordinator:
 
         branch = wt_mgr.branch_name(tid, track)
         view_proc = await asyncio.to_thread(
-            subprocess.run,
+            self._run_subprocess_timeout,
             [gh_bin, "pr", "view", branch, "--json", "url,number,isDraft,state"],
-            cwd=str(wt_path),
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=wt_path,
+            timeout=60,
         )
         if view_proc.returncode == 0 and view_proc.stdout.strip():
             try:
@@ -608,7 +676,7 @@ class HostCoordinator:
                 pass
 
         create_proc = await asyncio.to_thread(
-            subprocess.run,
+            self._run_subprocess_timeout,
             [
                 gh_bin,
                 "pr",
@@ -623,21 +691,17 @@ class HostCoordinator:
                 "--body",
                 body[:4000],
             ],
-            cwd=str(wt_path),
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=wt_path,
+            timeout=90,
         )
         if create_proc.returncode != 0:
             return None
 
         view_after = await asyncio.to_thread(
-            subprocess.run,
+            self._run_subprocess_timeout,
             [gh_bin, "pr", "view", branch, "--json", "url,number,isDraft,state"],
-            cwd=str(wt_path),
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=wt_path,
+            timeout=60,
         )
         if view_after.returncode == 0 and view_after.stdout.strip():
             try:
@@ -672,12 +736,10 @@ class HostCoordinator:
 
         lines: list[str] = []
         reviews_proc = await asyncio.to_thread(
-            subprocess.run,
+            self._run_subprocess_timeout,
             [gh_bin, "pr", "view", str(pr_num), "--json", "reviews,comments"],
-            cwd=str(wt_path),
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=wt_path,
+            timeout=60,
         )
         if reviews_proc.returncode == 0 and reviews_proc.stdout.strip():
             try:
@@ -697,12 +759,10 @@ class HostCoordinator:
                 pass
 
         inline_proc = await asyncio.to_thread(
-            subprocess.run,
+            self._run_subprocess_timeout,
             [gh_bin, "api", f"repos/{{owner}}/{{repo}}/pulls/{pr_num}/comments"],
-            cwd=str(wt_path),
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=wt_path,
+            timeout=60,
         )
         if inline_proc.returncode == 0 and inline_proc.stdout.strip():
             try:
@@ -772,8 +832,19 @@ class HostCoordinator:
         transcript_steps: list[dict[str, Any]] = []
 
         assert proc.stdout is not None
+        runner_timeout = float(os.getenv("ORCHESTRATOR_RUNNER_TIMEOUT_SEC", "900"))
+        deadline = time.monotonic() + runner_timeout
+        timed_out = False
         while True:
-            raw_line = await proc.stdout.readline()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            try:
+                raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+            except asyncio.TimeoutError:
+                timed_out = True
+                break
             if not raw_line:
                 break
             line = raw_line.decode("utf-8", errors="replace").strip()
@@ -883,9 +954,36 @@ class HostCoordinator:
                         },
                     )
 
-        rc = await proc.wait()
+        if timed_out:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except (asyncio.TimeoutError, ProcessLookupError):
+                pass
+            rc = 124
+            final_response = final_response or f"Claude Code timed out after {int(runner_timeout)}s."
+        else:
+            try:
+                rc = await asyncio.wait_for(proc.wait(), timeout=60)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+                except (asyncio.TimeoutError, ProcessLookupError):
+                    pass
+                rc = 124
+                final_response = final_response or "Claude Code wait timed out."
         if not final_response and proc.stderr is not None:
-            err_bytes = await proc.stderr.read()
+            try:
+                err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=5)
+            except asyncio.TimeoutError:
+                err_bytes = b""
             err_text = err_bytes.decode("utf-8", errors="replace").strip()
             if err_text:
                 final_response = err_text
@@ -916,7 +1014,7 @@ class HostCoordinator:
         """Use arm64-native execution on Apple Silicon even when launched from a Rosetta Python venv."""
         if sys.platform == "darwin" and Path("/usr/bin/arch").exists():
             try:
-                if subprocess.run(["/usr/bin/arch", "-arm64", "/usr/bin/true"], capture_output=True, check=False).returncode == 0:
+                if subprocess.run(["/usr/bin/arch", "-arm64", "/usr/bin/true"], capture_output=True, timeout=10, check=False).returncode == 0:
                     return ["/usr/bin/arch", "-arm64"]
             except OSError:
                 pass
@@ -994,8 +1092,19 @@ class HostCoordinator:
         transcript_steps: list[dict[str, Any]] = []
 
         assert proc.stdout is not None
+        runner_timeout = float(os.getenv("ORCHESTRATOR_RUNNER_TIMEOUT_SEC", "900"))
+        deadline = time.monotonic() + runner_timeout
+        timed_out = False
         while True:
-            raw_line = await proc.stdout.readline()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            try:
+                raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+            except asyncio.TimeoutError:
+                timed_out = True
+                break
             if not raw_line:
                 break
             line = raw_line.decode("utf-8", errors="replace").strip()
@@ -1078,9 +1187,36 @@ class HostCoordinator:
                 if res.get("response"):
                     final_response = str(res["response"])
 
-        rc = await proc.wait()
+        if timed_out:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except (asyncio.TimeoutError, ProcessLookupError):
+                pass
+            rc = 124
+            final_response = final_response or f"Antigravity timed out after {int(runner_timeout)}s."
+        else:
+            try:
+                rc = await asyncio.wait_for(proc.wait(), timeout=60)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+                except (asyncio.TimeoutError, ProcessLookupError):
+                    pass
+                rc = 124
+                final_response = final_response or "Antigravity wait timed out."
         if not final_response and proc.stderr is not None:
-            err_bytes = await proc.stderr.read()
+            try:
+                err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=5)
+            except asyncio.TimeoutError:
+                err_bytes = b""
             err_text = err_bytes.decode("utf-8", errors="replace").strip()
             if err_text:
                 final_response = err_text
@@ -1162,48 +1298,37 @@ class HostCoordinator:
     def _sync_and_resolve_base_ref(self, repo_root: Path) -> str:
         """Fetch origin/<base_branch>, fast-forward clean local base branch, and return best base_ref."""
         base_branch = self.config.github_base_branch
-        remote_check = subprocess.run(
+        remote_check = self._run_subprocess_timeout(
             ["git", "remote", "get-url", "origin"],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=repo_root,
+            timeout=60,
         )
         if remote_check.returncode != 0:
             return "HEAD"
 
-        subprocess.run(
+        self._run_subprocess_timeout(
             ["git", "fetch", "origin", base_branch],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
+            cwd=repo_root,
             timeout=15,
-            check=False,
         )
-        verify = subprocess.run(
+        verify = self._run_subprocess_timeout(
             ["git", "rev-parse", "--verify", f"origin/{base_branch}"],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=repo_root,
+            timeout=60,
         )
         if verify.returncode != 0:
             return "HEAD"
 
-        cur_branch = subprocess.run(
+        cur_branch = self._run_subprocess_timeout(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=repo_root,
+            timeout=60,
         )
         if cur_branch.stdout.strip() == base_branch:
-            dirty = subprocess.run(
+            dirty = self._run_subprocess_timeout(
                 ["git", "status", "--porcelain"],
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                check=False,
+                cwd=repo_root,
+                timeout=60,
             )
             non_meta_dirty = [
                 ln
@@ -1211,33 +1336,29 @@ class HostCoordinator:
                 if ln.strip() and not ln[3:].strip().startswith((".orchestrator", ".worktrees"))
             ]
             if not non_meta_dirty:
-                subprocess.run(
+                self._run_subprocess_timeout(
                     ["git", "merge", "--ff-only", f"origin/{base_branch}"],
-                    cwd=str(repo_root),
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                    cwd=repo_root,
+                    timeout=60,
                 )
         return f"origin/{base_branch}"
 
     @staticmethod
     def _measure_worktree_diff(worktree_path: Path) -> tuple[int, str]:
         """Count changed + untracked non-artifact lines in a worktree."""
-        stat_proc = subprocess.run(
+        stat_proc = HostCoordinator._run_subprocess_timeout(
             ["git", "diff", "--shortstat"],
-            cwd=str(worktree_path),
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=worktree_path,
+            timeout=60,
         )
         diff_stat = stat_proc.stdout.strip()
-        diff_lines = sum(int(tok) for tok in diff_stat.split() if tok.isdigit())
-        untracked = subprocess.run(
+        diff_lines = sum(
+            int(match) for match in re.findall(r"(\d+)\s+(?:insertion|deletion)", diff_stat)
+        )
+        untracked = HostCoordinator._run_subprocess_timeout(
             ["git", "ls-files", "--others", "--exclude-standard"],
-            cwd=str(worktree_path),
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=worktree_path,
+            timeout=60,
         )
         untracked_count = 0
         for rel in untracked.stdout.splitlines():
@@ -1259,22 +1380,18 @@ class HostCoordinator:
     def _capture_unified_diff(worktree_path: Path, max_chars: int = 4000) -> str:
         """Capture tracked git diff plus untracked non-artifact file snippets, bounded to max_chars."""
         parts: list[str] = []
-        diff_proc = subprocess.run(
+        diff_proc = HostCoordinator._run_subprocess_timeout(
             ["git", "diff"],
-            cwd=str(worktree_path),
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=worktree_path,
+            timeout=60,
         )
         if diff_proc.stdout.strip():
             parts.append(diff_proc.stdout.strip())
 
-        untracked = subprocess.run(
+        untracked = HostCoordinator._run_subprocess_timeout(
             ["git", "ls-files", "--others", "--exclude-standard"],
-            cwd=str(worktree_path),
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=worktree_path,
+            timeout=60,
         )
         skip_prefixes = (".artifacts/", ".git/", ".venv/", "__pycache__/", "node_modules/")
         for rel in untracked.stdout.splitlines():
@@ -1340,24 +1457,22 @@ class HostCoordinator:
     ) -> dict[str, Any] | None:
         """Distill a stakeholder visual changelog entry without running extra git subprocesses."""
         meta = await self.bus.client.hgetall(f"discord:task_meta:{tid}") or {}
-        title = str(meta.get("title") or "").strip()
-        summary = str(meta.get("last_summary") or "").strip()
-        diff_stat = str(meta.get("diff_stat") or "").strip()
+        saved_title = await self.bus.client.hget("discord:task_titles", tid)
+        title = self._strip_untrusted_tags(str(saved_title or ""))
         if not title:
-            saved_title = await self.bus.client.hget("discord:task_titles", tid)
-            if saved_title:
-                title = str(saved_title).strip()
+            raw_meta_title = self._strip_untrusted_tags(str(meta.get("title") or ""))
+            title = (raw_meta_title.splitlines()[0] if raw_meta_title else "").strip()
+        summary = self._strip_untrusted_tags(str(meta.get("last_summary") or ""))
+        diff_stat = str(meta.get("diff_stat") or "").strip()
 
         brief_path = wt_path / ".artifacts" / "reports" / "brief.md"
         if (not title or not summary) and brief_path.is_file():
             try:
+                raw_brief = self._strip_untrusted_tags(brief_path.read_text(encoding="utf-8", errors="ignore"))
                 brief_lines = [
                     ln.strip()
-                    for ln in brief_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-                    if ln.strip()
-                    and not ln.strip().startswith("#")
-                    and not ln.strip().startswith("<discord_user_input")
-                    and not ln.strip().startswith("</discord_user_input")
+                    for ln in raw_brief.splitlines()
+                    if ln.strip() and not ln.strip().startswith("#")
                 ]
                 if brief_lines:
                     if not title:
@@ -1368,7 +1483,7 @@ class HostCoordinator:
                 pass
 
         if not title:
-            title = f"Task {tid}"
+            title = tid
         if not summary:
             summary = f"Approved {tid} (commit {sha})."
 
@@ -1428,7 +1543,7 @@ class HostCoordinator:
         if use_docker:
             res = self.containers.run(handle=handle, command=command, image=image)
         else:
-            proc = subprocess.run(command, cwd=str(handle.path), capture_output=True, text=True, check=False)
+            proc = self._run_subprocess_timeout(command, cwd=handle.path, timeout=300)
             res = ContainerResult(
                 exit_code=proc.returncode,
                 stdout=proc.stdout,
@@ -1539,12 +1654,10 @@ class HostCoordinator:
                 )
             else:
                 proc = await asyncio.to_thread(
-                    subprocess.run,
+                    self._run_subprocess_timeout,
                     ["git", "status", "--short"],
-                    cwd=str(handle.path),
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                    cwd=handle.path,
+                    timeout=60,
                 )
                 rc, output_text = proc.returncode, proc.stdout.strip()
 
@@ -1576,20 +1689,18 @@ class HostCoordinator:
                     task_id=tid,
                 )
                 if track_preview_url:
-                    track_ux_audit, _, _ = await self._best_effort_ux_audit(
-                        tid,
-                        spec.track,
-                        handle.path,
-                        track_preview_url,
-                        prompt_summary,
-                        browser_verify,
-                        target_id=track_target_id,
-                    )
                     try:
-                        mgr = PreviewManager(self.config.redis_url, self.config)
-                        await asyncio.to_thread(mgr.stop_preview, track_target_id)
-                    except Exception:
-                        pass
+                        track_ux_audit, _, _ = await self._best_effort_ux_audit(
+                            tid,
+                            spec.track,
+                            handle.path,
+                            track_preview_url,
+                            prompt_summary,
+                            browser_verify,
+                            target_id=track_target_id,
+                        )
+                    finally:
+                        await self._best_effort_stop_preview(track_target_id)
 
             # Preserve track screenshot BEFORE any loser worktree deletion
             preserved_shot = await asyncio.to_thread(
@@ -1620,14 +1731,26 @@ class HostCoordinator:
                 preview_screenshot=preserved_shot,
             )
 
-        outcomes = list(await asyncio.gather(*(_run_one(s) for s in specs)))
+        raw_outcomes = await asyncio.gather(*(_run_one(s) for s in specs), return_exceptions=True)
+        for item in raw_outcomes:
+            if isinstance(item, BaseException):
+                raise item
+        outcomes: list[TrackOutcome] = list(raw_outcomes)  # type: ignore[arg-type]
+        judge_kwargs: dict[str, Any] = {
+            "agy_bin": self.antigravity_available(),
+            "prompt": prompt_summary,
+        }
+        sig_params = inspect.signature(judge_competing_tracks).parameters
+        if "repo_root" in sig_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+        ):
+            judge_kwargs["repo_root"] = repo_root
         verdict = await asyncio.to_thread(
             judge_competing_tracks,
             tid,
             outcomes,
             self.claude_available(),
-            agy_bin=self.antigravity_available(),
-            prompt=prompt_summary,
+            **judge_kwargs,
         )
         await self.bus.client.hset("discord:task_evals", tid, json.dumps(verdict))
         append_repo_learning(
@@ -1695,9 +1818,12 @@ class HostCoordinator:
                 for shot in reversed(ux_shots):
                     if shot not in artifacts:
                         artifacts.insert(0, shot)
+            clean_prompt = self._strip_untrusted_tags(prompt_summary)
+            clean_title = (clean_prompt.splitlines()[0] if clean_prompt else "").strip()[:120]
+            clean_summary = self._strip_untrusted_tags(summary)[:1500]
             meta_mapping: dict[str, str] = {
-                "title": prompt_summary.splitlines()[0][:120],
-                "last_summary": summary[:1500],
+                "title": clean_title,
+                "last_summary": clean_summary,
                 "diff_stat": (winner_out.diff_stat or "")[:400],
             }
             if applied_learnings:
@@ -1747,6 +1873,13 @@ class HostCoordinator:
 
         if cmd in {"task", "heal"}:
             is_feedback = bool(extra.get("feedback_mode"))
+            incident_id = str(
+                extra.get("incident_id")
+                or (extra.get("options") if isinstance(extra.get("options"), dict) else {}).get("incident_id")
+                or ""
+            ).strip()
+            if cmd == "heal" and incident_id:
+                await self.bus.client.hset(f"discord:task_meta:{tid}", "incident_id", incident_id)
             applied_learnings = retrieve_relevant_learnings(repo_root, env.payload.summary, top_k=5)
             if cmd == "task" and not is_feedback:
                 planned = plan_task_tracks(
@@ -1822,12 +1955,10 @@ class HostCoordinator:
                     runner_name = "agy"
             else:
                 proc = await asyncio.to_thread(
-                    subprocess.run,
+                    self._run_subprocess_timeout,
                     ["git", "status", "--short", "--branch"],
-                    cwd=str(handle.path),
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                    cwd=handle.path,
+                    timeout=60,
                 )
                 rc = proc.returncode
                 output_text = proc.stdout.strip()
@@ -1972,12 +2103,10 @@ class HostCoordinator:
                     break
 
             diff_stat = await asyncio.to_thread(
-                subprocess.run,
+                self._run_subprocess_timeout,
                 ["git", "diff", "--stat"],
-                cwd=str(handle.path),
-                capture_output=True,
-                text=True,
-                check=False,
+                cwd=handle.path,
+                timeout=60,
             )
             artifacts = await self._collect_review_artifacts(handle, tid, track)
             for shot in reversed(ux_shots):
@@ -2022,6 +2151,8 @@ class HostCoordinator:
                 if ux_audit is not None and preview_url
                 else None
             )
+            clean_prompt = self._strip_untrusted_tags(str(env.payload.summary))
+            clean_title = (clean_prompt.splitlines()[0] if clean_prompt else "").strip()[:120]
             if asked_question:
                 kind = "question"
                 wf_status = "waiting_for_input"
@@ -2033,7 +2164,7 @@ class HostCoordinator:
                     wt_mgr,
                     tid,
                     track,
-                    title=f"[{tid}] {str(env.payload.summary).splitlines()[0][:55]}",
+                    title=f"[{tid}] {(clean_title or tid)[:55]}",
                     body=output_text[:3000] or f"Draft PR for `{tid}`.",
                 )
                 if pr_info and pr_info.get("url"):
@@ -2048,15 +2179,16 @@ class HostCoordinator:
             summary = "\n".join(parts)
 
             meta_mapping: dict[str, str] = {
-                "title": str(env.payload.summary).splitlines()[0][:120],
-                "last_summary": (output_text or env.payload.summary)[:1500],
+                "title": clean_title,
+                "last_summary": self._strip_untrusted_tags(output_text or clean_prompt)[:1500],
                 "diff_stat": diff_stat.stdout.strip()[:400],
             }
             if applied_learnings:
                 meta_mapping["applied_learnings"] = json.dumps(applied_learnings)
+            if incident_id:
+                meta_mapping["incident_id"] = incident_id
             await self.bus.client.hset(f"discord:task_meta:{tid}", mapping=meta_mapping)
 
-            incident_id = str(extra.get("incident_id") or "").strip()
             if cmd == "heal" and incident_id:
                 try:
                     healer = OpsHealer(self.config.redis_url, self.config)
@@ -2113,7 +2245,9 @@ class HostCoordinator:
             return
 
         if cmd == "abort":
+            await self._best_effort_stop_preview(tid)
             parked = wt_mgr.park_task_worktrees(tid)
+            await self._update_task_incident_status(tid, "aborted")
             await self.bus.publish(
                 self.bus.discord_outbound_stream(tid),
                 TaskEventEnvelope(
@@ -2134,17 +2268,17 @@ class HostCoordinator:
             gh_bin = shutil.which("gh")
             if gh_bin and wt_path.is_dir():
                 await asyncio.to_thread(
-                    subprocess.run,
+                    self._run_subprocess_timeout,
                     [gh_bin, "pr", "close", branch, "--comment", f"Hypothesis killed: {reason[:300]}"],
-                    cwd=str(wt_path),
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                    cwd=wt_path,
+                    timeout=60,
                 )
+            await self._best_effort_stop_preview(tid)
             try:
                 await asyncio.to_thread(wt_mgr.remove_worktree, tid, track, True)
             except Exception:
                 pass
+            await self._update_task_incident_status(tid, "closed")
             hypothesis = str(await self.bus.client.hget(f"discord:task_meta:{tid}", "hypothesis") or "")
             append_repo_learning(repo_root, tid, "KILL", reason, hypothesis=hypothesis, source="kill")
             await self.bus.publish(
@@ -2200,16 +2334,15 @@ class HostCoordinator:
             branch = wt_mgr.branch_name(tid, track)
             pr_note = ""
             pr_url = ""
+            pr_merged = False
             preview_url: str | None = None
             gh_bin = shutil.which("gh")
             if pushed and gh_bin:
                 view_proc = await asyncio.to_thread(
-                    subprocess.run,
+                    self._run_subprocess_timeout,
                     [gh_bin, "pr", "view", branch, "--json", "url,isDraft,state"],
-                    cwd=str(wt_path),
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                    cwd=wt_path,
+                    timeout=60,
                 )
                 is_draft = False
                 pr_state = ""
@@ -2223,7 +2356,7 @@ class HostCoordinator:
                         pass
                 if not pr_url:
                     pr_proc = await asyncio.to_thread(
-                        subprocess.run,
+                        self._run_subprocess_timeout,
                         [
                             gh_bin,
                             "pr",
@@ -2237,35 +2370,31 @@ class HostCoordinator:
                             "--body",
                             f"Approved via Discord for `{tid}`.",
                         ],
-                        cwd=str(wt_path),
-                        capture_output=True,
-                        text=True,
-                        check=False,
+                        cwd=wt_path,
+                        timeout=90,
                     )
                     if pr_proc.returncode == 0 and pr_proc.stdout.strip():
                         pr_url = pr_proc.stdout.strip().splitlines()[-1]
                 if pr_url:
                     if pr_state == "MERGED":
+                        pr_merged = True
                         pr_note = f"\nPR already merged: {pr_url}"
                     else:
                         if is_draft:
                             await asyncio.to_thread(
-                                subprocess.run,
+                                self._run_subprocess_timeout,
                                 [gh_bin, "pr", "ready", branch],
-                                cwd=str(wt_path),
-                                capture_output=True,
-                                text=True,
-                                check=False,
+                                cwd=wt_path,
+                                timeout=90,
                             )
                         merge_proc = await asyncio.to_thread(
-                            subprocess.run,
+                            self._run_subprocess_timeout,
                             [gh_bin, "pr", "merge", branch, "--squash", "--delete-branch"],
-                            cwd=str(wt_path),
-                            capture_output=True,
-                            text=True,
-                            check=False,
+                            cwd=wt_path,
+                            timeout=90,
                         )
                         if merge_proc.returncode == 0:
+                            pr_merged = True
                             await asyncio.to_thread(self._sync_and_resolve_base_ref, repo_root)
                             project_name = str(
                                 extra.get("project")
@@ -2280,6 +2409,10 @@ class HostCoordinator:
                             pr_note = f"\nPR ready: {pr_url} (auto-merge skipped: {(merge_proc.stderr or merge_proc.stdout).strip()[:160]})"
             elif pushed:
                 pr_note = f"\nBranch pushed: `{branch}` (install/auth `gh` for auto-PR creation)"
+
+            await self._best_effort_stop_preview(tid)
+            if pr_merged:
+                await self._update_task_incident_status(tid, "resolved", pr_url=pr_url or None)
 
             changelog_entry: dict[str, Any] | None = None
             if pushed:

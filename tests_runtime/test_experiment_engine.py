@@ -446,6 +446,7 @@ def test_judge_competing_tracks_llm_judge_preserves_rule_and_maps_presentation_o
     )
 
     captured_cmd: list[str] = []
+    captured_kwargs: dict[str, Any] = {}
 
     class FakeProc:
         returncode = 0
@@ -473,8 +474,9 @@ def test_judge_competing_tracks_llm_judge_preserves_rule_and_maps_presentation_o
             }
         )
 
-    def fake_run(cmd: list[str], **_kwargs: Any) -> FakeProc:
+    def fake_run(cmd: list[str], **kwargs: Any) -> FakeProc:
         captured_cmd.extend(cmd)
+        captured_kwargs.update(kwargs)
         return FakeProc()
 
     monkeypatch.setattr("orchestrator.experiment.subprocess.run", fake_run)
@@ -492,6 +494,8 @@ def test_judge_competing_tracks_llm_judge_preserves_rule_and_maps_presentation_o
     assert verdict["decision"] == "SHIP track-b"
     assert verdict["winner_track"] == "track-b"
     assert verdict["loser_tracks"] == ["track-a"]
+    assert verdict["judge_mode"] == "llm"
+    assert verdict["judge_fallback_reason"] == ""
 
     # LLM's exact rule_learned, rationale, risks, and mapped rubric must be preserved (NOT overwritten!)
     assert verdict["rule_learned"] == "Prefer tracks that cover boundary edge cases with zero UX audit defects."
@@ -511,8 +515,13 @@ def test_judge_competing_tracks_llm_judge_preserves_rule_and_maps_presentation_o
     assert rubric["track-a"]["simplicity"] == 8.8
 
     # Verify prompt sent to judge included actual prompt, diff (truncated), test output, ux_audit, and screenshot
-    assert captured_cmd[0] == str(fake_agy)
-    judge_prompt = captured_cmd[2]
+    agy_idx = 2 if captured_cmd[:2] == ["/usr/bin/arch", "-arm64"] else 0
+    assert captured_cmd[agy_idx] == str(fake_agy)
+    assert "--mode" in captured_cmd and "auto" in captured_cmd
+    assert "--dangerously-skip-permissions" in captured_cmd
+    assert "--effort" in captured_cmd and "low" in captured_cmd
+    assert captured_kwargs["timeout"] == 90
+    judge_prompt = captured_cmd[captured_cmd.index("-p") + 1]
     assert "Build accessible keyboard-navigable filter bar" in judge_prompt
     assert "def track_b_impl" in judge_prompt
     assert "4 passed in 0.12s" in judge_prompt
@@ -578,7 +587,7 @@ def test_judge_competing_tracks_claude_fallback_and_empty_outcomes(
 
     def fake_run(cmd: list[str], **_kwargs: Any) -> FakeProc:
         calls.append(cmd)
-        if cmd[0] == str(fake_agy):
+        if str(fake_agy) in cmd:
             return FakeProc(1, "")
         return FakeProc(
             0,
@@ -610,10 +619,122 @@ def test_judge_competing_tracks_claude_fallback_and_empty_outcomes(
         prompt="Simplify request handler",
     )
     assert len(calls) == 2
-    assert calls[0][0] == str(fake_agy)
+    assert str(fake_agy) in calls[0]
     assert calls[1][0] == str(fake_claude)
     assert "--tools" in calls[1]
+    assert verdict["judge_mode"] == "llm"
+    assert verdict["judge_fallback_reason"] == ""
     assert verdict["winner_track"] == verdict["presentation_order"][1]
     assert verdict["rule_learned"] == "Avoid redundant module-level state in request handlers."
+
+
+def test_judge_repo_root_add_dir_relative_screenshots_and_empirical_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "sample_repo"
+    shots_dir = repo / ".artifacts" / "reports"
+    shots_dir.mkdir(parents=True)
+    (shots_dir / "track_a.png").write_bytes(b"pngA")
+    (shots_dir / "track_b.png").write_bytes(b"pngB")
+
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    o1 = TrackOutcome(
+        track="track-a",
+        runner="claude",
+        exit_code=0,
+        tests_passed=True,
+        test_returncode=0,
+        duration_sec=120.0,
+        diff_lines=500,
+        diff_stat="5 files changed, 400 insertions(+), 100 deletions(-)",
+        output_text="Track A feature",
+        preview_screenshot=".artifacts/reports/track_a.png",
+    )
+    o2 = TrackOutcome(
+        track="track-b",
+        runner="agy",
+        exit_code=0,
+        tests_passed=True,
+        test_returncode=0,
+        duration_sec=140.0,
+        diff_lines=1200,
+        diff_stat="8 files changed, 1000 insertions(+), 200 deletions(-)",
+        output_text="Track B feature",
+        preview_screenshot=".artifacts/reports/track_b.png",
+    )
+
+    seen_cmd: list[str] = []
+    seen_kwargs: dict[str, Any] = {}
+
+    class FailedProc:
+        returncode = 1
+        stdout = ""
+        stderr = "model quota exceeded"
+
+    def fake_fail(cmd: list[str], **kwargs: Any) -> FailedProc:
+        seen_cmd[:] = cmd
+        seen_kwargs.update(kwargs)
+        return FailedProc()
+
+    monkeypatch.setattr("orchestrator.experiment.subprocess.run", fake_fail)
+
+    verdict = judge_competing_tracks(
+        "exp-repo-root-99",
+        [o1, o2],
+        agy_bin=str(fake_agy),
+        prompt="Build analytics dashboard",
+        repo_root=repo,
+    )
+    assert verdict["judge_mode"] == "empirical"
+    assert "code 1" in verdict["judge_fallback_reason"]
+    assert "model quota exceeded" in verdict["judge_fallback_reason"]
+
+    # Verify --add-dir, cwd, timeout=90, and absolute screenshot paths in prompt
+    assert "--add-dir" in seen_cmd
+    assert str(repo.resolve()) in seen_cmd
+    assert seen_kwargs["cwd"] == str(repo.resolve())
+    assert seen_kwargs["timeout"] == 90
+    judge_prompt = seen_cmd[seen_cmd.index("-p") + 1]
+    assert str((repo / ".artifacts" / "reports" / "track_a.png").resolve()) in judge_prompt
+    assert str((repo / ".artifacts" / "reports" / "track_b.png").resolve()) in judge_prompt
+
+    # Verify recalibrated empirical simplicity curve:
+    # 500-1200L feature PRs aren't brutally punished down to 2.2/10, and smaller diff still beats larger diff
+    rubric = {row["track"]: row for row in verdict["rubric"]}
+    assert 8.0 <= rubric["track-a"]["simplicity"] <= 9.0
+    assert 6.5 <= rubric["track-b"]["simplicity"] <= 7.5
+    assert rubric["track-a"]["simplicity"] > rubric["track-b"]["simplicity"]
+
+
+def test_empirical_simplicity_curve_invariants() -> None:
+    from orchestrator.experiment import _compute_empirical_scores
+
+    def _simplicity(diff_lines: int, duration_sec: float = 60.0) -> float:
+        out = TrackOutcome(
+            track="t",
+            runner="agy",
+            exit_code=0,
+            tests_passed=True,
+            test_returncode=0,
+            duration_sec=duration_sec,
+            diff_lines=diff_lines,
+            diff_stat="",
+            output_text="",
+        )
+        return _compute_empirical_scores(out)[2]
+
+    assert _simplicity(0) == 0.0
+    s_small = _simplicity(50)
+    s_med = _simplicity(600)
+    s_large = _simplicity(1500)
+    s_huge = _simplicity(5000)
+    assert s_small > s_med > s_large >= 6.0
+    assert s_huge == 4.0
+    # Duration <= 900s does not penalize; > 900s applies gentle -0.3 penalty
+    assert _simplicity(450, duration_sec=300.0) == _simplicity(450, duration_sec=60.0)
+    assert _simplicity(450, duration_sec=1000.0) == round(_simplicity(450, duration_sec=60.0) - 0.3, 1)
 
 

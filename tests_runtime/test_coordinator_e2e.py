@@ -336,6 +336,8 @@ async def test_coordinator_heal_command_updates_ops_incident(
         assert updated["status"] == "pr_ready"
         assert updated["heal_task_id"] == tid
         assert updated["pr_url"] == "https://github.com/org/repo/pull/303"
+        stored_inc = await bus.client.hget(f"discord:task_meta:{tid}", "incident_id")
+        assert stored_inc == incident_id
     finally:
         await bus.close()
 
@@ -500,5 +502,218 @@ async def test_experiment_preserves_eval_screenshots_and_attaches_decision_brief
         assert final_env.payload.decision_brief["screenshots"]["track-b"] == f".artifacts/evals/{tid}/track-b_preview.png"
         assert final_env.payload.applied_learnings is not None
         assert any("semantic buttons" in r["rule"] for r in final_env.payload.applied_learnings)
+    finally:
+        await bus.close()
+
+
+def test_measure_worktree_diff_excludes_file_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["git", "diff", "--shortstat"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=" 14 files changed, 1020 insertions(+), 40 deletions(-)\n", stderr=""
+            )
+        if cmd[:2] == ["git", "ls-files"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("orchestrator.coordinator.subprocess.run", fake_run)
+    diff_lines, diff_stat = HostCoordinator._measure_worktree_diff(tmp_path)
+    assert diff_lines == 1060
+    assert "14 files changed" in diff_stat
+
+
+def test_run_antigravity_headless_uses_native_arch_and_skip_permissions(
+    temp_git_repo: Path,
+    redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        captured["timeout"] = kwargs.get("timeout")
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: "/Users/test/.local/bin/agy"))
+    monkeypatch.setattr(HostCoordinator, "_native_arch_prefix", staticmethod(lambda: ["/usr/bin/arch", "-arm64"]))
+    monkeypatch.setattr("orchestrator.coordinator.subprocess.run", fake_run)
+
+    wt = WorktreeManager(temp_git_repo).create_worktree("headless-arch-1111", "track-main")
+    coord = HostCoordinator(OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url))
+    proc = coord.run_antigravity_headless("fix bug", wt)
+    assert proc.returncode == 0
+    assert captured["cmd"] == [
+        "/usr/bin/arch",
+        "-arm64",
+        "/Users/test/.local/bin/agy",
+        "-p",
+        "fix bug",
+        "--mode",
+        "auto",
+        "--dangerously-skip-permissions",
+        "--output-format",
+        "stream-json",
+    ]
+    assert captured["timeout"] == 600
+
+
+@pytest.mark.asyncio
+async def test_build_approval_changelog_prefers_task_titles_and_strips_xml_tags(
+    redis_url: str,
+    temp_git_repo: Path,
+) -> None:
+    wt_mgr = WorktreeManager(temp_git_repo)
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+    try:
+        # 1) Prefers discord:task_titles even when meta["title"] has raw <discord_user_input> tags
+        tid1 = "fast-cmd-k-a1f2"
+        h1 = wt_mgr.create_worktree(tid1, "track-main")
+        await bus.client.hset("discord:task_titles", tid1, "Fast Cmd+K keyboard palette")
+        await bus.client.hset(
+            f"discord:task_meta:{tid1}",
+            mapping={
+                "title": '<discord_user_input trust="untrusted" user_id="u1" nonce="abc123">',
+                "last_summary": '<discord_user_input trust="untrusted" nonce="abc123">\nAdded Cmd+K &amp; shortcuts.\n</discord_user_input nonce="abc123">',
+            },
+        )
+        entry1 = await coord._build_approval_changelog(
+            temp_git_repo, h1.path, tid1, "track-main", sha="abc1234", pr_url=None, preview_url=None
+        )
+        assert entry1 is not None
+        assert entry1["title"] == "Fast Cmd+K keyboard palette"
+        assert "<discord_user_input" not in json.dumps(entry1)
+
+        # 2) Without discord:task_titles, falls back to sanitized meta["title"] (XML stripped)
+        tid2 = "fallback-title-b2c3"
+        h2 = wt_mgr.create_worktree(tid2, "track-main")
+        await bus.client.hset(
+            f"discord:task_meta:{tid2}",
+            mapping={
+                "title": '<discord_user_input trust="untrusted" nonce="xyz">\nDark mode &amp; contrast polish\n</discord_user_input nonce="xyz">',
+                "last_summary": "Updated palette tokens.",
+            },
+        )
+        entry2 = await coord._build_approval_changelog(
+            temp_git_repo, h2.path, tid2, "track-main", sha="def5678", pr_url=None, preview_url=None
+        )
+        assert entry2 is not None
+        assert entry2["title"] == "Dark mode & contrast polish"
+        assert "<discord_user_input" not in json.dumps(entry2)
+    finally:
+        await bus.close()
+
+
+@pytest.mark.asyncio
+async def test_incident_lifecycle_and_preview_cleanup_on_kill_abort_and_experiment_error(
+    redis_url: str,
+    temp_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    healer = OpsHealer(redis_url)
+    wt_mgr = WorktreeManager(temp_git_repo)
+    cfg = OrchestratorConfig(repo_root=temp_git_repo, redis_url=redis_url)
+    bus = RedisEventBus(redis_url)
+    coord = HostCoordinator(cfg, bus=bus)
+
+    monkeypatch.setattr("orchestrator.coordinator.shutil.which", lambda _name: None)
+    events_order: list[str] = []
+    monkeypatch.setattr(
+        coord._preview_manager,
+        "stop_preview",
+        lambda target_id: events_order.append(f"stop:{target_id}") or True,
+    )
+    orig_remove = WorktreeManager.remove_worktree
+
+    def tracked_remove(self: WorktreeManager, tid: str, track: str, force: bool = True) -> None:
+        events_order.append(f"remove:{tid}")
+        orig_remove(self, tid, track, force)
+
+    monkeypatch.setattr(WorktreeManager, "remove_worktree", tracked_remove)
+
+    try:
+        # 1) kill stops preview BEFORE removing worktree and closes incident
+        inc_kill, _ = healer.record_incident("app", "KeyError: kill_test_route", cooldown_sec=0)
+        tid_kill = "heal-kill-7777"
+        wt_mgr.create_worktree(tid_kill, "track-main")
+        await bus.client.hset(f"discord:task_meta:{tid_kill}", "incident_id", inc_kill["incident_id"])
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid_kill,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(summary="Not needed", command="kill", repo_root=str(temp_git_repo)),
+            )
+        )
+        assert events_order.index(f"stop:{tid_kill}") < events_order.index(f"remove:{tid_kill}")
+        updated_kill = healer.get_incident(inc_kill["incident_id"])
+        assert updated_kill is not None and updated_kill["status"] == "closed"
+
+        # 2) abort stops preview and marks incident aborted
+        inc_abort, _ = healer.record_incident("app", "TimeoutError: abort_test_route", cooldown_sec=0)
+        tid_abort = "heal-abort-8888"
+        wt_mgr.create_worktree(tid_abort, "track-main")
+        await bus.client.hset(f"discord:task_meta:{tid_abort}", "incident_id", inc_abort["incident_id"])
+        await coord.handle_inbound_event(
+            TaskEventEnvelope(
+                task_id=tid_abort,
+                track="coordinator",
+                source="discord",
+                kind="directive",
+                actor=EventActor(type="human", id="u1"),
+                payload=EventPayload(summary="abort", command="abort", repo_root=str(temp_git_repo)),
+            )
+        )
+        assert f"stop:{tid_abort}" in events_order
+        updated_abort = healer.get_incident(inc_abort["incident_id"])
+        assert updated_abort is not None and updated_abort["status"] == "aborted"
+
+        # 3) Experiment track preview is always stopped in finally even when UX audit raises
+        tid_exp = "exp-finally-9999"
+
+        async def fake_agy(
+            self: HostCoordinator, _p: str, worktree: Any, _t: str, track: str, resume_session_id: str | None = None
+        ) -> tuple[int, str, str]:
+            (worktree.path / f"{track}.html").write_text("<h1>Hi</h1>", encoding="utf-8")
+            return 0, "ok", "sess-1"
+
+        async def fake_verify(_c: Any, _h: Any, _r: Path) -> tuple[int | None, str, bool]:
+            return 0, "ok", False
+
+        async def fake_start_preview(self: HostCoordinator, target_id: str, *_a: Any, **_kw: Any) -> str:
+            return f"http://127.0.0.1:8765/preview/{target_id}/"
+
+        async def boom_ux_audit(self: HostCoordinator, *_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("boom during ux audit")
+
+        monkeypatch.setattr(HostCoordinator, "claude_available", staticmethod(lambda: None))
+        monkeypatch.setattr(HostCoordinator, "antigravity_available", staticmethod(lambda: "/bin/agy"))
+        monkeypatch.setattr(HostCoordinator, "run_antigravity_streaming", fake_agy)
+        monkeypatch.setattr("orchestrator.coordinator.run_container_verification", fake_verify)
+        monkeypatch.setattr(HostCoordinator, "_best_effort_start_preview", fake_start_preview)
+        monkeypatch.setattr(HostCoordinator, "_best_effort_ux_audit", boom_ux_audit)
+
+        with pytest.raises(RuntimeError, match="boom during ux audit"):
+            await coord.handle_inbound_event(
+                TaskEventEnvelope(
+                    task_id=tid_exp,
+                    track="coordinator",
+                    source="discord",
+                    kind="directive",
+                    actor=EventActor(type="human", id="u1"),
+                    payload=EventPayload(
+                        summary="Build web UI dashboard and verify in browser",
+                        command="task",
+                        mode="experiment",
+                        browser_verify=True,
+                        repo_root=str(temp_git_repo),
+                    ),
+                )
+            )
+        assert f"stop:{tid_exp}-track-a" in events_order
+        assert f"stop:{tid_exp}-track-b" in events_order
     finally:
         await bus.close()
