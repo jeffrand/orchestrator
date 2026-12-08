@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import uuid
 import sys
 import time
 from collections import deque
@@ -195,6 +196,18 @@ SLASH_COMMANDS: list[dict[str, Any]] = [
     {
         "name": "dashboard",
         "description": "Get the live public Workflow Dashboard URL",
+    },
+    {
+        "name": "join",
+        "description": "Request access to Orchestrator and the GitHub organization",
+        "options": [
+            {
+                "name": "github",
+                "description": "Your GitHub username (e.g. octocat)",
+                "type": 3,
+                "required": True,
+            },
+        ],
     },
     {
         "name": "preview",
@@ -660,6 +673,7 @@ class DiscordGatewayClient:
         self.task_history: dict[str, list[str]] = {}  # task_id -> recent 1-line milestones
         self.channel_names: dict[str, str] = {}  # channel_id -> Discord channel name
         self.channel_types: dict[str, int] = {}  # channel_id -> Discord channel type
+        self.dynamic_allowed_users: set[str] = set()  # Discord user_ids approved via /join
 
     def _spawn_bg(self, coro: Awaitable[Any]) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)  # type: ignore[arg-type]
@@ -667,9 +681,251 @@ class DiscordGatewayClient:
         task.add_done_callback(self._bg_tasks.discard)
         return task
 
-    def _is_authorized_user(self, user_id: str) -> bool:
+    def _is_admin_user(self, user_id: str) -> bool:
         allowed = self.config.allowed_user_ids
         return (not allowed) or (user_id in allowed)
+
+    def _is_authorized_user(self, user_id: str) -> bool:
+        allowed = self.config.allowed_user_ids
+        return (not allowed) or (user_id in allowed) or (user_id in self.dynamic_allowed_users)
+
+    @staticmethod
+    def _lookup_github_user(handle: str) -> tuple[int | None, str | None, str | None]:
+        """Resolve a GitHub username via `gh api users/<handle>`. Returns (id, login, error)."""
+        cleaned = handle.strip().lstrip("@")
+        if not re.match(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$", cleaned):
+            return None, None, "Invalid GitHub username format."
+        gh_bin = shutil.which("gh")
+        if not gh_bin:
+            return None, None, "`gh` CLI is not installed on the host."
+        proc = subprocess.run(
+            [gh_bin, "api", f"users/{cleaned}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if proc.returncode != 0:
+            return None, None, f"GitHub user `{cleaned}` was not found."
+        try:
+            payload = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            return None, None, "Could not parse GitHub user response."
+        uid = payload.get("id")
+        login = payload.get("login")
+        if not isinstance(uid, int) or not login:
+            return None, None, f"GitHub user `{cleaned}` returned unexpected metadata."
+        return uid, str(login), None
+
+    @staticmethod
+    def _invite_github_org_member(org: str, github_id: int) -> tuple[bool, str]:
+        """Send a GitHub Organization invite via `gh api`. Returns (ok, status_note)."""
+        gh_bin = shutil.which("gh")
+        if not gh_bin:
+            return False, "`gh` CLI is not installed on the host."
+        proc = subprocess.run(
+            [
+                gh_bin,
+                "api",
+                "-X",
+                "POST",
+                f"orgs/{org}/invitations",
+                "-F",
+                f"invitee_id={github_id}",
+                "-f",
+                "role=direct_member",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        combined = f"{proc.stdout}\n{proc.stderr}".strip()
+        if proc.returncode == 0:
+            return True, f"Sent GitHub org invite to `{org}`."
+        lowered = combined.lower()
+        if "already a part of this organization" in lowered or "already a member" in lowered:
+            return True, f"Already a member of `{org}`."
+        if "already been invited" in lowered or "invitation already" in lowered:
+            return True, f"GitHub invite to `{org}` was already pending."
+        return False, f"GitHub org invite failed: `{combined[:180]}`"
+
+    async def _handle_join_command(
+        self,
+        interaction_id: str,
+        interaction_token: str,
+        channel_id: str,
+        user: dict[str, Any],
+        options: dict[str, Any],
+    ) -> None:
+        user_id = str(user.get("id", "unknown"))
+        username = str(user.get("global_name") or user.get("username") or user_id)
+        raw_github = str(options.get("github") or "").strip()
+        await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
+
+        gh_id, gh_login, err = await asyncio.to_thread(self._lookup_github_user, raw_github)
+        if err or gh_id is None or not gh_login:
+            await self.rest.edit_original_interaction(interaction_token, f"❌ {err or 'Invalid GitHub handle.'}")
+            return
+
+        org = (getattr(self.config, "github_org", "") or os.environ.get("ORCHESTRATOR_GITHUB_ORG", "")).strip()
+        req_id = uuid.uuid4().hex[:10]
+        req_payload = {
+            "req_id": req_id,
+            "discord_user_id": user_id,
+            "discord_username": username,
+            "github_login": gh_login,
+            "github_id": gh_id,
+            "github_org": org,
+            "channel_id": channel_id,
+        }
+        await self.bus.client.hset("discord:join_requests", req_id, json.dumps(req_payload))
+
+        admin_mentions = " ".join(f"<@{aid}>" for aid in self.config.allowed_user_ids)
+        org_line = f"\n• **GitHub Org:** `{org}`" if org else ""
+        embed = {
+            "title": f"👋 Join Request — {username}",
+            "description": (
+                f"• **Discord User:** <@{user_id}> (`{user_id}`)\n"
+                f"• **GitHub Handle:** [`@{gh_login}`](https://github.com/{gh_login}){org_line}\n\n"
+                "Approving adds them to the Orchestrator allowlist and sends a GitHub org invite."
+            ),
+            "color": 0x6366F1,
+        }
+        components = [
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": 3,
+                        "label": "Approve & Invite",
+                        "custom_id": f"orch_join_approve:{req_id}",
+                    },
+                    {
+                        "type": 2,
+                        "style": 4,
+                        "label": "Deny",
+                        "custom_id": f"orch_join_deny:{req_id}",
+                    },
+                ],
+            }
+        ]
+        target_chan = self.config.discord_channel_id or channel_id
+        mentions_cfg = (
+            {"parse": [], "users": list(self.config.allowed_user_ids)}
+            if self.config.allowed_user_ids
+            else ALLOWED_MENTIONS_NONE
+        )
+        await self.rest.post_message(
+            target_chan,
+            content=f"{admin_mentions} New access request from <@{user_id}>" if admin_mentions else "",
+            embeds=[embed],
+            components=components,
+            allowed_mentions=mentions_cfg,
+        )
+        await self.rest.edit_original_interaction(
+            interaction_token,
+            f"✅ Join request submitted for GitHub **`@{gh_login}`**. An admin will approve it shortly.",
+        )
+
+    async def _handle_join_decision(
+        self,
+        interaction_id: str,
+        interaction_token: str,
+        channel_id: str,
+        message_id: str,
+        admin_user_id: str,
+        req_id: str,
+        approve: bool,
+    ) -> None:
+        await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
+        if not self._is_admin_user(admin_user_id):
+            await self.rest.edit_original_interaction(
+                interaction_token,
+                "❌ Only server admins in `ORCHESTRATOR_ALLOWED_USER_IDS` can approve or deny join requests.",
+            )
+            return
+
+        raw = await self.bus.client.hget("discord:join_requests", req_id)
+        if not raw:
+            await self.rest.edit_original_interaction(
+                interaction_token,
+                "⚠️ This join request was already handled or expired.",
+            )
+            return
+        req = json.loads(raw)
+        applicant_id = str(req["discord_user_id"])
+        applicant_name = str(req.get("discord_username") or applicant_id)
+        gh_login = str(req["github_login"])
+        gh_id = int(req["github_id"])
+        org = str(
+            req.get("github_org")
+            or getattr(self.config, "github_org", "")
+            or os.environ.get("ORCHESTRATOR_GITHUB_ORG", "")
+        ).strip()
+
+        await self.bus.client.hdel("discord:join_requests", req_id)
+
+        if not approve:
+            if message_id:
+                await self.rest.edit_message(
+                    channel_id,
+                    message_id,
+                    content="",
+                    embeds=[
+                        {
+                            "title": f"❌ Join Request Denied — {applicant_name}",
+                            "description": f"Denied by <@{admin_user_id}> for GitHub `@{gh_login}`.",
+                            "color": 0xEF4444,
+                        }
+                    ],
+                    components=[],
+                )
+            await self.rest.edit_original_interaction(interaction_token, f"Denied join request for `{applicant_name}`.")
+            return
+
+        self.dynamic_allowed_users.add(applicant_id)
+        await self.bus.client.sadd("discord:allowed_users", applicant_id)
+
+        gh_note = "No GitHub org configured (`ORCHESTRATOR_GITHUB_ORG` unset)."
+        if org:
+            _ok, gh_note = await asyncio.to_thread(self._invite_github_org_member, org, gh_id)
+
+        if message_id:
+            await self.rest.edit_message(
+                channel_id,
+                message_id,
+                content="",
+                embeds=[
+                    {
+                        "title": f"✅ Approved & Invited — {applicant_name}",
+                        "description": (
+                            f"• **Discord:** <@{applicant_id}> added to Orchestrator allowlist\n"
+                            f"• **GitHub (`@{gh_login}`):** {gh_note}\n"
+                            f"• **Approved by:** <@{admin_user_id}>"
+                        ),
+                        "color": 0x10B981,
+                    }
+                ],
+                components=[],
+            )
+        await self.rest.post_message(
+            channel_id,
+            content=(
+                f"<@{applicant_id}> You're in! You can now run Orchestrator slash commands in Discord. "
+                + (
+                    f"Check your GitHub notifications/email to accept your **`{org}`** invite so you can view private PRs."
+                    if org
+                    else ""
+                )
+            ).strip(),
+            allowed_mentions={"parse": [], "users": [applicant_id]},
+        )
+        await self.rest.edit_original_interaction(
+            interaction_token,
+            f"✅ Approved <@{applicant_id}> (`@{gh_login}`). {gh_note}",
+        )
 
     @staticmethod
     def _is_feedback_channel_name(name: str) -> bool:
@@ -2164,8 +2420,12 @@ class DiscordGatewayClient:
             )
 
         if gh_bin:
+            github_org = (
+                getattr(self.config, "github_org", "") or os.environ.get("ORCHESTRATOR_GITHUB_ORG", "")
+            ).strip()
+            target_repo = f"{github_org}/{raw_name}" if (github_org and "/" not in raw_name) else raw_name
             gh_create = subprocess.run(
-                [gh_bin, "repo", "create", raw_name, "--private", "--source=.", "--remote=origin", "--push"],
+                [gh_bin, "repo", "create", target_repo, "--private", "--source=.", "--remote=origin", "--push"],
                 cwd=str(repo_path),
                 capture_output=True,
                 text=True,
@@ -2194,17 +2454,39 @@ class DiscordGatewayClient:
         member = data.get("member") or {}
         user = member.get("user") or data.get("user") or {}
         user_id = str(user.get("id", "unknown"))
+        channel_id = str(data.get("channel_id", ""))
+        options: dict[str, Any] = {opt["name"]: opt.get("value") for opt in cmd_data.get("options", [])}
+        cmd_name = str(cmd_data.get("name", ""))
+
+        # Allow any server member to submit /join before being allowlisted
+        if itype == 2 and cmd_name == "join":
+            await self._handle_join_command(interaction_id, interaction_token, channel_id, user, options)
+            return None
+
+        if itype == 3:
+            cid_check = str(cmd_data.get("custom_id") or "")
+            if cid_check.startswith("orch_join_approve:") or cid_check.startswith("orch_join_deny:"):
+                req_id = cid_check.split(":", 1)[1]
+                msg_id = str((data.get("message") or {}).get("id") or "")
+                await self._handle_join_decision(
+                    interaction_id,
+                    interaction_token,
+                    channel_id,
+                    msg_id,
+                    user_id,
+                    req_id,
+                    approve=cid_check.startswith("orch_join_approve:"),
+                )
+                return None
+
         if not self._is_authorized_user(user_id):
             await self.rest.ack_interaction(interaction_id, interaction_token, ephemeral=True)
             await self.rest.edit_original_interaction(
                 interaction_token,
-                f"Unauthorized: Discord user `{user_id}` is not in `ORCHESTRATOR_ALLOWED_USER_IDS`.",
+                f"Unauthorized: Discord user `{user_id}` is not authorized yet. Run `/join github:<your-username>` to request access.",
             )
             return None
 
-        channel_id = str(data.get("channel_id", ""))
-        options: dict[str, Any] = {opt["name"]: opt.get("value") for opt in cmd_data.get("options", [])}
-        cmd_name = str(cmd_data.get("name", ""))
         task_id = str(options.get("task_id") or "")
 
         if itype == 3:  # Button click (MESSAGE_COMPONENT)
@@ -3334,6 +3616,10 @@ class DiscordGatewayClient:
                     k_str = str(k)
                     if k_str not in target_dict:
                         target_dict[k_str] = str(v)
+        allowed_members = await self.bus.client.smembers("discord:allowed_users")
+        for uid in allowed_members:
+            if uid:
+                self.dynamic_allowed_users.add(str(uid))
         return added
 
     async def pump_outbound_once(self, task_id: str) -> int:

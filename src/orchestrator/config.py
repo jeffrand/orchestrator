@@ -41,6 +41,7 @@ class OrchestratorConfig:
     dashboard_url: str = "http://127.0.0.1:8765"
     dashboard_password: str = ""
     allowed_user_ids: tuple[str, ...] = ()
+    github_org: str = ""
     github_base_branch: str = "main"
     container_image: str = "python:3.13-slim"
     container_memory: str = "2g"
@@ -89,6 +90,7 @@ class OrchestratorConfig:
             dashboard_url=get("ORCHESTRATOR_DASHBOARD_URL", "http://127.0.0.1:8765"),
             dashboard_password=get("ORCHESTRATOR_DASHBOARD_PASSWORD", ""),
             allowed_user_ids=allowed_users,
+            github_org=get("ORCHESTRATOR_GITHUB_ORG", ""),
             github_base_branch=get("ORCHESTRATOR_BASE_BRANCH", "main"),
             container_image=get("ORCHESTRATOR_CONTAINER_IMAGE", "python:3.13-slim"),
         )

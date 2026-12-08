@@ -2115,9 +2115,13 @@ class HostCoordinator:
         repo_name = (project_name or repo_root.name or "").strip()
         if not repo_name:
             return None
+        github_org = (
+            getattr(self.config, "github_org", "") or os.environ.get("ORCHESTRATOR_GITHUB_ORG", "")
+        ).strip()
+        target_repo = f"{github_org}/{repo_name}" if (github_org and "/" not in repo_name) else repo_name
         gh_create = await asyncio.to_thread(
             self._run_subprocess_timeout,
-            [gh_bin, "repo", "create", repo_name, "--private", "--source=.", "--remote=origin", "--push"],
+            [gh_bin, "repo", "create", target_repo, "--private", "--source=.", "--remote=origin", "--push"],
             cwd=repo_root,
             timeout=90,
         )
