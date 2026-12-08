@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import html as _html
 import json
 import mimetypes
+import os
 import re
 import struct
 import threading
@@ -3356,13 +3359,197 @@ def _plan_unmet_dependencies(
     return unmet
 
 
+_AUTH_COOKIE_NAME = "orch_auth"
+_AUTH_SESSION_TTL_SEC = 30 * 24 * 3600
+_LOCAL_CLIENT_IPS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+
+
+def _auth_signing_key(password: str) -> bytes:
+    return hashlib.sha256(f"{password}:orch_dashboard_session_v1".encode("utf-8")).digest()
+
+
+def _make_auth_token(password: str, now: float | None = None) -> str:
+    exp = int((time.time() if now is None else now) + _AUTH_SESSION_TTL_SEC)
+    payload = f"v1.{exp}"
+    sig = hmac.new(_auth_signing_key(password), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def _verify_auth_token(token: str, password: str, now: float | None = None) -> bool:
+    if not token or not password:
+        return False
+    parts = token.split(".")
+    if len(parts) != 3 or parts[0] != "v1":
+        return False
+    try:
+        exp = int(parts[1])
+    except ValueError:
+        return False
+    current = time.time() if now is None else now
+    if exp < int(current):
+        return False
+    payload = f"v1.{exp}"
+    expected = hmac.new(_auth_signing_key(password), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(parts[2], expected)
+
+
+def _sanitize_next_path(raw: str | None) -> str:
+    if not raw or not isinstance(raw, str):
+        return "/"
+    val = raw.strip()
+    if not val.startswith("/") or val.startswith("//") or "\\" in val or "\r" in val or "\n" in val:
+        return "/"
+    if val == "/login" or val.startswith("/login?") or val == "/logout" or val.startswith("/logout?"):
+        return "/"
+    return val
+
+
+def _is_local_direct_request(client_ip: str, headers: Any) -> bool:
+    if client_ip not in _LOCAL_CLIENT_IPS:
+        return False
+    if headers is None:
+        return True
+    for hdr in ("CF-Connecting-IP", "X-Forwarded-For", "X-Real-IP"):
+        if (headers.get(hdr) or "").strip():
+            return False
+    return True
+
+
+def _is_https_request(headers: Any) -> bool:
+    if headers is None:
+        return False
+    if (headers.get("X-Forwarded-Proto") or "").strip().lower() == "https":
+        return True
+    cf_visitor = (headers.get("CF-Visitor") or "").lower()
+    return '"https"' in cf_visitor
+
+
+def _extract_auth_cookie(headers: Any) -> str:
+    raw = headers.get("Cookie", "") if headers else ""
+    if not raw:
+        return ""
+    jar: SimpleCookie = SimpleCookie()
+    try:
+        jar.load(raw)
+    except Exception:
+        return ""
+    morsel = jar.get(_AUTH_COOKIE_NAME)
+    return morsel.value if morsel is not None else ""
+
+
+def _render_login_html(next_path: str, error: str = "") -> bytes:
+    safe_next = _html.escape(_sanitize_next_path(next_path), quote=True)
+    err_html = (
+        f'<div class="err">{_html.escape(error)}</div>' if error else ""
+    )
+    page = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sign In — Mission Control</title>
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(ellipse 700px 420px at 50% 25%, rgba(99,102,241,0.16), transparent 65%), #0b0f17;
+    color: #e6edf3;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    padding: 20px;
+  }}
+  .card {{
+    width: 100%;
+    max-width: 380px;
+    background: #131926;
+    border: 1px solid #263145;
+    border-radius: 16px;
+    padding: 28px 26px;
+    box-shadow: 0 20px 48px rgba(0,0,0,0.45);
+  }}
+  .badge {{
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: #818cf8;
+    background: rgba(99,102,241,0.14);
+    border: 1px solid rgba(129,140,248,0.35);
+    padding: 4px 10px;
+    border-radius: 999px;
+    margin-bottom: 12px;
+  }}
+  h1 {{ font-size: 22px; font-weight: 700; margin-bottom: 6px; }}
+  p {{ font-size: 13.5px; color: #94a3b8; margin-bottom: 20px; line-height: 1.45; }}
+  label {{ display: block; font-size: 12.5px; font-weight: 600; color: #cbd5e1; margin-bottom: 6px; }}
+  input[type="password"] {{
+    width: 100%;
+    padding: 11px 13px;
+    border-radius: 10px;
+    border: 1px solid #334155;
+    background: #0b0f17;
+    color: #f8fafc;
+    font-size: 15px;
+    outline: none;
+    margin-bottom: 14px;
+  }}
+  input[type="password"]:focus {{ border-color: #818cf8; box-shadow: 0 0 0 3px rgba(99,102,241,0.2); }}
+  button {{
+    width: 100%;
+    padding: 11px 16px;
+    border: none;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #6366f1, #4f46e5);
+    color: #fff;
+    font-size: 14.5px;
+    font-weight: 650;
+    cursor: pointer;
+  }}
+  button:hover {{ filter: brightness(1.08); }}
+  .err {{
+    background: rgba(239,68,68,0.14);
+    border: 1px solid rgba(248,113,113,0.4);
+    color: #fca5a5;
+    font-size: 13px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    margin-bottom: 14px;
+  }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">Mission Control</div>
+    <h1>Sign in to continue</h1>
+    <p>Enter the workspace password to access Mission Control and live app previews.</p>
+    {err_html}
+    <form method="POST" action="/login">
+      <input type="hidden" name="next" value="{safe_next}" />
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required autofocus />
+      <button type="submit">Unlock Mission Control</button>
+    </form>
+  </div>
+</body>
+</html>
+"""
+    return page.encode("utf-8")
+
+
 def make_handler(
     redis_url: str,
     registry: ProjectRegistry | None = None,
     preview_manager: PreviewManager | None = None,
+    auth_password: str | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     reg = registry or ProjectRegistry()
     mgr = preview_manager or PreviewManager(redis_url)
+    effective_password = (
+        auth_password if auth_password is not None else os.environ.get("ORCHESTRATOR_DASHBOARD_PASSWORD", "")
+    ).strip()
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
@@ -3408,8 +3595,108 @@ def make_handler(
                 return None, False
             return body, True
 
+        def _send_html(
+            self,
+            body: bytes,
+            status: int | HTTPStatus = HTTPStatus.OK,
+            extra_headers: list[tuple[str, str]] | None = None,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            for k, v in (extra_headers or []):
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _handle_auth(self, method: str, path: str, raw_query: str) -> bool:
+            """Return True if the request was handled/rejected by auth, False to continue."""
+            if not effective_password:
+                return False
+
+            if path == "/logout" and method in {"GET", "POST"}:
+                secure_flag = "; Secure" if _is_https_request(self.headers) else ""
+                self.send_response(HTTPStatus.SEE_OTHER)
+                self.send_header(
+                    "Set-Cookie",
+                    f"{_AUTH_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}",
+                )
+                self.send_header("Location", "/login")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return True
+
+            if path == "/login":
+                qs_map = parse_qs(raw_query, keep_blank_values=False) if raw_query else {}
+                next_path = _sanitize_next_path((qs_map.get("next") or ["/"])[0])
+                if method == "GET":
+                    if _verify_auth_token(_extract_auth_cookie(self.headers), effective_password):
+                        self.send_response(HTTPStatus.FOUND)
+                        self.send_header("Location", next_path)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return True
+                    self._send_html(_render_login_html(next_path))
+                    return True
+                if method == "POST":
+                    content_len, err_status, err_msg = _parse_content_length(self.headers.get("Content-Length"))
+                    if err_status is not None or content_len is None:
+                        self.close_connection = True
+                        self._send_html(
+                            _render_login_html(next_path, err_msg or "Invalid request"),
+                            status=err_status or HTTPStatus.BAD_REQUEST,
+                        )
+                        return True
+                    raw_body = self.rfile.read(content_len) if content_len > 0 else b""
+                    form = parse_qs(raw_body.decode("utf-8", errors="replace"), keep_blank_values=True)
+                    submitted = (form.get("password") or [""])[0]
+                    target_next = _sanitize_next_path((form.get("next") or [next_path])[0])
+                    if hmac.compare_digest(submitted, effective_password):
+                        token = _make_auth_token(effective_password)
+                        secure_flag = "; Secure" if _is_https_request(self.headers) else ""
+                        self.send_response(HTTPStatus.SEE_OTHER)
+                        self.send_header(
+                            "Set-Cookie",
+                            f"{_AUTH_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={_AUTH_SESSION_TTL_SEC}{secure_flag}",
+                        )
+                        self.send_header("Location", target_next)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return True
+                    self._send_html(
+                        _render_login_html(target_next, "Incorrect password. Please try again."),
+                        status=HTTPStatus.UNAUTHORIZED,
+                    )
+                    return True
+                self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
+                return True
+
+            client_ip = str(self.client_address[0]) if self.client_address else ""
+            if _is_local_direct_request(client_ip, self.headers):
+                return False
+
+            if _verify_auth_token(_extract_auth_cookie(self.headers), effective_password):
+                return False
+
+            accept = (self.headers.get("Accept") or "").lower()
+            if method == "GET" and not path.startswith("/api/") and "application/json" not in accept:
+                next_q = quote(_sanitize_next_path(self.path), safe="/?=&")
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", f"/login?next={next_q}")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return True
+
+            self._send_json({"ok": False, "error": "Authentication required"}, status=HTTPStatus.UNAUTHORIZED)
+            return True
+
         def _dispatch(self, method: str) -> None:
             path, _, raw_query = self.path.partition("?")
+
+            if self._handle_auth(method, path, raw_query):
+                return
 
             if method in {"POST", "PATCH", "PUT", "DELETE"} and _is_mc_api_path(path):
                 csrf_ok, csrf_err = _check_csrf_origin(self.headers)
@@ -4277,7 +4564,15 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def serve_dashboard(redis_url: str, host: str = "127.0.0.1", port: int = 8765) -> None:
-    server = _QuietThreadingHTTPServer((host, port), make_handler(redis_url))
+def serve_dashboard(
+    redis_url: str,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    auth_password: str | None = None,
+) -> None:
+    server = _QuietThreadingHTTPServer(
+        (host, port),
+        make_handler(redis_url, auth_password=auth_password),
+    )
     print(f"Workflow Dashboard listening on http://{host}:{port}", flush=True)
     server.serve_forever()

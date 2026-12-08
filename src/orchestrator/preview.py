@@ -1191,7 +1191,7 @@ class PreviewManager:
         target_url = public_url or local_url
         if public_url and local_url and public_url != local_url:
             try:
-                probe = httpx.get(public_url, follow_redirects=True, timeout=4.0)
+                probe = httpx.get(public_url, follow_redirects=False, timeout=4.0)
                 if probe.status_code != 200:
                     target_url = local_url
             except httpx.HTTPError:

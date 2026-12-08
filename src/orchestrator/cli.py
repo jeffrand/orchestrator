@@ -188,7 +188,12 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.run(_run_register_commands(config))
         return 0
     if args.subcommand == "dashboard":
-        serve_dashboard(config.redis_url, host=args.host, port=args.port)
+        serve_dashboard(
+            config.redis_url,
+            host=args.host,
+            port=args.port,
+            auth_password=config.dashboard_password,
+        )
         return 0
     if args.subcommand == "mcp-app":
         serve_mcp_stdio(config.redis_url)

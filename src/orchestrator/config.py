@@ -39,6 +39,7 @@ class OrchestratorConfig:
     feedback_channel_id: str = ""
     litellm_base_url: str = "http://127.0.0.1:8080/v1"
     dashboard_url: str = "http://127.0.0.1:8765"
+    dashboard_password: str = ""
     allowed_user_ids: tuple[str, ...] = ()
     github_base_branch: str = "main"
     container_image: str = "python:3.13-slim"
@@ -53,6 +54,7 @@ class OrchestratorConfig:
             "OPENAI_API_KEY",
             "ANTHROPIC_API_KEY",
             "GEMINI_API_KEY",
+            "ORCHESTRATOR_DASHBOARD_PASSWORD",
         )
     )
 
@@ -85,6 +87,7 @@ class OrchestratorConfig:
             feedback_channel_id=get("ORCHESTRATOR_FEEDBACK_CHANNEL_ID", ""),
             litellm_base_url=get("LITELLM_BASE_URL", "http://127.0.0.1:8080/v1"),
             dashboard_url=get("ORCHESTRATOR_DASHBOARD_URL", "http://127.0.0.1:8765"),
+            dashboard_password=get("ORCHESTRATOR_DASHBOARD_PASSWORD", ""),
             allowed_user_ids=allowed_users,
             github_base_branch=get("ORCHESTRATOR_BASE_BRANCH", "main"),
             container_image=get("ORCHESTRATOR_CONTAINER_IMAGE", "python:3.13-slim"),
