@@ -2779,6 +2779,36 @@ class HostCoordinator:
             tests_dir.is_dir() and any(tests_dir.rglob("*_test.py"))
         )
         has_python_tests = (worktree.path / "pyproject.toml").exists() or has_py_files
+        test_timeout = int(os.environ.get("ORCHESTRATOR_TEST_TIMEOUT_SECONDS", "600") or "600")
+
+        def _run_test_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            try:
+                return subprocess.run(
+                    cmd,
+                    cwd=str(worktree.path),
+                    capture_output=True,
+                    text=True,
+                    timeout=test_timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                out = (
+                    exc.stdout.decode("utf-8", errors="replace")
+                    if isinstance(exc.stdout, bytes)
+                    else (exc.stdout or "")
+                )
+                err = (
+                    exc.stderr.decode("utf-8", errors="replace")
+                    if isinstance(exc.stderr, bytes)
+                    else (exc.stderr or "")
+                )
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=124,
+                    stdout=out,
+                    stderr=(err + f"\n[orchestrator] Test command timed out after {test_timeout}s.").strip(),
+                )
+
         if has_python_tests:
             venv_pytest = repo_root / ".venv" / "bin" / "pytest"
             orch_pytest = Path(sys.executable).with_name("pytest")
@@ -2789,14 +2819,7 @@ class HostCoordinator:
             )
             if not pytest_bin:
                 return None
-            return subprocess.run(
-                [pytest_bin, "-q"],
-                cwd=str(worktree.path),
-                capture_output=True,
-                text=True,
-                timeout=180,
-                check=False,
-            )
+            return _run_test_cmd([pytest_bin, "-q"])
 
         pkg_json = worktree.path / "package.json"
         if pkg_json.is_file():
@@ -2807,14 +2830,7 @@ class HostCoordinator:
                 test_script = ""
             npm_bin = shutil.which("npm")
             if npm_bin and test_script and "no test specified" not in test_script.lower():
-                return subprocess.run(
-                    [*self._native_arch_prefix(), npm_bin, "test"],
-                    cwd=str(worktree.path),
-                    capture_output=True,
-                    text=True,
-                    timeout=180,
-                    check=False,
-                )
+                return _run_test_cmd([*self._native_arch_prefix(), npm_bin, "test"])
         return None
 
     def _sync_and_resolve_base_ref(self, repo_root: Path) -> str:
