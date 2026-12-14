@@ -83,7 +83,7 @@ async def test_discord_gateway_and_rest_interaction_flow(redis_url: str, tmp_pat
             {
                 "id": "int_1",
                 "token": "tok_1",
-                "channel_id": "1578730904258347120",
+                "channel_id": "1000000000000000002",
                 "member": {"user": {"id": "user_42"}},
                 "data": {
                     "name": "task",
@@ -106,7 +106,7 @@ async def test_discord_gateway_and_rest_interaction_flow(redis_url: str, tmp_pat
 
         # Verify multipart screenshot upload + allowed_mentions
         await rest.post_message(
-            "1578730904258347120",
+            "1000000000000000002",
             "Screenshot ready @everyone",
             artifact_paths=[".worktrees/task_20261205_abc123/track-ui/.artifacts/screenshots/ui.png"],
         )
@@ -146,7 +146,7 @@ async def test_slash_dashboard_returns_public_url(redis_url: str, tmp_path: Path
             {
                 "id": "int_d1",
                 "token": "tok_d1",
-                "channel_id": "1578730904258347120",
+                "channel_id": "1000000000000000002",
                 "member": {"user": {"id": "owner_1"}},
                 "data": {"name": "dashboard", "options": []},
             },
@@ -303,7 +303,7 @@ async def test_outbound_status_embed_includes_preview_url_and_button(redis_url: 
             {
                 "id": "int_prev1",
                 "token": "tok_prev1",
-                "channel_id": "1578730904258347120",
+                "channel_id": "1000000000000000002",
                 "member": {"user": {"id": "owner_888"}},
                 "data": {"name": "task", "options": [{"name": "prompt", "value": "Build web app"}]},
             },
@@ -392,7 +392,7 @@ async def test_outbound_mentions_task_owner_and_uses_dashboard_url(redis_url: st
             {
                 "id": "int_m1",
                 "token": "tok_m1",
-                "channel_id": "1578730904258347120",
+                "channel_id": "1000000000000000002",
                 "member": {"user": {"id": "owner_777"}},
                 "data": {"name": "task", "options": [{"name": "prompt", "value": "Ship feature"}]},
             },
@@ -452,7 +452,7 @@ async def test_slash_dashboard_returns_public_url(redis_url: str, tmp_path: Path
             {
                 "id": "int_d1",
                 "token": "tok_d1",
-                "channel_id": "1578730904258347120",
+                "channel_id": "1000000000000000002",
                 "member": {"user": {"id": "owner_1"}},
                 "data": {"name": "dashboard", "options": []},
             },
@@ -609,7 +609,7 @@ async def test_outbound_status_embed_includes_preview_url_and_button(redis_url: 
             {
                 "id": "int_prev1",
                 "token": "tok_prev1",
-                "channel_id": "1578730904258347120",
+                "channel_id": "1000000000000000002",
                 "member": {"user": {"id": "owner_888"}},
                 "data": {"name": "task", "options": [{"name": "prompt", "value": "Build web app"}]},
             },

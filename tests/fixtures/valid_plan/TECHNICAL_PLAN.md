@@ -46,7 +46,7 @@ Parallel swarm tracks execute in file-disjoint host worktrees at `.worktrees/<ta
 
 ### IC-3: Antigravity Harness & Multi-Provider Seat Contract
 
-The coordinator and `swarm spawn` run outside macOS Seatbelt so `sandbox_check()` passes without exit `4`. Native Antigravity tasks invoke unmodified `agy -p --output-format stream-json`, `agy acp`, or the Antigravity Python SDK (`LiteRTAgentConfig`, `LocalOpenAIAgentConfig`) in full compliance with Antigravity Terms of Service (no OAuth extraction or raw proxy wrapping). Sibling seats (`claude`, `codex`, `omp`, `cmd`) coordinate over Redis Streams with `swarm-headroom` quota meters, `verifier_vendor_penalty: 40`, `failover: true`, and `isolate.py` credential scrubbing [1](https://antigravity.google/docs/cli/headless/) [6](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py).
+The coordinator and `swarm spawn` run outside macOS Seatbelt so `sandbox_check()` passes without exit `4`. Native Antigravity tasks invoke unmodified `agy -p --output-format stream-json`, `agy acp`, or the Antigravity Python SDK (`LiteRTAgentConfig`, `LocalOpenAIAgentConfig`) in full compliance with Antigravity Terms of Service (no OAuth extraction or raw proxy wrapping). Sibling seats (`claude`, `codex`, `omp`, `cmd`) coordinate over Redis Streams with `swarm-headroom` quota meters, `verifier_vendor_penalty: 40`, `failover: true`, and `isolate.py` credential scrubbing [1](https://antigravity.google/docs/cli/headless/) [6](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py).
 
 ### IC-4: Discord Thread & Artifact Publishing
 
@@ -70,7 +70,7 @@ All diagrams restrict themselves to the six validated Mermaid v12 types (`flowch
 - [3] Discord Gateway v10: https://discord.com/developers/docs/events/gateway
 - [4] Git Rebase Manual (`--update-refs`): https://git-scm.com/docs/git-rebase
 - [5] Docker BuildKit Secrets: https://docs.docker.com/build/building/secrets/
-- [6] Local Swarm Worker Implementation: `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py`
+- [6] Local Swarm Worker Implementation: `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py`
 - [7] Discord API Reference (`20 MiB` upload limit): https://discord.com/developers/docs/reference
 - [8] Mermaid Flowchart Syntax: https://mermaid.js.org/syntax/flowchart.html
 - [9] Dev Containers Specification: https://containers.dev/implementors/json_reference/

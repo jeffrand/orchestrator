@@ -12,7 +12,7 @@
 
 ### 1.1 Control Plane vs. Sandbox Plane Split
 
-Untrusted AI-generated code and third-party package hooks must never execute directly on the developer workstation or CI host with access to Git credentials, Docker daemon sockets, or Redis coordination keys. Conversely, `agent-swarm` cannot spawn multi-agent rooms from inside a macOS sandbox: direct inspection of [`spawn.py`](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py) (`lines 209–223`) confirms that `sandboxed()` calls `ctypes.CDLL("/usr/lib/libSystem.B.dylib").sandbox_check(os.getpid(), None, 0) != 0` on `darwin`, and `refuse_if_sandboxed()` prints an error and exits with code **`4`** because child processes inherit macOS Seatbelt and cannot drop it.
+Untrusted AI-generated code and third-party package hooks must never execute directly on the developer workstation or CI host with access to Git credentials, Docker daemon sockets, or Redis coordination keys. Conversely, `agent-swarm` cannot spawn multi-agent rooms from inside a macOS sandbox: direct inspection of [`spawn.py`](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py) (`lines 209–223`) confirms that `sandboxed()` calls `ctypes.CDLL("/usr/lib/libSystem.B.dylib").sandbox_check(os.getpid(), None, 0) != 0` on `darwin`, and `refuse_if_sandboxed()` prints an error and exits with code **`4`** because child processes inherit macOS Seatbelt and cannot drop it.
 
 Accordingly, the system enforces a strict two-plane boundary:
 
@@ -25,7 +25,7 @@ Accordingly, the system enforces a strict two-plane boundary:
 
 - **`IC-1` (Task ID, Redis Streams & Event Envelope):**
   - Every task uses the canonical identifier `task_<YYYYMMDD>_<short_uuid>` (e.g., `task_20261205_a1b2c3`).
-  - Inspection of [`store.py`](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/store.py) (`lines 19–52, 132–174`) verifies the `agent-swarm` Redis schema: `swarm:stream:<room_id>` (`k_stream`), `swarm:cursor:<room>:<agent>` (`k_cursor`), `swarm:presence:<room>:<agent>` (`PRESENCE_TTL = 90` s), `swarm:lock:spawn:<room>`, and `swarm:lock:pool:<pool>`.
+  - Inspection of [`store.py`](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/store.py) (`lines 19–52, 132–174`) verifies the `agent-swarm` Redis schema: `swarm:stream:<room_id>` (`k_stream`), `swarm:cursor:<room>:<agent>` (`k_cursor`), `swarm:presence:<room>:<agent>` (`PRESENCE_TTL = 90` s), `swarm:lock:spawn:<room>`, and `swarm:lock:pool:<pool>`.
   - Control-plane queues `discord:outbound:<task_id>` and `discord:inbound:<task_id>` sit alongside `swarm:stream:<room_id>` on host Redis (`127.0.0.1:6379`). Untrusted task containers **never** receive raw `REDIS_URL` access; instead, the host Coordinator/runner translates container exit codes, JUnit XML/JSON test reports, and artifact paths into the normalized `IC-1` JSON event envelope (`source: "container"`):
 
   ```json
@@ -53,8 +53,8 @@ Accordingly, the system enforces a strict two-plane boundary:
   - All verification screenshots and recordings are written to `/workspace/.artifacts/screenshots/<step>.png` (or `.gif` for bounded terminal animations) and validated to `<= 20 MiB` (`20,971,520` bytes) before the host Coordinator emits an `artifact` or `verdict` event.
 
 - **`IC-3` (Antigravity Harness & Multi-Vendor Seat Boundary):**
-  - Inspection of [`worker.py`](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py) (`lines 42–50, 1904–1942`) shows that `swarm`'s built-in `agy_seat()` operates in two modes: when `writes=False` (read-only `--sandbox --mode plan`), `AGY_NOTE` forbids tool/file calls and appends `workspace_snapshot()` truncated at `SNAPSHOT_LIMIT = 60_000` bytes (`AGY_ARGV_LIMIT = 120_000` bytes total on `--print=...`); when `writes=True`, it runs with `--dangerously-skip-permissions`. Meanwhile, [`config.py`](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/config.py) (`lines 30, 598`) defines `DEFAULT_SEATS["agy"]` and enforces `local_candidates()` `writes` capability filtering so read-only seats cannot be selected for write-capable local bands.
-  - Therefore, Antigravity integrates across `IC-3` without breaking container boundaries via two clean patterns: (1) native Antigravity (`agy -p --output-format stream-json` / `agy acp`) on the host dispatches container verification commands via MCP/host runner into the target track's container, and (2) inside `swarm`, `agy` acts as a bounded planner/reviewer within `60_000` bytes or delegates execution to a container-backed `cmd`/`agy` wrapper while sibling seats (`claude`, `codex`, `omp`) have cloud/vendor env vars scrubbed by [`isolate.py`](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py) (`clean_env`, `exempt_from_proxy`).
+  - Inspection of [`worker.py`](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py) (`lines 42–50, 1904–1942`) shows that `swarm`'s built-in `agy_seat()` operates in two modes: when `writes=False` (read-only `--sandbox --mode plan`), `AGY_NOTE` forbids tool/file calls and appends `workspace_snapshot()` truncated at `SNAPSHOT_LIMIT = 60_000` bytes (`AGY_ARGV_LIMIT = 120_000` bytes total on `--print=...`); when `writes=True`, it runs with `--dangerously-skip-permissions`. Meanwhile, [`config.py`](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/config.py) (`lines 30, 598`) defines `DEFAULT_SEATS["agy"]` and enforces `local_candidates()` `writes` capability filtering so read-only seats cannot be selected for write-capable local bands.
+  - Therefore, Antigravity integrates across `IC-3` without breaking container boundaries via two clean patterns: (1) native Antigravity (`agy -p --output-format stream-json` / `agy acp`) on the host dispatches container verification commands via MCP/host runner into the target track's container, and (2) inside `swarm`, `agy` acts as a bounded planner/reviewer within `60_000` bytes or delegates execution to a container-backed `cmd`/`agy` wrapper while sibling seats (`claude`, `codex`, `omp`) have cloud/vendor env vars scrubbed by [`isolate.py`](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py) (`clean_env`, `exempt_from_proxy`).
 
 - **`IC-4` (Discord Visual Proof Delivery):**
   - Because Discord increased its default unboosted attachment cap from `10 MiB` to **`20 MiB`** on September 3, 2026 ([Discord Change Log](https://discord.com/developers/docs/change-log)), artifacts in `/workspace/.artifacts/screenshots/` are strictly size-gated at `<= 20,971,520` bytes so the host Discord bridge can upload them directly via `multipart/form-data` (`files[n]` + `attachment://<filename>.png`) without hitting `413 Payload Too Large` ([Discord API Reference](https://discord.com/developers/docs/reference)).
@@ -1029,11 +1029,11 @@ Once any `.png` or `.gif` artifact in `/workspace/.artifacts/screenshots/` passe
 ## Cited Sources
 
 ### Inspected Local Files & Host Tooling
-- `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py` (lines 209–223: `sandboxed()` / `refuse_if_sandboxed()` macOS Seatbelt exit `4` guard; lines 23–24, 189–200: Redis spawn/pool locks)
-- `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/store.py` (lines 19–52, 101–118, 132–174: Redis Streams `swarm:stream:<room>`, cursors, `PRESENCE_TTL = 90`, `git rev-parse --git-common-dir`)
-- `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py` (lines 14–38, 78–83, 103–114, 180–200: `clean_env()`, `exempt_from_proxy()`, `NO_PROXY`)
-- `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py` (lines 42–50, 1742–1761, 1904–2007: `AGY_NOTE`, `SNAPSHOT_LIMIT = 60_000`, `AGY_ARGV_LIMIT = 120_000`, `agy_seat()`)
-- `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/config.py` (lines 30, 598: `DEFAULT_SEATS["agy"]` and `local_candidates()` `writes` capability filtering)
+- `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py` (lines 209–223: `sandboxed()` / `refuse_if_sandboxed()` macOS Seatbelt exit `4` guard; lines 23–24, 189–200: Redis spawn/pool locks)
+- `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/store.py` (lines 19–52, 101–118, 132–174: Redis Streams `swarm:stream:<room>`, cursors, `PRESENCE_TTL = 90`, `git rev-parse --git-common-dir`)
+- `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py` (lines 14–38, 78–83, 103–114, 180–200: `clean_env()`, `exempt_from_proxy()`, `NO_PROXY`)
+- `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py` (lines 42–50, 1742–1761, 1904–2007: `AGY_NOTE`, `SNAPSHOT_LIMIT = 60_000`, `AGY_ARGV_LIMIT = 120_000`, `agy_seat()`)
+- `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/config.py` (lines 30, 598: `DEFAULT_SEATS["agy"]` and `local_candidates()` `writes` capability filtering)
 - Local host verification: macOS `27.2.1` `arm64` (`sw_vers`, `uname -m`), Docker `27.5.1`, Buildx `v0.20.1-desktop.2`, Docker Compose `v2.32.4-desktop.1`, Redis `7.2.6`, Git `2.39.2`, Node `v23.7.0`, Python `3.13.2`, `uv 0.11.13`
 
 ### Authoritative External Specifications & Documentation

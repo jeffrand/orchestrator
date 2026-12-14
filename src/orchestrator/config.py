@@ -34,8 +34,8 @@ class OrchestratorConfig:
     worktree_dir_name: str = ".worktrees"
     discord_bot_token: str = ""
     discord_application_id: str = ""
-    discord_guild_id: str = "1578730902522040320"
-    discord_channel_id: str = "1578730904258347120"
+    discord_guild_id: str = ""
+    discord_channel_id: str = ""
     feedback_channel_id: str = ""
     litellm_base_url: str = "http://127.0.0.1:8080/v1"
     dashboard_url: str = "http://127.0.0.1:8765"
@@ -83,8 +83,8 @@ class OrchestratorConfig:
             redis_url=get("ORCHESTRATOR_REDIS_URL", "redis://127.0.0.1:6379/0"),
             discord_bot_token=get("DISCORD_BOT_TOKEN", ""),
             discord_application_id=get("DISCORD_APPLICATION_ID", ""),
-            discord_guild_id=get("DISCORD_GUILD_ID", "1578730902522040320"),
-            discord_channel_id=get("DISCORD_CHANNEL_ID", "1578730904258347120"),
+            discord_guild_id=get("DISCORD_GUILD_ID", ""),
+            discord_channel_id=get("DISCORD_CHANNEL_ID", ""),
             feedback_channel_id=get("ORCHESTRATOR_FEEDBACK_CHANNEL_ID", ""),
             litellm_base_url=get("LITELLM_BASE_URL", "http://127.0.0.1:8080/v1"),
             dashboard_url=get("ORCHESTRATOR_DASHBOARD_URL", "http://127.0.0.1:8765"),

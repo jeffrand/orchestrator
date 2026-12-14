@@ -3539,17 +3539,41 @@ def _render_login_html(next_path: str, error: str = "") -> bytes:
     return page.encode("utf-8")
 
 
+_LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 10
+_LOGIN_RATE_LIMIT_WINDOW_SEC = 300.0
+
+
+def _extract_client_ip(client_ip: str, headers: Any) -> str:
+    if headers is not None:
+        cf_ip = (headers.get("CF-Connecting-IP") or "").strip()
+        if cf_ip:
+            return cf_ip
+        xff = (headers.get("X-Forwarded-For") or "").strip()
+        if xff:
+            first = xff.split(",", 1)[0].strip()
+            if first:
+                return first
+        real_ip = (headers.get("X-Real-IP") or "").strip()
+        if real_ip:
+            return real_ip
+    return client_ip or "unknown"
+
+
 def make_handler(
     redis_url: str,
     registry: ProjectRegistry | None = None,
     preview_manager: PreviewManager | None = None,
     auth_password: str | None = None,
+    login_max_attempts: int = _LOGIN_RATE_LIMIT_MAX_ATTEMPTS,
+    login_window_sec: float = _LOGIN_RATE_LIMIT_WINDOW_SEC,
 ) -> type[BaseHTTPRequestHandler]:
     reg = registry or ProjectRegistry()
     mgr = preview_manager or PreviewManager(redis_url)
     effective_password = (
         auth_password if auth_password is not None else os.environ.get("ORCHESTRATOR_DASHBOARD_PASSWORD", "")
     ).strip()
+    login_failures: dict[str, list[float]] = {}
+    login_lock = threading.Lock()
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
@@ -3640,6 +3664,32 @@ def make_handler(
                     self._send_html(_render_login_html(next_path))
                     return True
                 if method == "POST":
+                    caller_ip = _extract_client_ip(
+                        str(self.client_address[0]) if self.client_address else "",
+                        self.headers,
+                    )
+                    now = time.monotonic()
+                    retry_after: int | None = None
+                    if login_max_attempts > 0 and login_window_sec > 0:
+                        with login_lock:
+                            cutoff = now - login_window_sec
+                            recent = [ts for ts in login_failures.get(caller_ip, ()) if ts > cutoff]
+                            if recent:
+                                login_failures[caller_ip] = recent
+                            else:
+                                login_failures.pop(caller_ip, None)
+                            if len(recent) >= login_max_attempts:
+                                retry_after = max(1, int(login_window_sec - (now - recent[0])))
+                    if retry_after is not None:
+                        self._send_html(
+                            _render_login_html(
+                                next_path,
+                                f"Too many failed login attempts. Try again in {retry_after}s.",
+                            ),
+                            status=HTTPStatus.TOO_MANY_REQUESTS,
+                            extra_headers=[("Retry-After", str(retry_after))],
+                        )
+                        return True
                     content_len, err_status, err_msg = _parse_content_length(self.headers.get("Content-Length"))
                     if err_status is not None or content_len is None:
                         self.close_connection = True
@@ -3653,6 +3703,8 @@ def make_handler(
                     submitted = (form.get("password") or [""])[0]
                     target_next = _sanitize_next_path((form.get("next") or [next_path])[0])
                     if hmac.compare_digest(submitted, effective_password):
+                        with login_lock:
+                            login_failures.pop(caller_ip, None)
                         token = _make_auth_token(effective_password)
                         secure_flag = "; Secure" if _is_https_request(self.headers) else ""
                         self.send_response(HTTPStatus.SEE_OTHER)
@@ -3664,6 +3716,20 @@ def make_handler(
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return True
+                    if login_max_attempts > 0 and login_window_sec > 0:
+                        with login_lock:
+                            cutoff = now - login_window_sec
+                            if len(login_failures) > 4096:
+                                stale = [
+                                    ip
+                                    for ip, ts_list in login_failures.items()
+                                    if not any(t > cutoff for t in ts_list)
+                                ]
+                                for ip in stale:
+                                    login_failures.pop(ip, None)
+                            recent = [ts for ts in login_failures.get(caller_ip, ()) if ts > cutoff]
+                            recent.append(now)
+                            login_failures[caller_ip] = recent
                     self._send_html(
                         _render_login_html(target_next, "Incorrect password. Please try again."),
                         status=HTTPStatus.UNAUTHORIZED,

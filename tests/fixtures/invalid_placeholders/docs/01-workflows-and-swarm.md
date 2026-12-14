@@ -20,9 +20,9 @@ TODO: define OpenAPI 3.1, AsyncAPI 3.1, JSON Schema, and Gherkin pre-code gating
 
 ## R1-F5 and R1-F6: Swarm Execution Over Redis Streams
 
-Parallel implementation is orchestrated by `agent-swarm` using **Redis Streams** as a durable append-only event bus [11](https://redis.io/docs/latest/develop/data-types/streams/) [12](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/store.py). Each feature room maps to `swarm:stream:<room_id>` (aligned with `IC-1` task IDs such as `task_<YYYYMMDD>_<short_uuid>`), while per-agent read offsets persist in `swarm:cursor:<room_id>:<agent_id>`. Workers maintain liveness via `PRESENCE_TTL=90`s heartbeats, block in `BLOCK_CHUNK_MS=1000`ms slices, exit cleanly (`exit 0`, `10`, or `11`), and recover orphaned pending entries after crashes using Redis `XGROUP` / `XREADGROUP` / `XACK` / `XAUTOCLAIM` semantics [11](https://redis.io/docs/latest/develop/data-types/streams/) [12](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/store.py).
+Parallel implementation is orchestrated by `agent-swarm` using **Redis Streams** as a durable append-only event bus [11](https://redis.io/docs/latest/develop/data-types/streams/) [12](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/store.py). Each feature room maps to `swarm:stream:<room_id>` (aligned with `IC-1` task IDs such as `task_<YYYYMMDD>_<short_uuid>`), while per-agent read offsets persist in `swarm:cursor:<room_id>:<agent_id>`. Workers maintain liveness via `PRESENCE_TTL=90`s heartbeats, block in `BLOCK_CHUNK_MS=1000`ms slices, exit cleanly (`exit 0`, `10`, or `11`), and recover orphaned pending entries after crashes using Redis `XGROUP` / `XREADGROUP` / `XACK` / `XAUTOCLAIM` semantics [11](https://redis.io/docs/latest/develop/data-types/streams/) [12](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/store.py).
 
-Work is partitioned into **2–6 file-disjoint tracks** checked out into separate host worktrees (`.worktrees/<task_id>/<track>/`, branch `swarm/<task_id>/<track>`). A dedicated `verifier` (or `verifier-lite`) operates at a **1:2–4** verifier-to-worker ratio, emitting structured `--kind verdict` events (`PASS` or `CHANGES_NEEDED`). Wakeup chatter is controlled by restricting `--to` mentions to `<= 2` direct recipients, routing non-blocking updates via `--cc` and `--kind fyi` / `ack`, serializing worker launches with atomic `lock:spawn` and `lock:pool` Redis locks, and compacting noisy rooms (>1500 posts/24h) via `swarm room roll` [13](/Users/jeff/.gemini/config/skills/swarm/SKILL.md) [14](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py).
+Work is partitioned into **2–6 file-disjoint tracks** checked out into separate host worktrees (`.worktrees/<task_id>/<track>/`, branch `swarm/<task_id>/<track>`). A dedicated `verifier` (or `verifier-lite`) operates at a **1:2–4** verifier-to-worker ratio, emitting structured `--kind verdict` events (`PASS` or `CHANGES_NEEDED`). Wakeup chatter is controlled by restricting `--to` mentions to `<= 2` direct recipients, routing non-blocking updates via `--cc` and `--kind fyi` / `ack`, serializing worker launches with atomic `lock:spawn` and `lock:pool` Redis locks, and compacting noisy rooms (>1500 posts/24h) via `swarm room roll` [13](/Users/dev/.gemini/config/skills/swarm/SKILL.md) [14](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py).
 
 ```mermaid
 flowchart TD
@@ -51,9 +51,9 @@ gitGraph
 - [4] mirrord Overview: https://metalbear.com/mirrord/docs/overview/introduction/
 - [5] Git Worktree Manual: https://git-scm.com/docs/git-worktree
 - [11] Redis Streams Documentation: https://redis.io/docs/latest/develop/data-types/streams/
-- [12] Swarm Store Implementation: `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/store.py`
-- [13] Swarm Skill Playbook: `/Users/jeff/.gemini/config/skills/swarm/SKILL.md`
-- [14] Swarm Spawn Guard: `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py`
+- [12] Swarm Store Implementation: `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/store.py`
+- [13] Swarm Skill Playbook: `/Users/dev/.gemini/config/skills/swarm/SKILL.md`
+- [14] Swarm Spawn Guard: `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py`
 - [15] Git Rebase Manual (`--update-refs`): https://git-scm.com/docs/git-rebase
 - [16] git-spice Documentation: https://abhinav.github.io/git-spice/
 - [17] GitHub Merge Queue Documentation: https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue

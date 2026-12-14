@@ -4,7 +4,7 @@ This document specifies Requirements `R1-F9` through `R1-F12` covering reproduci
 
 ## Isolation Plane & Host Contract Overview
 
-All concurrent execution tracks share a single host-to-container isolation boundary governed by `IC-2` and `IC-3`. Host coordination processes operate cleanly on the host while each task track runs inside an ephemeral container or micro-VM mounting strictly `.worktrees/<task_id>/<track>/` at `/workspace` [2](https://docs.docker.com/engine/containers/resource_constraints/) [7](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py).
+All concurrent execution tracks share a single host-to-container isolation boundary governed by `IC-2` and `IC-3`. Host coordination processes operate cleanly on the host while each task track runs inside an ephemeral container or micro-VM mounting strictly `.worktrees/<task_id>/<track>/` at `/workspace` [2](https://docs.docker.com/engine/containers/resource_constraints/) [7](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py).
 
 ## R1-F9 and R1-F10: Devcontainer Reproducibility & Concurrent Task Sandboxing
 
@@ -51,7 +51,7 @@ stateDiagram-v2
 - [4] Sysbox Container Runtime: https://github.com/nestybox/sysbox
 - [5] Firecracker Micro-VMs: https://firecracker-microvm.github.io/
 - [6] Apple Containerization (`apple/container`): https://github.com/apple/container
-- [7] Swarm Spawn Seatbelt Check: `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py`
+- [7] Swarm Spawn Seatbelt Check: `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py`
 - [8] Pytest Documentation: https://docs.pytest.org/en/stable/
 - [9] Vitest Documentation: https://vitest.dev/
 - [10] Mutmut Mutation Testing: https://mutmut.readthedocs.io/

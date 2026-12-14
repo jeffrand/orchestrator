@@ -1,6 +1,6 @@
 # Evaluation Rubric — Dev AI System Technical Plan
 
-This rubric is the authoritative acceptance specification for evaluating the Dev AI System Technical Plan deliverable (`/Users/jeff/teamwork_projects/dev_ai_system_plan/`). It binds `ORIGINAL_REQUEST.md` Acceptance Criteria to:
+This rubric is the authoritative acceptance specification for evaluating the Dev AI System Technical Plan deliverable (`/Users/dev/teamwork_projects/dev_ai_system_plan/`). It binds `ORIGINAL_REQUEST.md` Acceptance Criteria to:
 1. Automated Tier 1–4 checks (`tests/run_e2e.sh`),
 2. M5 self-audit (`docs/rubric-self-check.md`), and
 3. M6 independent reviewer / adversarial Tier 5 verification.
@@ -135,6 +135,6 @@ An independent reviewer or M6 evaluator executes these exact steps in order:
    - Spot-check at least 12 features across R1–R4 (3 per requirement) and all 5 `IC-*` contracts by reading the cited file path and section anchor directly.
    - Verify each sampled item merits Score `2` (concrete mechanism + verified source, not vague prose).
 3. **Spot-Check External & Local Citations**:
-   - Sample cited URLs in `docs/05-research-bibliography.md` (confirm official domains `antigravity.google`, `discord.com`, `git-scm.com`, `docs.docker.com`, `playwright.dev`, `mermaid.js.org`, `containers.dev`, etc.) and verify local file citations (`/Users/jeff/.gemini/antigravity/scratch/swarm/...`, `/Users/jeff/.gemini/config/skills/...`) exist on disk.
+   - Sample cited URLs in `docs/05-research-bibliography.md` (confirm official domains `antigravity.google`, `discord.com`, `git-scm.com`, `docs.docker.com`, `playwright.dev`, `mermaid.js.org`, `containers.dev`, etc.) and verify local file citations (`/Users/dev/.gemini/antigravity/scratch/swarm/...`, `/Users/dev/.gemini/config/skills/...`) exist on disk.
 4. **Diagram Semantic Audit**:
    - Inspect extracted Mermaid blocks across `TECHNICAL_PLAN.md` and `docs/01..04` to confirm diagrams accurately reflect the prose contracts (`IC-1..IC-5`) across all 3 required execution-flow areas.

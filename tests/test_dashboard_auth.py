@@ -16,8 +16,17 @@ from orchestrator.web_dashboard import (
 )
 
 
-def _start_test_server(auth_password: str = ""):
-    handler = make_handler("redis://127.0.0.1:6379/0", auth_password=auth_password)
+def _start_test_server(
+    auth_password: str = "",
+    login_max_attempts: int = 10,
+    login_window_sec: float = 300.0,
+):
+    handler = make_handler(
+        "redis://127.0.0.1:6379/0",
+        auth_password=auth_password,
+        login_max_attempts=login_max_attempts,
+        login_window_sec=login_window_sec,
+    )
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     port = server.server_address[1]
     t = threading.Thread(target=server.serve_forever, daemon=True)
@@ -100,6 +109,63 @@ def test_external_requests_require_login_and_localhost_bypasses():
             )
             assert r_out.status_code == 303
             assert "Max-Age=0" in r_out.headers.get("set-cookie", "")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_login_rate_limiting_per_ip_and_reset_on_success():
+    server, base = _start_test_server(
+        auth_password="test-mc-password",
+        login_max_attempts=3,
+        login_window_sec=60.0,
+    )
+    try:
+        ip_a = {
+            "CF-Connecting-IP": "198.51.100.10",
+            "X-Forwarded-Proto": "https",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        ip_b = {
+            "CF-Connecting-IP": "198.51.100.20",
+            "X-Forwarded-Proto": "https",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        with httpx.Client(follow_redirects=False) as client:
+            # 3 failed attempts from IP A -> 401
+            for _ in range(3):
+                r = client.post(f"{base}/login", headers=ip_a, content=urlencode({"password": "wrong"}))
+                assert r.status_code == 401
+
+            # 4th attempt from IP A -> 429 even with the correct password
+            r_blocked = client.post(
+                f"{base}/login",
+                headers=ip_a,
+                content=urlencode({"password": "test-mc-password"}),
+            )
+            assert r_blocked.status_code == 429
+            assert int(r_blocked.headers.get("retry-after", "0")) >= 1
+            assert "Too many failed login attempts" in r_blocked.text
+
+            # IP B is unaffected: 2 failures + 1 success clears its counter
+            for _ in range(2):
+                assert (
+                    client.post(f"{base}/login", headers=ip_b, content=urlencode({"password": "wrong"})).status_code
+                    == 401
+                )
+            r_ok = client.post(
+                f"{base}/login",
+                headers=ip_b,
+                content=urlencode({"password": "test-mc-password"}),
+            )
+            assert r_ok.status_code == 303
+
+            # After successful login, IP B can fail twice again without hitting 429
+            for _ in range(2):
+                assert (
+                    client.post(f"{base}/login", headers=ip_b, content=urlencode({"password": "wrong"})).status_code
+                    == 401
+                )
     finally:
         server.shutdown()
         server.server_close()

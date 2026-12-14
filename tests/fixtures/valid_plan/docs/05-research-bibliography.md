@@ -45,13 +45,13 @@ This consolidated bibliography aggregates all authoritative external documentati
 - [R2-9] Antigravity MCP Integration: https://antigravity.google/docs/mcp/
 - [R2-10] Antigravity Hooks Reference: https://antigravity.google/docs/hooks/
 - [R2-11] Antigravity FAQ & ToS: https://antigravity.google/docs/faq/
-- [R2-12] Local Swarm Seats Documentation: `/Users/jeff/.gemini/antigravity/scratch/swarm/docs/seats.md`
-- [R2-13] Local Swarm Worker Implementation: `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py`
-- [R2-14] Local Swarm Spawn Seatbelt Check: `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py`
-- [R2-15] Local Swarm Store Implementation: `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/store.py`
-- [R2-16] Local Swarm Credential Isolation: `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py`
-- [R2-17] Local Swarm Skill Playbook: `/Users/jeff/.gemini/config/skills/swarm/SKILL.md`
-- [R2-18] Local Swarm Headroom Skill: `/Users/jeff/.gemini/config/skills/swarm-headroom/SKILL.md`
+- [R2-12] Local Swarm Seats Documentation: `/Users/dev/.gemini/antigravity/scratch/swarm/docs/seats.md`
+- [R2-13] Local Swarm Worker Implementation: `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py`
+- [R2-14] Local Swarm Spawn Seatbelt Check: `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py`
+- [R2-15] Local Swarm Store Implementation: `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/store.py`
+- [R2-16] Local Swarm Credential Isolation: `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py`
+- [R2-17] Local Swarm Skill Playbook: `/Users/dev/.gemini/config/skills/swarm/SKILL.md`
+- [R2-18] Local Swarm Headroom Skill: `/Users/dev/.gemini/config/skills/swarm-headroom/SKILL.md`
 - [R2-19] LiteLLM Routing & Fallbacks: https://docs.litellm.ai/docs/routing
 - [R2-20] Langfuse Observability: https://langfuse.com/docs
 

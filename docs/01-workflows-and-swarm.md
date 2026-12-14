@@ -619,12 +619,12 @@ Direct inspection of the local `agent-swarm 0.1.0` runtime (`store.py` `[L2]`, `
 
 #### A. Redis Key Schema (`store.py:132-204`)
 
-Defined in [store.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/store.py) (`lines 132-204`), with lock constants in [spawn.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py) (`lines 23-24, 190-200`) and cursor-commit guarantees in [worker.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py) (`lines 486-488`; built atop [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/)):
+Defined in [store.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/store.py) (`lines 132-204`), with lock constants in [spawn.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py) (`lines 23-24, 190-200`) and cursor-commit guarantees in [worker.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py) (`lines 486-488`; built atop [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/)):
 
 | Key Pattern | Redis Type | Purpose & Invariants |
 |---|---|---|
 | `swarm:stream:<room>` | Stream | Append-only room message log (`XADD *`). |
-| `swarm:cursor:<room>:<agent>` | String | Per-agent last-read stream ID; committed **only after** wake completes ([worker.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py) `lines 486-488`). |
+| `swarm:cursor:<room>:<agent>` | String | Per-agent last-read stream ID; committed **only after** wake completes ([worker.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py) `lines 486-488`). |
 | `swarm:presence:<room>:<agent>` | String (TTL) | Live heartbeat refreshed with `EX=PRESENCE_TTL` (`90s`). |
 | `swarm:member:<room>:<agent>` | Hash | Stores `role`, `track`, `harness`, `model`, `workspace`, `conversation`, `joined`, `state`, `state_at`, `doing`, `replay_floor`, `backlog_floor`, `auto_seat`, `tokens_in`, `tokens_cached`, `tokens_out`, `turns`, `cost_usd`, `verified`, `finished_id`, `failure_*`. |
 | `swarm:groups:<room>:<agent>` | Set | Broadcast group memberships (e.g., `workers`, `verifiers`). |
@@ -637,24 +637,24 @@ Defined in [store.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/st
 
 #### B. Exact Timing, Backlog & Budget Constants
 
-- **Stream Polling & Presence:** `SOCKET_TIMEOUT = 5s`, `BLOCK_CHUNK_MS = 1000ms` (`XREAD` chunk inside socket timeout), `PRESENCE_TTL = 90s` ([store.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/store.py) `lines 30-34`).
-- **Wake & Wait Caps:** `WAKE_MAX_POSTS = 100`, `WAKE_MAX_BYTES = 200 * 1024` (`204,800 B`) in [worker.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py) (`lines 65-66`); matching `WAIT_MAX_POSTS = 100`, `WAIT_MAX_BYTES = 200 * 1024` in [cli.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/cli.py) (`lines 21-22`).
-- **Spawn Locks & Rollover:** `LOCK_LIFE = 120s`, `LOCK_WAIT = 50s` ([spawn.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py) `lines 23-24`), `SPAWN_BACKLOG = 20` ([store.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/store.py) `line 42`), `BUSY_DAY_POSTS = 1500` (`line 1390`), `ROLL_UNREAD_CAP = 100` (`line 1392`).
-- **Coalescing & Context Rotation:** `coalesce_seconds = 3` ([config.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/config.py) `line 332`), `COALESCE_MAX_SECS = 10.0` ([worker.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py) `line 63`), `cold_minutes = 60`, `cold_context_tokens = 150_000`, `compact_tokens = 400_000` ([config.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/config.py) `lines 327-329`).
+- **Stream Polling & Presence:** `SOCKET_TIMEOUT = 5s`, `BLOCK_CHUNK_MS = 1000ms` (`XREAD` chunk inside socket timeout), `PRESENCE_TTL = 90s` ([store.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/store.py) `lines 30-34`).
+- **Wake & Wait Caps:** `WAKE_MAX_POSTS = 100`, `WAKE_MAX_BYTES = 200 * 1024` (`204,800 B`) in [worker.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py) (`lines 65-66`); matching `WAIT_MAX_POSTS = 100`, `WAIT_MAX_BYTES = 200 * 1024` in [cli.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/cli.py) (`lines 21-22`).
+- **Spawn Locks & Rollover:** `LOCK_LIFE = 120s`, `LOCK_WAIT = 50s` ([spawn.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py) `lines 23-24`), `SPAWN_BACKLOG = 20` ([store.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/store.py) `line 42`), `BUSY_DAY_POSTS = 1500` (`line 1390`), `ROLL_UNREAD_CAP = 100` (`line 1392`).
+- **Coalescing & Context Rotation:** `coalesce_seconds = 3` ([config.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/config.py) `line 332`), `COALESCE_MAX_SECS = 10.0` ([worker.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py) `line 63`), `cold_minutes = 60`, `cold_context_tokens = 150_000`, `compact_tokens = 400_000` ([config.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/config.py) `lines 327-329`).
 
 #### C. Exit Codes & Seatbelt / `agy` Boundaries
 
 | Exit / Constant | Value | Meaning & Architectural Rule |
 |---|---|---|
-| `RC_DELIVERED` | `0` | Matching addressed message delivered on `wait`/`poll` ([store.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/store.py) `line 50`). |
+| `RC_DELIVERED` | `0` | Matching addressed message delivered on `wait`/`poll` ([store.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/store.py) `line 50`). |
 | `RC_NONE` | `10` | Timeout reached with no matching message (`line 51`). |
 | `RC_SHUTDOWN` | `11` | `"__SHUTDOWN__"` control sentinel delivered (`line 52`). |
-| Duplicate Worker | `3` | `swarm spawn` detects an already-running live process for `--as <agent>` ([spawn.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py) `lines 226-233`). |
-| macOS Seatbelt Active | `4` | `libSystem.B.dylib:sandbox_check(os.getpid(), None, 0) != 0` ([spawn.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py) `lines 209-223`); **`IC-3` mandates running Coordinator + `swarm spawn` outside Seatbelt**. |
-| `local.EXIT_REFUSED` | `5` | Room `local` policy (`only`) rejects all candidate cloud seats ([local.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/local.py) `line 24`). |
-| `IDLE_EXIT` | `124` | Seat silent past `SWARM_SEAT_TIMEOUT=7200s` ([worker.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py) `lines 62, 795-796`). |
+| Duplicate Worker | `3` | `swarm spawn` detects an already-running live process for `--as <agent>` ([spawn.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py) `lines 226-233`). |
+| macOS Seatbelt Active | `4` | `libSystem.B.dylib:sandbox_check(os.getpid(), None, 0) != 0` ([spawn.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py) `lines 209-223`); **`IC-3` mandates running Coordinator + `swarm spawn` outside Seatbelt**. |
+| `local.EXIT_REFUSED` | `5` | Room `local` policy (`only`) rejects all candidate cloud seats ([local.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/local.py) `line 24`). |
+| `IDLE_EXIT` | `124` | Seat silent past `SWARM_SEAT_TIMEOUT=7200s` ([worker.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py) `lines 62, 795-796`). |
 
-**Antigravity `agy` Seat Boundary ([worker.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py) `lines 42-50, 1904-2007`, [config.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/config.py) `lines 392-393`):** In `agent-swarm 0.1.0`, `writes(seat_cfg)` defaults to `False` when `kind == "agy"`. A read-only `agy_seat` passes `AGY_NOTE` (*"You cannot run tools or read files in this seat: do not call any tool..."*) plus a `workspace_snapshot()` capped at `SNAPSHOT_LIMIT = 60_000` bytes inside an argv payload capped at `AGY_ARGV_LIMIT = 120_000` bytes (staying safely below Linux `MAX_ARG_STRLEN` 128 KiB and macOS `ARG_MAX`) via `agy --sandbox --mode plan --disable-slash-commands --output-format json --print=<text>`. Writable `agy` seats (`writes: true`) pass `--dangerously-skip-permissions` while still respecting `AGY_ARGV_LIMIT = 120_000`. Consequently, M1 restricts default `agy` seats in `swarm` to read-only review/planning, routing code-editing worktrees to writable `claude`/`codex`/`omp` seats or native Antigravity `agy -p`/`agy acp` (per `IC-3` and M3).
+**Antigravity `agy` Seat Boundary ([worker.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py) `lines 42-50, 1904-2007`, [config.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/config.py) `lines 392-393`):** In `agent-swarm 0.1.0`, `writes(seat_cfg)` defaults to `False` when `kind == "agy"`. A read-only `agy_seat` passes `AGY_NOTE` (*"You cannot run tools or read files in this seat: do not call any tool..."*) plus a `workspace_snapshot()` capped at `SNAPSHOT_LIMIT = 60_000` bytes inside an argv payload capped at `AGY_ARGV_LIMIT = 120_000` bytes (staying safely below Linux `MAX_ARG_STRLEN` 128 KiB and macOS `ARG_MAX`) via `agy --sandbox --mode plan --disable-slash-commands --output-format json --print=<text>`. Writable `agy` seats (`writes: true`) pass `--dangerously-skip-permissions` while still respecting `AGY_ARGV_LIMIT = 120_000`. Consequently, M1 restricts default `agy` seats in `swarm` to read-only review/planning, routing code-editing worktrees to writable `claude`/`codex`/`omp` seats or native Antigravity `agy -p`/`agy acp` (per `IC-3` and M3).
 
 ### 6.2 `agent-swarm` Room Bus vs. Standard Redis Streams Consumer Groups (`IC-1` Bridge)
 
@@ -717,7 +717,7 @@ flowchart LR
 
 ### 6.4 Verified `swarm 0.1.0` Operational Runbook
 
-Direct inspection of [cli.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/cli.py) (`[L7]`) and [swarm/SKILL.md](/Users/jeff/.gemini/config/skills/swarm/SKILL.md) (`[L8]`) confirms two critical CLI realities: **(1)** there is **no** `swarm room create` command (rooms initialize implicitly on the first `title` or `join` write, while `swarm room roll OLD NEW` rotates busy rooms), and **(2)** the posting subcommand is `swarm send` (there is **no** `swarm post` subcommand). Note also `verifier_vendor_penalty = 40` in [config.py](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/config.py) (`[L5]`) encourages cross-vendor verifier assignment (e.g., `codex` or `agy` verifying `claude` tracks).
+Direct inspection of [cli.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/cli.py) (`[L7]`) and [swarm/SKILL.md](/Users/dev/.gemini/config/skills/swarm/SKILL.md) (`[L8]`) confirms two critical CLI realities: **(1)** there is **no** `swarm room create` command (rooms initialize implicitly on the first `title` or `join` write, while `swarm room roll OLD NEW` rotates busy rooms), and **(2)** the posting subcommand is `swarm send` (there is **no** `swarm post` subcommand). Note also `verifier_vendor_penalty = 40` in [config.py](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/config.py) (`[L5]`) encourages cross-vendor verifier assignment (e.g., `codex` or `agy` verifying `claude` tracks).
 
 ```bash
 # 1. Initialize room outside macOS Seatbelt (prevents spawn exit 4)
@@ -850,14 +850,14 @@ gitGraph
 ## Cited Sources
 
 ### Local Inspected Source Files, Specs & Manpages
-- **`[L1]`** `/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md` (Cross-plane interface contracts `IC-1`..`IC-5` and feature inventory)
-- **`[L2]`** `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/store.py` (`agent-swarm 0.1.0` Redis keys, `PRESENCE_TTL=90s`, `BLOCK_CHUNK_MS=1000ms`, `SOCKET_TIMEOUT=5s`, `RC_*`, `BUSY_DAY_POSTS=1500`, `roll_room`)
-- **`[L3]`** `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py` (`LOCK_LIFE=120s`, `LOCK_WAIT=50s`, `spawn_locks`, macOS `sandbox_check` exit `4`, duplicate worker exit `3`)
-- **`[L4]`** `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py` (`WAKE_MAX_POSTS=100`, `WAKE_MAX_BYTES=200 KiB`, `COALESCE_MAX_SECS=10.0`, `IDLE_EXIT=124`, `AGY_NOTE`, `SNAPSHOT_LIMIT=60_000`, `AGY_ARGV_LIMIT=120_000`, `agy_seat`)
-- **`[L5]`** `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/config.py` (`writes()`, `coalesce_seconds=3`, `cold_minutes=60`, `cold_context_tokens=150_000`, `compact_tokens=400_000`, `verifier_vendor_penalty=40`)
-- **`[L6]`** `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/local.py` (`EXIT_REFUSED=5`)
-- **`[L7]`** `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/cli.py` (`swarm send`, `swarm spawn`, `swarm wait`, `swarm room roll`, `swarm board`, `swarm view`, `--to` recipient cap warning)
-- **`[L8]`** `/Users/jeff/.gemini/config/skills/swarm/SKILL.md` (2–6 disjoint tracks, 1:2–4 verifier ratio, `verifier-lite` vs `verifier`, low-wakeup conventions)
+- **`[L1]`** `/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md` (Cross-plane interface contracts `IC-1`..`IC-5` and feature inventory)
+- **`[L2]`** `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/store.py` (`agent-swarm 0.1.0` Redis keys, `PRESENCE_TTL=90s`, `BLOCK_CHUNK_MS=1000ms`, `SOCKET_TIMEOUT=5s`, `RC_*`, `BUSY_DAY_POSTS=1500`, `roll_room`)
+- **`[L3]`** `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py` (`LOCK_LIFE=120s`, `LOCK_WAIT=50s`, `spawn_locks`, macOS `sandbox_check` exit `4`, duplicate worker exit `3`)
+- **`[L4]`** `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py` (`WAKE_MAX_POSTS=100`, `WAKE_MAX_BYTES=200 KiB`, `COALESCE_MAX_SECS=10.0`, `IDLE_EXIT=124`, `AGY_NOTE`, `SNAPSHOT_LIMIT=60_000`, `AGY_ARGV_LIMIT=120_000`, `agy_seat`)
+- **`[L5]`** `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/config.py` (`writes()`, `coalesce_seconds=3`, `cold_minutes=60`, `cold_context_tokens=150_000`, `compact_tokens=400_000`, `verifier_vendor_penalty=40`)
+- **`[L6]`** `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/local.py` (`EXIT_REFUSED=5`)
+- **`[L7]`** `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/cli.py` (`swarm send`, `swarm spawn`, `swarm wait`, `swarm room roll`, `swarm board`, `swarm view`, `--to` recipient cap warning)
+- **`[L8]`** `/Users/dev/.gemini/config/skills/swarm/SKILL.md` (2–6 disjoint tracks, 1:2–4 verifier ratio, `verifier-lite` vs `verifier`, low-wakeup conventions)
 - **`[L9]`** Local `uv 0.11.13` CLI help (`uv help venv`, `uv sync --help` — `--link-mode clone|hardlink|copy|symlink`, `--locked`/`--frozen`) and local `git 2.39.2 (Apple Git-143)` manpages (`git-worktree(1)`, `git-stash(1)`, `git-rebase(1)`)
 
 ### External Official Documentation

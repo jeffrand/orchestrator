@@ -184,7 +184,7 @@ All four planes bind strictly to these five contracts defined in `PROJECT.md` an
 
 - **Canonical Task ID**: `task_<YYYYMMDD>_<short_uuid>` (e.g., `task_20261205_a1b2c3`), propagated unchanged from Discord thread creation through Redis Streams, Git worktree paths, container labels, and OTel/Langfuse trace metadata.
 - **Redis Stream Key Naming** ([Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/)):
-  - Swarm room stream: `swarm:stream:<room_id>` (plus `swarm:cursor:<room>:<agent>` and `swarm:lock:spawn:<room>` in [`store.py`](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/store.py)).
+  - Swarm room stream: `swarm:stream:<room_id>` (plus `swarm:cursor:<room>:<agent>` and `swarm:lock:spawn:<room>` in [`store.py`](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/store.py)).
   - Discord outbound queue: `discord:outbound:<task_id>` (consumed via `XREADGROUP` + `XAUTOCLAIM` + `XACK` by the Discord rate-limit coalescer).
   - Discord inbound queue: `discord:inbound:<task_id>` (populated from validated `/task`, `/steer`, `/approve`, `/abort`, `/status` commands, `Type 9` modals, thread replies, and reaction shortcuts).
 - **Normalized JSON Envelope** (validated against Draft 2020-12 [JSON Schema](https://json-schema.org/specification) and [AsyncAPI 3.1.0](https://www.asyncapi.com/docs/reference/specification/v3.1.0)):
@@ -222,7 +222,7 @@ All four planes bind strictly to these five contracts defined in `PROJECT.md` an
 
 ### 3.3 `IC-3`: Antigravity Harness ↔ Multi-Provider Seat Contract
 
-- **Host Seatbelt Separation**: On macOS, the Coordinator and `swarm spawn` MUST execute outside macOS `Seatbelt` so `sandbox_check()` passes without hitting exit code `4` (verified in [`spawn.py`](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py) and [`docs/03` §1.4](docs/03-antigravity-multimodel.md#14-ic-3-conformance-macos-seatbelt-separation--tos-boundary)).
+- **Host Seatbelt Separation**: On macOS, the Coordinator and `swarm spawn` MUST execute outside macOS `Seatbelt` so `sandbox_check()` passes without hitting exit code `4` (verified in [`spawn.py`](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py) and [`docs/03` §1.4](docs/03-antigravity-multimodel.md#14-ic-3-conformance-macos-seatbelt-separation--tos-boundary)).
 - **Unmodified Antigravity Dispatch & ToS Section 6 Compliance**: Native Gemini 4 (`neon`, `carbon`, `hydrogen`, `argon`) and Claude 5.5 (`sonnet-5-5`, `opus-5-5`) tasks invoke unmodified `agy -p --output-format stream-json`, `agy acp`, `/run-workflow`, or the Python SDK (`LiteRTAgentConfig`, `LocalOpenAIAgentConfig`). Per [Antigravity FAQ / Terms of Service](https://antigravity.google/docs/faq/), the system performs zero OAuth token extraction and never wraps `agy` as a raw HTTP LLM proxy.
 - **Multi-Vendor `swarm` Seats & Routing**: Non-Antigravity providers (`claude`, `codex`, `omp` via LiteLLM/Bifrost/OpenRouter, `cmd`, and `local: true` GPU servers) join `swarm:stream:<room_id>` as sibling seats governed by role intelligence bands (`24-40` simple, `41-55` worker, `56-62` deep/verifier), `pareto_weight: 30`, `verifier_vendor_penalty: 40` (enforcing cross-vendor verification), `failover: true`, and `isolate.py` credential scrubbing.
 
@@ -261,7 +261,7 @@ Quality gating enforces programmatic Red-phase proof (`pytest` exit `1` + JUnit 
 Plane 3 operates across three layered tiers ([`docs/03` §1](docs/03-antigravity-multimodel.md#1-cross-plane-architecture--interface-contracts-ic-1-ic-2-ic-3)):
 
 1. **Layer 1 (Google Antigravity Harness)**: Native [Antigravity Models](https://antigravity.google/docs/models/) (`gemini-4-neon/carbon/hydrogen/argon`, `claude-sonnet-5-5`, `claude-opus-5-5`) with `Orchestrator` dual-model planning/execution (locked to Carbon High + Hydrogen High under Enterprise ADC), headless [`agy -p`](https://antigravity.google/docs/cli/headless/) (`stream-json`, exit codes `0/1/2`), [`agy acp`](https://antigravity.google/docs/cli/acp/) IDE integration, Python SDK ([`LiteRTAgentConfig` / `LocalOpenAIAgentConfig`](https://antigravity.google/docs/sdk/local-models/) with loopback auth bridge mitigating Issue `#127`), lazy-cached [MCP](https://antigravity.google/docs/mcp/) (`stdio` + Streamable HTTP), and [`hooks.json`](https://antigravity.google/docs/hooks/) policy enforcement using active canonical tool matchers (`read_file`, `run_command`, `call_mcp_tool`).
-2. **Layer 2 (`swarm` + `swarm-headroom`)**: Orchestrates all 5 unmodified seat adapters (`claude`, `codex`, `omp`, `agy`, `cmd`), respecting `agy`'s `SNAPSHOT_LIMIT=60_000` / `AGY_ARGV_LIMIT=120_000` boundary ([`worker.py`](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py)), deterministic 9-step selection with `pareto_weight: 30` and `verifier_vendor_penalty: 40`, zero-token quota meters (`claude -p /usage`, `codex app-server`, `agy -p /quota`), `local: true` GPU spillover with [`isolate.py`](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py) key scrubbing, `failover: true` (`3600s` cooldown), and cold-cache rotation (`cold_minutes: 60`, skipped for `codex`/`agy`) ([`docs/03` §3](docs/03-antigravity-multimodel.md#3-layer-2-swarm--swarm-headroom-multi-vendor-control-plane-r2-f10r2-f13)).
+2. **Layer 2 (`swarm` + `swarm-headroom`)**: Orchestrates all 5 unmodified seat adapters (`claude`, `codex`, `omp`, `agy`, `cmd`), respecting `agy`'s `SNAPSHOT_LIMIT=60_000` / `AGY_ARGV_LIMIT=120_000` boundary ([`worker.py`](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py)), deterministic 9-step selection with `pareto_weight: 30` and `verifier_vendor_penalty: 40`, zero-token quota meters (`claude -p /usage`, `codex app-server`, `agy -p /quota`), `local: true` GPU spillover with [`isolate.py`](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py) key scrubbing, `failover: true` (`3600s` cooldown), and cold-cache rotation (`cold_minutes: 60`, skipped for `codex`/`agy`) ([`docs/03` §3](docs/03-antigravity-multimodel.md#3-layer-2-swarm--swarm-headroom-multi-vendor-control-plane-r2-f10r2-f13)).
 3. **Layer 3 (Sidecar Gateway & Observability)**: Routes OpenAI-compatible workloads (`omp`, `cmd`, SDK) via [LiteLLM](https://docs.litellm.ai/docs/router/api_reference/configuration) (`allowed_fails: 3`, `cooldown_time: 30`, `fallbacks`) or [Bifrost](https://github.com/maximhq/bifrost) + [OpenRouter](https://openrouter.ai/docs/guides/routing/model-fallbacks) (`402`/`403`/`429` provider selection), exporting unified [OpenTelemetry GenAI](https://opentelemetry.io/docs/specs/semconv/registry/attributes/gen-ai/) spans (`task.execute`, `agy.session`, `swarm.seat.turn`, `chat <model>`) to [Langfuse](https://langfuse.com/integrations/native/opentelemetry) ([`docs/03` §4](docs/03-antigravity-multimodel.md#4-layer-3-sidecar-llm-gateway--unified-observability-r2-f14)).
 
 ### 4.4 Plane 4 Synthesis: Discord Gateway v10, Forum Threads & Visual Delivery (`R3-F1`–`R3-F14`)
@@ -278,7 +278,7 @@ The bootstrap sequence brings up all four planes on a Seatbelt-free macOS develo
 
 ### 5.1 Step 1 — Host Control Plane Prerequisites (macOS Dev & Linux CI)
 
-Verify host runtimes outside macOS `Seatbelt` (`sandbox_check()` must allow spawning child processes without exit `4`), start Redis 7.2+ with AOF persistence, and verify `agy` and `swarm` authentication ([Antigravity CLI Reference](https://antigravity.google/docs/cli/reference/), [`spawn.py`](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py)):
+Verify host runtimes outside macOS `Seatbelt` (`sandbox_check()` must allow spawning child processes without exit `4`), start Redis 7.2+ with AOF persistence, and verify `agy` and `swarm` authentication ([Antigravity CLI Reference](https://antigravity.google/docs/cli/reference/), [`spawn.py`](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py)):
 
 ```bash
 # 1. Confirm Seatbelt-free shell & required CLIs
@@ -298,7 +298,7 @@ redis-cli XGROUP CREATE discord:outbound:task_20261205_a1b2c3 discord-bridge $ M
 
 ### 5.2 Step 2 — Sidecar LLM Gateway, Observability & Container Runtime
 
-Launch the LiteLLM sidecar (`127.0.0.1:4000` with `litellm_config.yaml`; or Bifrost on `127.0.0.1:8080` with `config.json`) plus `LoopbackAuthBridge` (`127.0.0.1:4001 -> 4000`, host-only per [`docs/03` §4.2](docs/03-antigravity-multimodel.md#42-sidecar-gateway-litellm-proxy--openrouter-fallback-r2-f14)) with [OpenTelemetry](https://docs.litellm.ai/docs/observability/opentelemetry_v2) + [Langfuse](https://langfuse.com/integrations/native/opentelemetry) OTLP/HTTP exports ([`docs/03` §4.4](docs/03-antigravity-multimodel.md#44-unified-opentelemetry-genai--langfuse-otlphttp-schema)), build the hardened [Dev Container](https://containers.dev/implementors/spec/) toolchain image with [Docker BuildKit Secrets](https://docs.docker.com/build/building/secrets/), and bring up the isolated per-track runtime for either **macOS host** ([`apple/container`](https://github.com/apple/container) / Docker Desktop / OrbStack + Seatbelt `sandbox_check` guard in [`spawn.py`](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py)) or **Linux CI** ([`Sysbox`](https://github.com/nestybox/sysbox) / [`Kata Containers`](https://katacontainers.io/) `virtio-fs` + [Docker Compose](https://docs.docker.com/reference/compose-file/networks/) Phase A/B per [`docs/02` §3.1–3.4](docs/02-containers-and-tdd.md#31-single-worktree-bind-mount--git-pointer-protection)):
+Launch the LiteLLM sidecar (`127.0.0.1:4000` with `litellm_config.yaml`; or Bifrost on `127.0.0.1:8080` with `config.json`) plus `LoopbackAuthBridge` (`127.0.0.1:4001 -> 4000`, host-only per [`docs/03` §4.2](docs/03-antigravity-multimodel.md#42-sidecar-gateway-litellm-proxy--openrouter-fallback-r2-f14)) with [OpenTelemetry](https://docs.litellm.ai/docs/observability/opentelemetry_v2) + [Langfuse](https://langfuse.com/integrations/native/opentelemetry) OTLP/HTTP exports ([`docs/03` §4.4](docs/03-antigravity-multimodel.md#44-unified-opentelemetry-genai--langfuse-otlphttp-schema)), build the hardened [Dev Container](https://containers.dev/implementors/spec/) toolchain image with [Docker BuildKit Secrets](https://docs.docker.com/build/building/secrets/), and bring up the isolated per-track runtime for either **macOS host** ([`apple/container`](https://github.com/apple/container) / Docker Desktop / OrbStack + Seatbelt `sandbox_check` guard in [`spawn.py`](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py)) or **Linux CI** ([`Sysbox`](https://github.com/nestybox/sysbox) / [`Kata Containers`](https://katacontainers.io/) `virtio-fs` + [Docker Compose](https://docs.docker.com/reference/compose-file/networks/) Phase A/B per [`docs/02` §3.1–3.4](docs/02-containers-and-tdd.md#31-single-worktree-bind-mount--git-pointer-protection)):
 
 ```bash
 # 1. Start Sidecar Gateway (:4000) + LoopbackAuthBridge (127.0.0.1:4001 -> 4000) + OTel -> Langfuse
@@ -380,7 +380,7 @@ bash tests/run_e2e.sh
 
 ## 6. Cross-Plane Failure Modes & Security Matrix
 
-The table below consolidates critical failure modes, security boundaries, and deterministic mitigations across all four planes ([Antigravity ToS](https://antigravity.google/docs/faq/), [Discord Rate Limits](https://discord.com/developers/docs/topics/rate-limits), [Docker Engine Security](https://docs.docker.com/engine/security/), [`git-rebase(1)`](https://git-scm.com/docs/git-rebase), [`swarm` `isolate.py`](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py)):
+The table below consolidates critical failure modes, security boundaries, and deterministic mitigations across all four planes ([Antigravity ToS](https://antigravity.google/docs/faq/), [Discord Rate Limits](https://discord.com/developers/docs/topics/rate-limits), [Docker Engine Security](https://docs.docker.com/engine/security/), [`git-rebase(1)`](https://git-scm.com/docs/git-rebase), [`swarm` `isolate.py`](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py)):
 
 | Plane / Domain | Failure Mode or Threat Vector | Trigger / Boundary | Deterministic Mitigation & Recovery |
 |---|---|---|---|
@@ -408,22 +408,22 @@ The core 4-plane system already provides terminal visualization (`swarm board`),
 - **Agent-to-Orchestrator MCP & Experiment Engine (`agent_mcp.py`, `experiment.py`)**: Workers run either `agy` or **Claude Code** (`claude -p --output-format stream-json --mcp-config ...`) with stdio MCP tools (`declare_hypothesis`, `ask_human`, `publish_proof`, `propose_verdict`, `orchestrator://learnings`). In `experiment` mode, `plan_task_tracks()` spawns competing tracks (`track-a` vs. `track-b`), `run_container_verification()` verifies tests in `--network=none` containers (or secret-scrubbed host fallback), and `judge_competing_tracks()` executes a Blind Verifier to ship the winner, tear down the loser, and append lessons to `.orchestrator/learnings.md`.
 
 ### 7.2 Antigravity Sidecar Widget (MCP App)
-- **Architecture**: Packaged as an **Antigravity MCP App** (`src/orchestrator/mcp_app.py`, [Antigravity MCP](https://antigravity.google/docs/mcp/), [`mcp-app-development`](/Users/jeff/.gemini/antigravity/builtin/skills/mcp-app-development/SKILL.md)) serving a dedicated 360px single-column card layout (`MCP_SIDECAR_HTML`) from `ui://swarm-monitor/app.html` (`text/html;profile=mcp-app`) wired to `app_get_swarm_state` and `window.parent.postMessage`.
+- **Architecture**: Packaged as an **Antigravity MCP App** (`src/orchestrator/mcp_app.py`, [Antigravity MCP](https://antigravity.google/docs/mcp/), [`mcp-app-development`](/Users/dev/.gemini/antigravity/builtin/skills/mcp-app-development/SKILL.md)) serving a dedicated 360px single-column card layout (`MCP_SIDECAR_HTML`) from `ui://swarm-monitor/app.html` (`text/html;profile=mcp-app`) wired to `app_get_swarm_state` and `window.parent.postMessage`.
 
 ---
 
 ## Cited Sources
 
 ### Verified Local Code & Specification Paths
-- `/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md`
-- `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/store.py`
-- `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py`
-- `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py`
-- `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/config.py`
-- `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py`
-- `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/headroom.py`
-- `/Users/jeff/.gemini/config/skills/swarm/SKILL.md`
-- `/Users/jeff/.gemini/config/skills/swarm-headroom/SKILL.md`
+- `/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md`
+- `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/store.py`
+- `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py`
+- `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py`
+- `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/config.py`
+- `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py`
+- `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/headroom.py`
+- `/Users/dev/.gemini/config/skills/swarm/SKILL.md`
+- `/Users/dev/.gemini/config/skills/swarm-headroom/SKILL.md`
 
 ### Verified External Documentation (HTTP 200)
 - [https://vite.dev/config/server-options](https://vite.dev/config/server-options)

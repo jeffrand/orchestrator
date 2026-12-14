@@ -40,7 +40,7 @@ def _make_bridge() -> tuple[DiscordGatewayClient, FakeRedis, MagicMock]:
         discord_guild_id="999",
         discord_channel_id="1000",
         allowed_user_ids=("admin-1",),
-        github_org="randshift-labs",
+        github_org="example-labs",
     )
     fake_redis = FakeRedis()
     bus = SimpleNamespace(client=fake_redis)
@@ -118,5 +118,5 @@ async def test_join_and_approve_invites_to_org_and_allowlists_user(monkeypatch):
     )
     assert bridge._is_authorized_user("user-2")
     assert "user-2" in fake_redis.sets.get("discord:allowed_users", set())
-    assert invited == [("randshift-labs", 555123)]
+    assert invited == [("example-labs", 555123)]
     assert req_id not in fake_redis.hashes.get("discord:join_requests", {})

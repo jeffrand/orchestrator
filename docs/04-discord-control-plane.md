@@ -1,6 +1,6 @@
 # Discord Control & Communication Plane (`M4`)
 
-**Bottom line:** Remote human control runs over an outbound **Discord Gateway v10** WebSocket bridge (`R3-F1`–`R3-F14`, `R4-F16`, `R4-F17`), connecting per-project `GUILD_FORUM` / text channels to Redis Streams (`discord:inbound:<task_id>`, `discord:outbound:<task_id>`), Antigravity `--resume` Q&A, and `/workspace/.artifacts/screenshots/` (`<= 20 MiB`) ([`PROJECT.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md), [`SCOPE.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/sub_orch_m4/SCOPE.md)).
+**Bottom line:** Remote human control runs over an outbound **Discord Gateway v10** WebSocket bridge (`R3-F1`–`R3-F14`, `R4-F16`, `R4-F17`), connecting per-project `GUILD_FORUM` / text channels to Redis Streams (`discord:inbound:<task_id>`, `discord:outbound:<task_id>`), Antigravity `--resume` Q&A, and `/workspace/.artifacts/screenshots/` (`<= 20 MiB`) ([`PROJECT.md`](/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md), [`SCOPE.md`](/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/sub_orch_m4/SCOPE.md)).
 
 **Key tradeoffs & invariants:**
 - **Outbound WSS Gateway v10 over HTTP webhooks:** Receives thread replies (`MESSAGE_CREATE`) and reactions (`MESSAGE_REACTION_ADD`) behind NAT without public ingress.
@@ -213,7 +213,7 @@ stateDiagram-v2
 
 ### 2.1 Channel & Thread Mapping (`IC-4`)
 
-Rather than interleaving concurrent container tasks inside a flat text channel, the control plane dedicates a **`GUILD_FORUM` (`type: 15`)** channel (e.g., `#proj-<name>`) per project—with `#general` / `#ops` reserved for global cross-project status—where **each canonical task (`task_<YYYYMMDD>_<short_uuid>`) owns one isolated `PUBLIC_THREAD` (`type: 11`)** ([Channels Resource](https://discord.com/developers/docs/resources/channel), [`PROJECT.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)).
+Rather than interleaving concurrent container tasks inside a flat text channel, the control plane dedicates a **`GUILD_FORUM` (`type: 15`)** channel (e.g., `#proj-<name>`) per project—with `#general` / `#ops` reserved for global cross-project status—where **each canonical task (`task_<YYYYMMDD>_<short_uuid>`) owns one isolated `PUBLIC_THREAD` (`type: 11`)** ([Channels Resource](https://discord.com/developers/docs/resources/channel), [`PROJECT.md`](/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)).
 
 - **Per-Project Channel Registry (`~/.config/orchestrator/projects.json`)**: Maps each `channel_id` 1:1 to `{ name, repo_root, channel_type, default_branch, container_image, feedback_mode }` so `/task` (with optional `runner: auto|claude|agy` and `mode: auto|single|experiment`), `/steer`, `/approve`, and `/kill` resolve the repository and `.worktrees/<task_id>/` automatically even inside sub-threads (`/project-add` creates `#proj-<name>`, writes `.gitignore`, and connects an existing repo or creates a private GitHub repo via `gh`).
 - **Interactive Status Cards, Buttons & Modals**: Outbound `status` events edit a single Status Embed in place (`pending` → `in_progress` → `in_testing` → `re_integrating` → `in_review` / `waiting_for_input` → `done` / `killed` / `blocked`), attaching **`Approve & Merge`**, **`Steer / Revise`**, and **`Kill Hypothesis`** buttons (with Discord Type `9` Modals) when human judgment is needed. When `kind` is `question`, `verdict`, or `blocked`, the bot `@mentions` only the task owner (`allowed_mentions: {"parse": [], "users": [owner_id]}`), posts clarifying questions inline so plain thread replies resume via `--resume <session_id>`, and trips a 5-strike `403`/`404` dead-thread circuit breaker posting alerts to `#errors`.
@@ -292,7 +292,7 @@ As the task transitions across `IC-1` states (`spec` -> `running` -> `verifying`
 - **Startup Rehydration Sequence (`GUILD_CREATE`, `THREAD_LIST_SYNC`, `GET /guilds/{guild.id}/threads/active`)**:
   1. Load `HGETALL discord:threads` and active `discord:task:*` hashes from Redis before processing Gateway dispatches.
   2. On `GUILD_CREATE` (`d.threads[]`) and `THREAD_LIST_SYNC` (`d.threads[]`, emitted when channel visibility syncs) ([Gateway Events](https://discord.com/developers/docs/events/gateway-events)), filter threads where `parent_id == FORUM_CHANNEL_ID`.
-  3. On cold-start or post-reconnect verification, reconcile via `GET /guilds/{guild.id}/threads/active` ([Guild Resource](https://discord.com/developers/docs/resources/guild), [Threads Topic](https://discord.com/developers/docs/topics/threads)). For any active forum thread absent from `discord:threads`, parse the canonical `IC-4` title prefix `^\[(task_\d{8}_[a-z0-9]+)\]` ([`PROJECT.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)) to backfill `HSET discord:threads <thread_id> <task_id>` and `HSET discord:task:<task_id> thread_id <thread_id>` (querying `GET /channels/{thread.id}/messages?limit=10` if `status_msg_id` is missing).
+  3. On cold-start or post-reconnect verification, reconcile via `GET /guilds/{guild.id}/threads/active` ([Guild Resource](https://discord.com/developers/docs/resources/guild), [Threads Topic](https://discord.com/developers/docs/topics/threads)). For any active forum thread absent from `discord:threads`, parse the canonical `IC-4` title prefix `^\[(task_\d{8}_[a-z0-9]+)\]` ([`PROJECT.md`](/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)) to backfill `HSET discord:threads <thread_id> <task_id>` and `HSET discord:task:<task_id> thread_id <thread_id>` (querying `GET /channels/{thread.id}/messages?limit=10` if `status_msg_id` is missing).
 - **Dynamic Forum `available_tags` Resolution**:
   - Never hardcode tag snowflakes in runtime configuration (the `131000000000000001`..`05` values in Section 2.2 are illustrative). At startup (`GUILD_CREATE` `d.channels[]` or `GET /channels/{forum_id}`) and on `CHANNEL_UPDATE` ([Gateway Events](https://discord.com/developers/docs/events/gateway-events), [Channels Resource](https://discord.com/developers/docs/resources/channel)), read `available_tags` (`<= 20`) and persist `HSET discord:forum_tags:<forum_id> <tag_name_lower> <tag_snowflake>` for the canonical `IC-4` tags (`queued`, `spec`, `running`, `verifying`, `pr-open`, `blocked`, `done`). If `REQUIRE_TAG` (`1 << 4`) is set and a canonical tag is absent, create missing tags via `PATCH /channels/{forum_id}` (within the `20`-tag ceiling) or fall back to `available_tags[0].id` before `POST /channels/{forum_id}/threads`.
 
@@ -308,7 +308,7 @@ HSET discord:forum_tags:130000000000000010 queued 131000000000000001 spec 131000
 
 ### 3.1 Slash Commands for LLM Direction (`R3-F6`)
 
-Five guild-scoped `CHAT_INPUT` (`type: 1`) commands expose task lifecycle controls over `discord:inbound:<task_id>` ([Application Commands](https://discord.com/developers/docs/interactions/application-commands), [`PROJECT.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)):
+Five guild-scoped `CHAT_INPUT` (`type: 1`) commands expose task lifecycle controls over `discord:inbound:<task_id>` ([Application Commands](https://discord.com/developers/docs/interactions/application-commands), [`PROJECT.md`](/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)):
 
 | Command | Options & Autocomplete | Purpose & `IC-1` Routing |
 |---|---|---|
@@ -633,7 +633,7 @@ Clicking *"Steer (Modal)"* (`custom_id: "steer_modal:task_20261205_a1b2c3"`) tri
    - `🔄`: Emits a `rerun_verification` directive (re-triggers TDD + Playwright visual verification in the container).
 
 3. **Normalized `IC-1` Inbound Envelope (`XADD discord:inbound:<task_id>`)**:
-   All validated inputs (slash commands, buttons/selects, `MODAL_SUBMIT`, `MESSAGE_CREATE`, `MESSAGE_REACTION_ADD`) are normalized to the exact `IC-1` JSON schema ([`PROJECT.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)):
+   All validated inputs (slash commands, buttons/selects, `MODAL_SUBMIT`, `MESSAGE_CREATE`, `MESSAGE_REACTION_ADD`) are normalized to the exact `IC-1` JSON schema ([`PROJECT.md`](/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)):
 
 ```json
 {
@@ -750,7 +750,7 @@ sequenceDiagram
 
 ### 4.1 Reliable `discord:outbound:<task_id>` Consumer (`XREADGROUP` / `XACK` / `XAUTOCLAIM`)
 
-The host Coordinator, `swarm`, and Antigravity hooks publish all outbound updates as `IC-1` envelopes to `discord:outbound:<task_id>` ([`PROJECT.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)). The Discord bridge runs a persistent Redis consumer group (`group: "discord-bridge"`):
+The host Coordinator, `swarm`, and Antigravity hooks publish all outbound updates as `IC-1` envelopes to `discord:outbound:<task_id>` ([`PROJECT.md`](/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)). The Discord bridge runs a persistent Redis consumer group (`group: "discord-bridge"`):
 1. **Ordered Consumption**: `XREADGROUP GROUP discord-bridge bridge-1 COUNT 32 BLOCK 500 STREAMS discord:outbound:<task_id> >`.
 2. **Crash Recovery**: Every 15 seconds, run `XAUTOCLAIM discord:outbound:<task_id> discord-bridge bridge-1 30000 0-0 COUNT 16` to reclaim unacknowledged messages left pending after a bridge restart.
 3. **Commit After Delivery**: `XACK` is issued **only after** the Discord REST `POST`/`PATCH` returns `2xx` (or the message is cleanly folded into a coalesced batch that returned `2xx`, respecting [Rate Limits](https://discord.com/developers/docs/topics/rate-limits)).
@@ -780,7 +780,7 @@ The outbound REST client implements a strict header-driven scheduler:
 ### 4.3 `>= 1500ms` Edit Coalescer & Exact Payload Budgeting (`R3-F10`, `R3-F11`)
 
 #### Coalescer Algorithm (`>= 1500ms` Debounce)
-Streaming LLM token updates or rapid pytest test ticks can emit dozens of `status` events per second. Sending each as an immediate `PATCH /channels/{thread.id}/messages/{msg.id}` exhausts Discord's per-channel message-edit bucket (~5 edits / 5s) ([Rate Limits](https://discord.com/developers/docs/topics/rate-limits)). The coalescer enforces ([`PROJECT.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)):
+Streaming LLM token updates or rapid pytest test ticks can emit dozens of `status` events per second. Sending each as an immediate `PATCH /channels/{thread.id}/messages/{msg.id}` exhausts Discord's per-channel message-edit bucket (~5 edits / 5s) ([Rate Limits](https://discord.com/developers/docs/topics/rate-limits)). The coalescer enforces ([`PROJECT.md`](/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)):
 1. Buffer incoming `kind: "status"` events per `(task_id, target_message_id)` inside a **`1500ms` minimum debounce window** (extending adaptively if `X-RateLimit-Reset-After > 1.5s`).
 2. Fold consecutive `status` summaries into the latest state snapshot (preserving any `verdict`, `blocked`, or `artifact` triggers as immediate flush markers, still respecting bucket reset timers).
 3. Flush at most one `PATCH` per window, keeping edits smooth and well under per-channel limits.
@@ -846,7 +846,7 @@ Isolated task containers (`IC-2`) generate visual proof directly inside `/worksp
 
 ### 5.3 Host-Side `IC-2` Artifact Bridge & `<= 20 MiB` Compression Pipeline
 
-Per `IC-2`, containers bind-mount `.worktrees/<task_id>/<track>/` at `/workspace` with zero `/var/run/docker.sock` access ([`PROJECT.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)). When `discord:outbound:<task_id>` delivers an envelope referencing `payload.artifacts[]`:
+Per `IC-2`, containers bind-mount `.worktrees/<task_id>/<track>/` at `/workspace` with zero `/var/run/docker.sock` access ([`PROJECT.md`](/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)). When `discord:outbound:<task_id>` delivers an envelope referencing `payload.artifacts[]`:
 
 1. **Identifier Regex, Prefix-Safe Confinement & `O_NOFOLLOW` Host Staging**:
    - **Regex Validation**: Before constructing any filesystem path from an `IC-1` envelope, validate `task_id` against `^task_\d{8}_[a-z0-9]+$` and `track` against `^[a-z0-9_-]+$`, and reject any relative artifact path containing `..` segments or leading `/`.
@@ -927,15 +927,15 @@ flowchart TD
 
 5. **Bot Token & Secret Vaulting**:
    - The Discord Bot Token resides exclusively in the host OS secret store (macOS Keychain / Vault / host-only `0600` secret file read by the host bridge process).
-   - **Zero Container Exposure**: The bot token MUST NEVER be baked into Docker/OCI images, passed via `--env` to task containers, written to `.worktrees/<task_id>/`, or echoed in stack traces/Discord messages ([`PROJECT.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)).
+   - **Zero Container Exposure**: The bot token MUST NEVER be baked into Docker/OCI images, passed via `--env` to task containers, written to `.worktrees/<task_id>/`, or echoed in stack traces/Discord messages ([`PROJECT.md`](/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md)).
 
 ---
 
 ## Cited Sources
 
 ### Workspace Interface Contracts & Scope
-- [`PROJECT.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md) (`IC-1`..`IC-5` cross-plane contracts & M4 feature mapping)
-- [`SCOPE.md`](/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/sub_orch_m4/SCOPE.md) (M4 milestone scope & deliverables)
+- [`PROJECT.md`](/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md) (`IC-1`..`IC-5` cross-plane contracts & M4 feature mapping)
+- [`SCOPE.md`](/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/sub_orch_m4/SCOPE.md) (M4 milestone scope & deliverables)
 
 ### Official Discord API v10 Documentation
 - [Discord Gateway](https://discord.com/developers/docs/events/gateway) (Discovery `GET /gateway/bot`, Opcodes `1/2/6/7/9/10/11`, Intents `34305`, Sharding, `120/60s` send cap)

@@ -139,8 +139,8 @@ def test_discord_sanitize_strips_tokens_and_file_urls() -> None:
 
     raw = (
         "Step `3` (1.2s) [thinking=164tok, out=1313tok]: "
-        "Draft ready in [SPEC.md](file:///Users/jeff/teamwork_projects/free-pdf-editor/SPEC.md) "
-        "and file:///Users/jeff/tmp/notes.txt"
+        "Draft ready in [SPEC.md](file:///Users/dev/teamwork_projects/free-pdf-editor/SPEC.md) "
+        "and file:///Users/dev/tmp/notes.txt"
     )
     cleaned = DiscordGatewayClient._sanitize_discord_text(raw)
     assert "thinking=" not in cleaned

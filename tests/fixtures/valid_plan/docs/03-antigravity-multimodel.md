@@ -32,9 +32,9 @@ C4Context
 
 ## R2-F10 to R2-F14: Multi-Model Swarm Seats, Headroom & Sidecar Gateway
 
-Cross-vendor orchestration bridges all five `agent-swarm` seat adapters (`claude`, `codex`, `omp`, `agy`, `cmd`) (`R2-F10`) [12](/Users/jeff/.gemini/antigravity/scratch/swarm/docs/seats.md) [13](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py). When dispatching `agy` headlessly, the worker strictly enforces `SNAPSHOT_LIMIT=60_000` (60 KB snapshot cap) and `AGY_ARGV_LIMIT=120_000`, distinguishing read-only seats (`writes: false` / `--mode plan --sandbox`) from writable seats (`--dangerously-skip-permissions`) [13](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py).
+Cross-vendor orchestration bridges all five `agent-swarm` seat adapters (`claude`, `codex`, `omp`, `agy`, `cmd`) (`R2-F10`) [12](/Users/dev/.gemini/antigravity/scratch/swarm/docs/seats.md) [13](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py). When dispatching `agy` headlessly, the worker strictly enforces `SNAPSHOT_LIMIT=60_000` (60 KB snapshot cap) and `AGY_ARGV_LIMIT=120_000`, distinguishing read-only seats (`writes: false` / `--mode plan --sandbox`) from writable seats (`--dangerously-skip-permissions`) [13](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py).
 
-Seat selection (`R2-F11`) maps tasks across intelligence bands (`simple: 24-40`, `worker: 41-55`, `deep: 56-62`, `verifier: 56-62`, `verifier-lite: 48-55`) tuned with `pareto_weight: 30`, `spread_penalty: 10`, and `verifier_vendor_penalty: 40` to force independent cross-vendor verification [12](/Users/jeff/.gemini/antigravity/scratch/swarm/docs/seats.md). Quota awareness (`R2-F12`) relies on `swarm-headroom` zero-token probes (`claude -p /usage`, `codex app-server`, `agy -p /quota`) scored by `free% - daily_pct * days_left`, triggering `failover: true` (1/hr) or spillover into `local: true` pools (`mlx-serve`, `Ollama`, `vLLM`, `LM Studio`, `llama.cpp`) scrubbed via `isolate.py` (`agy` never runs with `local: true`) [14](/Users/jeff/.gemini/config/skills/swarm-headroom/SKILL.md) [15](/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py). Context hygiene (`R2-F13`) sets `cold_minutes: 60`, `cold_context_tokens: 150000`, `compact_tokens: 400000`, `idle_compact_tokens: 120000`, and `coalesce_seconds: 3` (skipping cold rotation for `codex`/`agy`).
+Seat selection (`R2-F11`) maps tasks across intelligence bands (`simple: 24-40`, `worker: 41-55`, `deep: 56-62`, `verifier: 56-62`, `verifier-lite: 48-55`) tuned with `pareto_weight: 30`, `spread_penalty: 10`, and `verifier_vendor_penalty: 40` to force independent cross-vendor verification [12](/Users/dev/.gemini/antigravity/scratch/swarm/docs/seats.md). Quota awareness (`R2-F12`) relies on `swarm-headroom` zero-token probes (`claude -p /usage`, `codex app-server`, `agy -p /quota`) scored by `free% - daily_pct * days_left`, triggering `failover: true` (1/hr) or spillover into `local: true` pools (`mlx-serve`, `Ollama`, `vLLM`, `LM Studio`, `llama.cpp`) scrubbed via `isolate.py` (`agy` never runs with `local: true`) [14](/Users/dev/.gemini/config/skills/swarm-headroom/SKILL.md) [15](/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py). Context hygiene (`R2-F13`) sets `cold_minutes: 60`, `cold_context_tokens: 150000`, `compact_tokens: 400000`, `idle_compact_tokens: 120000`, and `coalesce_seconds: 3` (skipping cold rotation for `codex`/`agy`).
 
 Non-native seats (`omp`, `cmd`, `endpoint:`) and SDK agents route through an OpenAI-compatible sidecar gateway (**LiteLLM** or **Bifrost** + **OpenRouter**) (`R2-F14`) configured with `cooldown_time`, `fallbacks`, and `context_window_fallbacks`, emitting unified **OpenTelemetry** spans into **Langfuse** [16](https://docs.litellm.ai/docs/routing) [17](https://langfuse.com/docs).
 
@@ -51,9 +51,9 @@ Non-native seats (`omp`, `cmd`, `endpoint:`) and SDK agents route through an Ope
 - [9] Antigravity Subagents: https://antigravity.google/docs/subagents/
 - [10] Antigravity MCP Integration: https://antigravity.google/docs/mcp/
 - [11] Antigravity Hooks Reference: https://antigravity.google/docs/hooks/
-- [12] Swarm Seats Documentation: `/Users/jeff/.gemini/antigravity/scratch/swarm/docs/seats.md`
-- [13] Swarm Worker Implementation: `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py`
-- [14] Swarm Headroom Skill: `/Users/jeff/.gemini/config/skills/swarm-headroom/SKILL.md`
-- [15] Swarm Credential Isolation: `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py`
+- [12] Swarm Seats Documentation: `/Users/dev/.gemini/antigravity/scratch/swarm/docs/seats.md`
+- [13] Swarm Worker Implementation: `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py`
+- [14] Swarm Headroom Skill: `/Users/dev/.gemini/config/skills/swarm-headroom/SKILL.md`
+- [15] Swarm Credential Isolation: `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py`
 - [16] LiteLLM Routing & Fallbacks: https://docs.litellm.ai/docs/routing
 - [17] Langfuse Observability: https://langfuse.com/docs

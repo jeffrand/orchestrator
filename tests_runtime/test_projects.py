@@ -91,7 +91,7 @@ async def test_slash_project_add_creates_forum_and_inits_repo(redis_url: str, tm
             {
                 "id": "int_padd",
                 "token": "tok_padd",
-                "channel_id": "1578730904258347120",
+                "channel_id": "1000000000000000002",
                 "member": {"user": {"id": "user_1"}},
                 "data": {
                     "name": "project-add",

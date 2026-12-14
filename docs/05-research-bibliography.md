@@ -10,30 +10,30 @@
 
 | ID | Local Filesystem Path / Host Verification | Features / Contracts Backed | Verified Findings & Symbols |
 |---|---|---|---|
-| **L-01** | `/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md` | `IC-1..IC-5`, `R1-F3`, `R3-F5..F6`, `R3-F9..F10`, `R3-F13..F14` | Canonical `task_<YYYYMMDD>_<short_uuid>`, Redis streams, worktree ownership, Seatbelt/ToS boundaries, `GUILD_FORUM`, `20 MiB`, `IC-5` rules |
-| **L-02** | `/Users/jeff/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/sub_orch_m4/SCOPE.md` | `R3-F1..R3-F14`, `IC-4` | M4 Discord communication plane scope and deliverable boundaries |
-| **L-03** | `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/store.py` | `R1-F5`, `R1-F6`, `IC-1`, `R2-F10..F13` | `SOCKET_TIMEOUT=5`, `BLOCK_CHUNK_MS=1000`, `PRESENCE_TTL=90`, `SPAWN_BACKLOG=20`, `BUSY_DAY_POSTS=1500`, `ROLL_UNREAD_CAP=100`, `NOTES_MAX_BYTES=16 KiB`, `MOVE_HOPS=5`, `swarm:stream:<room>` |
-| **L-04** | `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py` | `R1-F6`, `R1-F10`, `IC-2`, `IC-3`, `R2-F11..F12` | `LOCK_LIFE=120`, `LOCK_WAIT=50`, `sandbox_check` exit `4`, duplicate exit `3`, `EXIT_REFUSED=5`, `SWARM_BASE`, `SCORE_ATTEMPTS=3` |
-| **L-05** | `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/worker.py` | `R1-F5`, `R1-F6`, `IC-3`, `R2-F10`, `R2-F12`, `R2-F13` | `WAKE_MAX_POSTS=100`, `WAKE_MAX_BYTES=200 KiB`, `COALESCE_MAX_SECS=10.0`, `IDLE_EXIT=124`, `SNAPSHOT_LIMIT=60_000`, `AGY_ARGV_LIMIT=120_000`, `agy_seat()`, 5 seat adapters, `failover_pick_and_join()`, `FAILOVER_COOLDOWN_SECS=3600` |
-| **L-06** | `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/config.py` | `R1-F6`, `IC-3`, `R2-F10..F13` | `DEFAULT_SEATS["agy"]`, `writes()`, `LOCAL_KINDS`, `pareto_weight=30`, `pareto_margin=5`, `spread_penalty=10`, `verifier_vendor_penalty=40`, `cold_minutes=60`, `cold_context_tokens=150_000`, `compact_tokens=400_000`, `coalesce_seconds=3` |
-| **L-07** | `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/local.py` | `R1-F6`, `R2-F12` | `EXIT_REFUSED=5`, local `probe()`, spillover admission |
-| **L-08** | `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/cli.py` | `R1-F5`, `R1-F6`, `IC-1`, `R2-F10` | `WAIT_MAX_POSTS=100`, `WAIT_MAX_BYTES=200 KiB`, mandatory `spawn --as`, `send --kind`, `room roll`, `--to` warning |
-| **L-09** | `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py` | `R1-F10`, `IC-3`, `R2-F10`, `R2-F12`, `R2-F14` | `clean_env()`, `exempt_from_proxy()`, `NO_PROXY`, `VENDOR_SUFFIXES`, `normalize_host()`, `DUMMY_KEY`, `refuse_terminator()`, OTel suppression for local seats |
-| **L-10** | `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/headroom.py` | `R2-F12` | Zero-token scoring formula, `METER_DEADLINE=12`, `LIVE_READ_TIMEOUT=8`, `AGY_CACHE_SECS=300`, `agy -p /quota` |
-| **L-11** | `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/usage_live.py` | `R2-F12` | Live `claude -p /usage` and `codex app-server` JSON-RPC probes |
-| **L-12** | `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/omp_providers.py` | `R2-F12` | `OMP_CLOUD_PROVIDERS` and 140+ `OMP_ENV` scrubbed credential keys |
-| **L-13** | `/Users/jeff/.gemini/antigravity/scratch/swarm/src/swarm/blocks.py` | `R2-F11`, `R2-F12` | Structured block marks (`auth`, `pool`, `plan`) and `codex-recovery` |
-| **L-14** | `/Users/jeff/.gemini/antigravity/scratch/swarm/docs/architecture.md` | `IC-3`, `R2-F10` | Seatbelt inheritance and Redis Streams room architecture |
-| **L-15** | `/Users/jeff/.gemini/antigravity/scratch/swarm/docs/seats.md` | `R2-F10..F13` | Seat adapters, 9-step selection pipeline, `local-mlx` endpoint note, cold rotation skip for `codex`/`agy` |
-| **L-16** | `/Users/jeff/.gemini/antigravity/scratch/swarm/docs/setup.md` | `IC-2`, `IC-3`, `R2-F9` | Antigravity ToS Section 6 compliance and worktree setup |
-| **L-17** | `/Users/jeff/.gemini/antigravity/scratch/swarm/examples/config.yaml` | `R2-F10..F13` | Canonical `swarm` default configuration parameters |
-| **L-18** | `/Users/jeff/.gemini/config/skills/swarm/SKILL.md` | `R1-F6`, `IC-2`, `R2-F10..F11` | 2–6 disjoint tracks, 1:2–4 verifier ratio, `verifier-lite` vs `verifier`, worktree coordinator conventions |
-| **L-19** | `/Users/jeff/.gemini/config/skills/swarm-headroom/SKILL.md` | `R2-F11`, `R2-F12` | Headroom setup, spare-quota meters, and default role intelligence bands |
-| **L-20** | `/Users/jeff/.gemini/config/skills/swarm-rooms/SKILL.md` | `R1-F5`, `R2-F10` | Redis Streams rooms, cursors, and peer coordination rules |
-| **L-21** | `/Users/jeff/.gemini/config/config.json` | `R2-F9` | Antigravity local settings, `sidecars`, absence of `enableAdc` |
-| **L-22** | `/Users/jeff/.gemini/config/mcp_config.json` | `R2-F7` | Local global MCP configuration file |
-| **L-23** | `/Users/jeff/.gemini/config/plugins/gdocs/plugin.json` | `R2-F6`, `R2-F7`, `R2-F8` | Plugin manifest structure |
-| **L-24** | `/Users/jeff/.gemini/config/plugins/gdocs/policy.json` | `R2-F7`, `R2-F8` | Plugin permission grants |
+| **L-01** | `/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/PROJECT.md` | `IC-1..IC-5`, `R1-F3`, `R3-F5..F6`, `R3-F9..F10`, `R3-F13..F14` | Canonical `task_<YYYYMMDD>_<short_uuid>`, Redis streams, worktree ownership, Seatbelt/ToS boundaries, `GUILD_FORUM`, `20 MiB`, `IC-5` rules |
+| **L-02** | `/Users/dev/.gemini/antigravity/scratch/teamwork/24dd53df-fc5f-43b6-abf5-c8450dda69b4/.agents/teamwork/sub_orch_m4/SCOPE.md` | `R3-F1..R3-F14`, `IC-4` | M4 Discord communication plane scope and deliverable boundaries |
+| **L-03** | `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/store.py` | `R1-F5`, `R1-F6`, `IC-1`, `R2-F10..F13` | `SOCKET_TIMEOUT=5`, `BLOCK_CHUNK_MS=1000`, `PRESENCE_TTL=90`, `SPAWN_BACKLOG=20`, `BUSY_DAY_POSTS=1500`, `ROLL_UNREAD_CAP=100`, `NOTES_MAX_BYTES=16 KiB`, `MOVE_HOPS=5`, `swarm:stream:<room>` |
+| **L-04** | `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/spawn.py` | `R1-F6`, `R1-F10`, `IC-2`, `IC-3`, `R2-F11..F12` | `LOCK_LIFE=120`, `LOCK_WAIT=50`, `sandbox_check` exit `4`, duplicate exit `3`, `EXIT_REFUSED=5`, `SWARM_BASE`, `SCORE_ATTEMPTS=3` |
+| **L-05** | `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/worker.py` | `R1-F5`, `R1-F6`, `IC-3`, `R2-F10`, `R2-F12`, `R2-F13` | `WAKE_MAX_POSTS=100`, `WAKE_MAX_BYTES=200 KiB`, `COALESCE_MAX_SECS=10.0`, `IDLE_EXIT=124`, `SNAPSHOT_LIMIT=60_000`, `AGY_ARGV_LIMIT=120_000`, `agy_seat()`, 5 seat adapters, `failover_pick_and_join()`, `FAILOVER_COOLDOWN_SECS=3600` |
+| **L-06** | `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/config.py` | `R1-F6`, `IC-3`, `R2-F10..F13` | `DEFAULT_SEATS["agy"]`, `writes()`, `LOCAL_KINDS`, `pareto_weight=30`, `pareto_margin=5`, `spread_penalty=10`, `verifier_vendor_penalty=40`, `cold_minutes=60`, `cold_context_tokens=150_000`, `compact_tokens=400_000`, `coalesce_seconds=3` |
+| **L-07** | `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/local.py` | `R1-F6`, `R2-F12` | `EXIT_REFUSED=5`, local `probe()`, spillover admission |
+| **L-08** | `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/cli.py` | `R1-F5`, `R1-F6`, `IC-1`, `R2-F10` | `WAIT_MAX_POSTS=100`, `WAIT_MAX_BYTES=200 KiB`, mandatory `spawn --as`, `send --kind`, `room roll`, `--to` warning |
+| **L-09** | `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/isolate.py` | `R1-F10`, `IC-3`, `R2-F10`, `R2-F12`, `R2-F14` | `clean_env()`, `exempt_from_proxy()`, `NO_PROXY`, `VENDOR_SUFFIXES`, `normalize_host()`, `DUMMY_KEY`, `refuse_terminator()`, OTel suppression for local seats |
+| **L-10** | `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/headroom.py` | `R2-F12` | Zero-token scoring formula, `METER_DEADLINE=12`, `LIVE_READ_TIMEOUT=8`, `AGY_CACHE_SECS=300`, `agy -p /quota` |
+| **L-11** | `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/usage_live.py` | `R2-F12` | Live `claude -p /usage` and `codex app-server` JSON-RPC probes |
+| **L-12** | `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/omp_providers.py` | `R2-F12` | `OMP_CLOUD_PROVIDERS` and 140+ `OMP_ENV` scrubbed credential keys |
+| **L-13** | `/Users/dev/.gemini/antigravity/scratch/swarm/src/swarm/blocks.py` | `R2-F11`, `R2-F12` | Structured block marks (`auth`, `pool`, `plan`) and `codex-recovery` |
+| **L-14** | `/Users/dev/.gemini/antigravity/scratch/swarm/docs/architecture.md` | `IC-3`, `R2-F10` | Seatbelt inheritance and Redis Streams room architecture |
+| **L-15** | `/Users/dev/.gemini/antigravity/scratch/swarm/docs/seats.md` | `R2-F10..F13` | Seat adapters, 9-step selection pipeline, `local-mlx` endpoint note, cold rotation skip for `codex`/`agy` |
+| **L-16** | `/Users/dev/.gemini/antigravity/scratch/swarm/docs/setup.md` | `IC-2`, `IC-3`, `R2-F9` | Antigravity ToS Section 6 compliance and worktree setup |
+| **L-17** | `/Users/dev/.gemini/antigravity/scratch/swarm/examples/config.yaml` | `R2-F10..F13` | Canonical `swarm` default configuration parameters |
+| **L-18** | `/Users/dev/.gemini/config/skills/swarm/SKILL.md` | `R1-F6`, `IC-2`, `R2-F10..F11` | 2–6 disjoint tracks, 1:2–4 verifier ratio, `verifier-lite` vs `verifier`, worktree coordinator conventions |
+| **L-19** | `/Users/dev/.gemini/config/skills/swarm-headroom/SKILL.md` | `R2-F11`, `R2-F12` | Headroom setup, spare-quota meters, and default role intelligence bands |
+| **L-20** | `/Users/dev/.gemini/config/skills/swarm-rooms/SKILL.md` | `R1-F5`, `R2-F10` | Redis Streams rooms, cursors, and peer coordination rules |
+| **L-21** | `/Users/dev/.gemini/config/config.json` | `R2-F9` | Antigravity local settings, `sidecars`, absence of `enableAdc` |
+| **L-22** | `/Users/dev/.gemini/config/mcp_config.json` | `R2-F7` | Local global MCP configuration file |
+| **L-23** | `/Users/dev/.gemini/config/plugins/gdocs/plugin.json` | `R2-F6`, `R2-F7`, `R2-F8` | Plugin manifest structure |
+| **L-24** | `/Users/dev/.gemini/config/plugins/gdocs/policy.json` | `R2-F7`, `R2-F8` | Plugin permission grants |
 | **L-25** | Host CLI & Manpages (`uv 0.11.13`, `git 2.39.2`) | `R1-F2`, `R1-F7` | `uv` link-mode/freeze semantics and `git-worktree(1)`, `git-stash(1)`, `git-rebase(1)` local manual checks |
 | **L-26** | Host Runtime Environment (`macOS 27.2.1 arm64`, `Docker 27.5.1`, `Redis 7.2.6`, `Node v23.7.0`, `Python 3.13.2`) | `R1-F9..F12` | Verified local versions for Buildx `v0.20.1`, Compose `v2.32.4`, Git `2.39.2`, and `uv 0.11.13` |
 

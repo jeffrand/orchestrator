@@ -93,12 +93,21 @@ python3 -m venv .venv
 ```
 
 ### 2. Configure Host-Only Secrets (`~/.config/orchestrator/.env`)
+
+> [!WARNING]
+> **Self-Hosting Security Notice:** Orchestrator runs coding-agent CLIs (`agy --dangerously-skip-permissions` / `claude`) directly on the host machine inside project worktrees. **Never add this bot to an untrusted or public Discord server.** Always set `ORCHESTRATOR_ALLOWED_USER_IDS` to trusted admin Discord user IDs, and always set a strong `ORCHESTRATOR_DASHBOARD_PASSWORD` (plus Cloudflare Access / VPN if desired) before exposing Mission Control externally.
+
 Create `~/.config/orchestrator/.env` with `chmod 600` (never commit this file or mount it into task containers):
 ```dotenv
 DISCORD_APPLICATION_ID=<your_application_id>
 DISCORD_BOT_TOKEN=<your_bot_token>
 DISCORD_GUILD_ID=<your_guild_id>
 DISCORD_CHANNEL_ID=<default_ops_channel_id>
+ORCHESTRATOR_ALLOWED_USER_IDS=<comma_separated_admin_discord_user_ids>
+ORCHESTRATOR_DASHBOARD_URL=http://127.0.0.1:8765
+ORCHESTRATOR_DASHBOARD_PASSWORD=<strong_random_password_for_external_access>
+# Optional: GitHub organization for /join onboarding & repo creation
+# ORCHESTRATOR_GITHUB_ORG=<your_github_org>
 ```
 
 ### 3. Register Slash Commands & Per-Project Channels
